@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING
 import nccl.core as nccl
 import torch
 import torch.distributed as dist
-from nccl.bindings.nccl import NCCLError
+from nccl.bindings.nccl import NCCLError, Result
+from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends._compat import BackendBase
 from torchpyimpl.distributed.backends.nccl._bootstrap import (
@@ -31,11 +32,13 @@ from torchpyimpl.distributed.backends.nccl._types import (
     single_tensor,
     to_nccl_reduce_op,
 )
+from torchpyimpl.distributed.backends.nccl._watchdog import Failure, watch
 from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from datetime import timedelta
 
     from torch._C._distributed_c10d import (
         _DistributedBackendOptions,
@@ -70,6 +73,8 @@ class NCCLBackend(BackendBase):
             device=device, priority=-1 if options.is_high_priority_stream else 0
         )
         self._barrier_buf = torch.zeros(1, device=device)
+        self._failure = Failure(self.abort)
+        self._seq = 0
 
     def __repr__(self) -> str:
         return (
@@ -104,6 +109,12 @@ class NCCLBackend(BackendBase):
             with torch.cuda.device(self._device):
                 self._comm.abort()
 
+    def get_error(self) -> ErrorType:
+        return self._failure.kind
+
+    def set_timeout(self, timeout: timedelta) -> None:
+        self._options._timeout = timeout
+
     def _single(self, tensors: Sequence[torch.Tensor], op: str) -> torch.Tensor:
         tensor = single_tensor(tensors, op)
         check_tensor(tensor, self._device)
@@ -126,15 +137,30 @@ class NCCLBackend(BackendBase):
         reduce_op: NcclReduceOp | None = None,
         result: list[torch.Tensor] | None = None,
         sync_host: bool = False,
+        timeout: timedelta | None = None,
     ) -> NCCLWork:
+        self._failure.check()
+        if timeout is None or timeout.total_seconds() <= 0:
+            timeout = self._options._timeout
+        self._seq += 1
+        seq = self._seq
         stream = self._op_stream(async_op)
         try:
             with torch.cuda.device(self._device), torch.cuda.stream(stream):
                 enqueue(stream.cuda_stream)
                 if not self._blocking:
-                    wait_ready(self._comm, self._options._timeout)
+                    wait_ready(self._comm, timeout)
+                watch(self._failure, lambda: self._describe(op, seq), timeout)
         except NCCLError as e:
-            raise dist.DistBackendError(f"pynccl {op} failed: {e}") from e
+            msg = f"{self._describe(op, seq)} failed: {e}"
+            if e.status not in (Result.InvalidArgument, Result.InvalidUsage):
+                remote = e.status == Result.RemoteError
+                kind = ErrorType.REMOTE_ERROR if remote else ErrorType.COMM_ERROR
+                self._failure.fail(kind, msg)
+            raise dist.DistBackendError(msg) from e
+        except dist.DistBackendError as e:
+            self._failure.fail(ErrorType.COMM_ERROR, str(e))
+            raise
         finally:
             if reduce_op is not None:
                 reduce_op.close()
@@ -147,7 +173,14 @@ class NCCLBackend(BackendBase):
             self._device,
             stream,
             result if result is not None else [],
+            self._failure.check,
             sync_host=sync_host,
+        )
+
+    def _describe(self, op: str, seq: int) -> str:
+        return (
+            f"pynccl {op} #{seq} on rank {self.rank()} of group "
+            f"{self._options.group_name!r}"
         )
 
     def allreduce(
@@ -163,6 +196,7 @@ class NCCLBackend(BackendBase):
             (tensor,),
             reduce_op=op,
             result=[tensor],
+            timeout=opts.timeout,
         )
 
     def barrier(self, opts: BarrierOptions) -> NCCLWork:
@@ -173,6 +207,7 @@ class NCCLBackend(BackendBase):
             lambda s: self._comm.allreduce(buf, buf, nccl.SUM, stream=s),
             (buf,),
             sync_host=True,
+            timeout=opts.timeout,
         )
 
 
