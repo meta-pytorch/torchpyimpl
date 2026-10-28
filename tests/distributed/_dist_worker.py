@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import functools
 import os
+import random
+import socket
+from contextlib import closing
 from typing import Any, overload, TYPE_CHECKING
 
 import torch
@@ -18,6 +21,19 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     Worker = Callable[..., None]
+
+
+def free_port() -> int:
+    with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+        ephemeral = int(f.read().split()[0])
+    for port in random.sample(range(ephemeral // 2, ephemeral), 100):
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("Cannot find a free port below the ephemeral port range")
 
 
 @overload

@@ -10,8 +10,6 @@ import datetime
 import gc
 import json
 import os
-import socket
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
@@ -22,8 +20,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
 from cuda.bindings import driver
+from tests.distributed._dist_worker import dist_worker, free_port
 
 import torchpyimpl.distributed.symmetric_memory as symm
 import torchpyimpl.distributed.symmetric_memory._symm_mem as sm
@@ -41,12 +39,6 @@ _NUM_TENSORS = 3
 _NBYTES = 4001
 
 
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _gather_reports(report: dict[str, Any], pg: dist.ProcessGroup, out: str) -> None:
     gathered: list[Any] = [None] * dist.get_world_size(pg)
     dist.all_gather_object(gathered, report, group=pg)
@@ -56,7 +48,7 @@ def _gather_reports(report: dict[str, Any], pg: dist.ProcessGroup, out: str) -> 
 
 
 def _spawn(fn: Any, world_size: int, out: str, *args: Any) -> list[dict[str, Any]]:
-    mp.spawn(fn, args=(world_size, _free_port(), out, *args), nprocs=world_size)
+    mp.spawn(fn, args=(world_size, free_port(), out, *args), nprocs=world_size)
     with open(out) as f:
         return json.load(f)["reports"]
 

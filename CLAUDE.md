@@ -2,8 +2,7 @@
 
 ## Tests
 
-- Multi-rank test workers use `@dist_worker` from
-  `tests/distributed/symmetric_memory/_dist_worker.py`. It initializes the
+- Multi-rank test workers use `@dist_worker` from `tests/distributed/_dist_worker.py`. It initializes the
   process group, runs the worker and destroys the group, so a worker is
   `fn(rank, world_size, *args)` with no setup code and no `try/finally` of its
   own. Spawn it with `mp.spawn(worker, args=(world_size, port, *args), ...)`.

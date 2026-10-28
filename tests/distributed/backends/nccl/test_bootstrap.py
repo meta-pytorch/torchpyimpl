@@ -1,0 +1,137 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+from __future__ import annotations
+
+from datetime import timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import nccl.core as nccl
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from nccl.bindings.nccl import Result
+
+from tests.distributed._dist_worker import dist_worker, free_port
+
+from torchpyimpl.distributed.backends.nccl._bootstrap import (
+    create_communicator,
+    destroy_communicator,
+    resolve_device,
+    wait_ready,
+)
+from torchpyimpl.distributed.backends.nccl._options import NCCLOptions
+
+
+def _opts(pg: Any = None, ranks: list[int] | None = None, rank: int = 0) -> Any:
+    return SimpleNamespace(
+        process_group=pg, global_ranks_in_group=ranks or [], group_rank=rank
+    )
+
+
+class _FakeComm:
+    def __init__(self, states: list[Any]) -> None:
+        self._states = states
+        self.aborted = False
+
+    def get_async_error(self) -> Any:
+        return self._states.pop(0) if len(self._states) > 1 else self._states[0]
+
+    def get_last_error(self) -> str:
+        return "remote peer went away"
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
+def test_options_defaults() -> None:
+    opts = NCCLOptions()
+    assert opts.backend == "pynccl"
+    assert opts.config is None and not opts.is_high_priority_stream
+    assert opts._timeout == timedelta(minutes=10)
+    config = nccl.NCCLConfig(blocking=False)
+    opts = NCCLOptions(
+        config, is_high_priority_stream=True, timeout=timedelta(seconds=5)
+    )
+    assert opts.config is config and opts.is_high_priority_stream
+    assert opts._timeout == timedelta(seconds=5)
+
+
+def test_resolve_device_prefers_bound_device() -> None:
+    pg = SimpleNamespace(bound_device_id=torch.device("cuda", 3))
+    assert resolve_device(_opts(pg)) == torch.device("cuda", 3)
+
+
+def test_resolve_device_requires_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    with pytest.raises(RuntimeError, match="requires a CUDA device"):
+        resolve_device(_opts())
+
+
+def test_resolve_device_from_local_rank(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setenv("LOCAL_RANK", "6")
+    pg = SimpleNamespace(bound_device_id=None)
+    assert resolve_device(_opts(pg)) == torch.device("cuda", 2)
+    assert pg.bound_device_id == torch.device("cuda", 2)
+
+
+def test_resolve_device_falls_back_to_global_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    assert resolve_device(_opts(ranks=[4, 5], rank=1)) == torch.device("cuda", 5)
+
+
+def test_wait_ready_polls_until_success() -> None:
+    comm = _FakeComm([Result.InProgress, Result.InProgress, Result.Success])
+    wait_ready(comm, timedelta(seconds=5))  # pyrefly: ignore [bad-argument-type]
+    assert not comm.aborted
+
+
+def test_wait_ready_raises_and_aborts_on_error() -> None:
+    comm = _FakeComm([Result.InProgress, Result.RemoteError])
+    with pytest.raises(dist.DistBackendError, match="remote peer went away"):
+        wait_ready(comm, timedelta(seconds=5))  # pyrefly: ignore [bad-argument-type]
+    assert comm.aborted
+
+
+def test_wait_ready_times_out() -> None:
+    comm = _FakeComm([Result.InProgress])
+    with pytest.raises(dist.DistBackendError, match="not ready within"):
+        wait_ready(
+            comm, timedelta(milliseconds=20)
+        )  # pyrefly: ignore [bad-argument-type]
+    assert comm.aborted
+
+
+@dist_worker(backend="gloo")
+def _create(rank: int, ws: int, blocking: bool) -> None:
+    device = torch.device("cuda", rank)
+    store = dist.PrefixStore(
+        f"blocking={blocking}/", dist.distributed_c10d._get_default_store()
+    )
+    config = nccl.NCCLConfig(blocking=blocking)
+    timeout = timedelta(seconds=60)
+    comm = create_communicator(store, rank, ws, device, config, timeout)
+    assert (comm.rank, comm.nranks, comm.device.device_id) == (rank, ws, rank)
+    assert comm.get_async_error() == Result.Success
+    t = torch.full((4,), rank + 1.0, device=device)
+    comm.allreduce(t, t, nccl.SUM, stream=torch.cuda.current_stream(device).cuda_stream)
+    wait_ready(comm, timeout)
+    assert t.tolist() == [ws * (ws + 1) / 2] * 4
+    destroy_communicator(comm, device, timeout)
+    assert not comm.is_valid
+    destroy_communicator(comm, device, timeout)
+
+
+@pytest.mark.multi_gpu
+@pytest.mark.parametrize("blocking", [True, False])
+def test_create_communicator(blocking: bool) -> None:
+    mp.spawn(_create, args=(2, free_port(), blocking), nprocs=2)

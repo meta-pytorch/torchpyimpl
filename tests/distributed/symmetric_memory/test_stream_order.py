@@ -9,11 +9,9 @@ from __future__ import annotations
 import gc
 import json
 import os
-import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
@@ -25,8 +23,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
 from cuda.bindings import driver, runtime
+from tests.distributed._dist_worker import dist_worker, free_port
 
 import torchpyimpl.distributed.symmetric_memory as symm
 from torchpyimpl.distributed.symmetric_memory import _stream_order
@@ -39,16 +37,10 @@ _GATE_BLOCKED_PROBE_S = 1.0
 _GATE_FINISH_TIMEOUT_S = 60.0
 
 
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _spawn(worker: Any, backend: str, tmp_path: pathlib.Path) -> list[dict[str, Any]]:
     world_size = min(torch.cuda.device_count(), 8)
     out = str(tmp_path / "reports.json")
-    mp.spawn(worker, args=(world_size, _free_port(), out, backend), nprocs=world_size)
+    mp.spawn(worker, args=(world_size, free_port(), out, backend), nprocs=world_size)
     with open(out) as f:
         reports = json.load(f)["reports"]
     assert len(reports) == world_size

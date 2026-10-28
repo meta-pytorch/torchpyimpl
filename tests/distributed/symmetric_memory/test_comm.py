@@ -7,16 +7,15 @@
 from __future__ import annotations
 
 import json
-import socket
 import tempfile
-from contextlib import closing
 from typing import Any
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
+
+from tests.distributed._dist_worker import dist_worker, free_port
 
 from torchpyimpl.distributed.symmetric_memory._comm import (
     _synthetic_group_id,
@@ -24,12 +23,6 @@ from torchpyimpl.distributed.symmetric_memory._comm import (
     get_group_info,
     get_nccl_comm_ptr,
 )
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @dist_worker
@@ -71,7 +64,7 @@ def test_get_nccl_comm_ptr_memoized_2gpu() -> None:
     if world_size < 2:
         pytest.skip("need >= 2 CUDA devices")
 
-    master_port = _free_port()
+    master_port = free_port()
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
         result_path = tmp.name
 

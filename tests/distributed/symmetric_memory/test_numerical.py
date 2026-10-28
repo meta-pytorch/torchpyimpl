@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import json
-import socket
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
@@ -21,19 +19,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import triton
 import triton.language as tl
-from _dist_worker import dist_worker
+from tests.distributed._dist_worker import dist_worker, free_port
 
 import torchpyimpl.distributed.symmetric_memory as symm
 
 
 _SEED = 42
 _SIZES = [1024, 16384, 9973]
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _gen_payload(rank: int, n: int, device: torch.device) -> torch.Tensor:
@@ -122,7 +114,7 @@ def test_triton_oneshot_allreduce_numerical(
     result_path = str(tmp_path / "reports.json")
     mp.spawn(
         _worker,
-        args=(world_size, _free_port(), result_path, backend),
+        args=(world_size, free_port(), result_path, backend),
         nprocs=world_size,
         join=True,
     )

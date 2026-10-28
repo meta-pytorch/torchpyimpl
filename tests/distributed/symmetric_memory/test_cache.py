@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import json
-import socket
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
@@ -19,7 +17,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
+from tests.distributed._dist_worker import dist_worker, free_port
 
 import torchpyimpl.distributed.symmetric_memory as symm
 from torchpyimpl.distributed.symmetric_memory._symm_mem import (
@@ -29,12 +27,6 @@ from torchpyimpl.distributed.symmetric_memory._symm_mem import (
 
 
 _N_ELEMS = 1024
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @dist_worker
@@ -104,7 +96,7 @@ def test_rendezvous_cache_per_allocation_and_comm(
     result_path = str(tmp_path / "reports.json")
     mp.spawn(
         _worker,
-        args=(world_size, _free_port(), result_path, backend),
+        args=(world_size, free_port(), result_path, backend),
         nprocs=world_size,
         join=True,
     )

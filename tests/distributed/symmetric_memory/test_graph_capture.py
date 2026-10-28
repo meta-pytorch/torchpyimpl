@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import json
-import socket
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
@@ -20,7 +18,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
+from tests.distributed._dist_worker import dist_worker, free_port
 
 import torchpyimpl.distributed.symmetric_memory as symm
 import torchpyimpl.distributed.symmetric_memory._symm_mem as sm
@@ -28,12 +26,6 @@ import torchpyimpl.distributed.symmetric_memory._symm_mem as sm
 
 _N = 1024
 _REPLAYS = 3
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _rejected_in_capture(fn: Callable[[], object], stream: torch.cuda.Stream) -> str:
@@ -102,7 +94,7 @@ def test_capture_rejects_setup_and_replays_cached_handles(
     out = str(tmp_path / "reports.json")
     mp.spawn(
         _capture_worker,
-        args=(world_size, _free_port(), out, backend),
+        args=(world_size, free_port(), out, backend),
         nprocs=world_size,
     )
     with open(out) as f:

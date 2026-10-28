@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import json
-import socket
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
@@ -19,7 +17,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
+from tests.distributed._dist_worker import dist_worker, free_port
 
 import torchpyimpl.distributed.symmetric_memory as api
 from torchpyimpl.distributed.symmetric_memory._symm_mem import _cache_stats
@@ -28,16 +26,10 @@ from torchpyimpl.distributed.symmetric_memory._symm_mem import _cache_stats
 _BASE = 100_000
 
 
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _spawn(
     worker: Any, world_size: int, tmp_path: pathlib.Path, backend: str
 ) -> list[dict[str, Any]]:
-    master_port = _free_port()
+    master_port = free_port()
     result_path = str(tmp_path / "reports.json")
     mp.spawn(
         worker,
