@@ -44,6 +44,7 @@ from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
     from datetime import timedelta
+    from typing import Self
 
     from torch._C._distributed_c10d import (
         _DistributedBackendOptions,
@@ -409,6 +410,13 @@ class NCCLBackend(BackendBase):
     def _wait_ready(self, timeout: timedelta) -> None:
         if not self._blocking:
             wait_ready(self._comm, timeout, abort=False, lock=self._free_lock)
+
+    def _poll_comm(self, timeout: timedelta) -> None:
+        try:
+            wait_ready(self._comm, timeout, abort=False, lock=self._free_lock)
+        except dist.DistBackendError as e:
+            self._failure.fail(ErrorType.COMM_ERROR, str(e))
+            raise
 
     @contextlib.contextmanager
     def _launching(
@@ -1026,6 +1034,70 @@ class NCCLBackend(BackendBase):
         batch.works.append(combined)
         return combined
 
+    @property
+    def supports_splitting(self) -> bool:
+        return True
+
+    def eager_connect_single_device(self, device: torch.device | None) -> None:
+        pass
+
+    def split(
+        self,
+        store: dist.Store,
+        ranks: Sequence[int],
+        opts: BackendBase.Options | None,
+    ) -> Self | None:
+        self._failure.check()
+        ranks = list(ranks)
+        options = self._child_options(ranks, opts)
+        member = self.rank() in ranks
+        with self._comm_lock, torch.cuda.device(self._device):
+            with self._free_lock:
+                self._check_comm()
+                comm = self._comm.split(
+                    color=min(ranks) if member else None,
+                    key=ranks.index(self.rank()) if member else 0,
+                    config=options.config,
+                )
+            self._poll_comm(options._timeout)
+            if not member:
+                return None
+            wait_ready(comm, options._timeout)
+        return type(self)(
+            store,
+            ranks.index(self.rank()),
+            len(ranks),
+            options,
+            self._device,
+            comm=comm,
+        )
+
+    def perform_nocolor_split(self, device: torch.device) -> None:
+        self._failure.check()
+        with self._comm_lock, torch.cuda.device(self._device):
+            with self._free_lock:
+                self._check_comm()
+                self._comm.split(color=None)
+            self._poll_comm(self._options._timeout)
+
+    def _child_options(
+        self, ranks: list[int], opts: BackendBase.Options | None
+    ) -> NCCLOptions:
+        parent = self._options
+        child = NCCLOptions(
+            getattr(opts, "config", None) or parent.config,
+            is_high_priority_stream=getattr(
+                opts, "is_high_priority_stream", parent.is_high_priority_stream
+            ),
+            timeout=opts._timeout if opts is not None else parent._timeout,
+        )
+        parent_global = parent.global_ranks_in_group
+        child.global_ranks_in_group = (
+            [parent_global[r] for r in ranks] if parent_global else ranks
+        )
+        child.group_name = opts.group_name if opts is not None else ""
+        return child
+
 
 def _backend_options(
     dist_opts: _DistributedBackendOptions, pg_options: object
@@ -1048,12 +1120,18 @@ def _backend_options(
 
 def _create_backend(
     dist_opts: _DistributedBackendOptions, pg_options: object
-) -> NCCLBackend:
+) -> NCCLBackend | None:
+    options = _backend_options(dist_opts, pg_options)
+    parent = dist_opts.split_from
+    if parent is not None:
+        if not isinstance(parent, NCCLBackend):
+            raise TypeError(f"pynccl cannot split from {type(parent).__name__}")
+        return parent.split(dist_opts.store, dist_opts.global_ranks_in_group, options)
     return NCCLBackend(
         dist_opts.store,
         dist_opts.group_rank,
         dist_opts.group_size,
-        _backend_options(dist_opts, pg_options),
+        options,
         resolve_device(dist_opts),
     )
 
