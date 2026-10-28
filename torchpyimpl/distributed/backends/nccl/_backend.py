@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         _DistributedBackendOptions,
         AllgatherOptions,
         AllreduceOptions,
+        AllToAllOptions,
         BarrierOptions,
         BroadcastOptions,
         GatherOptions,
@@ -63,6 +64,13 @@ logger: logging.Logger = logging.getLogger(__name__)
 def _raw(tensor: torch.Tensor) -> torch.Tensor:
     view = nccl_view(tensor)
     return view.as_strided((view.numel(),), (1,))
+
+
+def _rows(tensor: torch.Tensor) -> torch.Tensor:
+    view = nccl_view(tensor)
+    rows = tensor.size(0) if tensor.dim() else 1
+    per_row = view.numel() // rows if rows else 0
+    return view.as_strided((rows, per_row), (per_row, 1))
 
 
 class NCCLBackend(BackendBase):
@@ -610,6 +618,141 @@ class NCCLBackend(BackendBase):
         if len(lists) != 1:
             raise ValueError(f"pynccl {op} expects one tensor list on the root rank")
         return self._peer_tensors(lists[0], like, op)
+
+    def send(self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int) -> NCCLWork:
+        tensor = self._single(tensors, "send")
+        buf = nccl_view(tensor)
+        return self._launch(
+            "send", True, lambda s: self._comm.send(buf, dstRank, stream=s), (tensor,)
+        )
+
+    def recv(self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int) -> NCCLWork:
+        tensor = self._single(tensors, "recv")
+        buf = nccl_view(tensor)
+        return self._launch(
+            "recv",
+            True,
+            lambda s: self._comm.recv(buf, srcRank, stream=s),
+            (tensor,),
+            result=[tensor],
+        )
+
+    def alltoall(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[torch.Tensor],
+        opts: AllToAllOptions,
+    ) -> NCCLWork:
+        if len(input_tensors) != self.size() or len(output_tensors) != self.size():
+            raise ValueError(
+                f"pynccl alltoall expects {self.size()} inputs and outputs"
+            )
+        for t in (*input_tensors, *output_tensors):
+            check_tensor(t, self._device)
+            if t.dtype != input_tensors[0].dtype:
+                raise ValueError("pynccl alltoall: all tensors must share a dtype")
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                for peer, (out, inp) in enumerate(zip(output_tensors, input_tensors)):
+                    self._comm.send(nccl_view(inp), peer, stream=s)
+                    self._comm.recv(nccl_view(out), peer, stream=s)
+
+        return self._launch(
+            "alltoall",
+            opts.asyncOp,
+            enqueue,
+            (*input_tensors, *output_tensors),
+            result=list(output_tensors),
+            timeout=opts.timeout,
+        )
+
+    def all_to_all_single(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: Sequence[int],
+        input_split_sizes: Sequence[int],
+        opts: AllToAllOptions,
+    ) -> NCCLWork:
+        check_tensor(input, self._device)
+        check_tensor(output, self._device)
+        if input.dtype != output.dtype:
+            raise ValueError("pynccl all_to_all_single: input and output dtypes differ")
+        if not output_split_sizes and not input_split_sizes:
+            enqueue = self._even_all_to_all(output, input)
+        else:
+            enqueue = self._uneven_all_to_all(
+                output, input, output_split_sizes, input_split_sizes
+            )
+        return self._launch(
+            "all_to_all_single",
+            opts.asyncOp,
+            enqueue,
+            (input, output),
+            result=[output],
+            timeout=opts.timeout,
+        )
+
+    def _even_all_to_all(
+        self, output: torch.Tensor, input: torch.Tensor
+    ) -> Callable[[int], None]:
+        if input.numel() != output.numel():
+            raise RuntimeError(
+                "pynccl all_to_all_single: input and output need the same number "
+                "of elements"
+            )
+        for name, t in (("input", input), ("output", output)):
+            self._check_divisible(t.size(0) if t.dim() else 1, name)
+        send, recv = nccl_view(input), nccl_view(output)
+        if send.numel() == 0:
+            return lambda s: None
+        return lambda s: self._comm.alltoall(send, recv, stream=s)
+
+    def _uneven_all_to_all(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: Sequence[int],
+        input_split_sizes: Sequence[int],
+    ) -> Callable[[int], None]:
+        send_rows, recv_rows = _rows(input), _rows(output)
+        send_splits = self._splits(input_split_sizes, send_rows, "input")
+        recv_splits = self._splits(output_split_sizes, recv_rows, "output")
+        send_chunks = send_rows.split(send_splits)
+        recv_chunks = recv_rows.split(recv_splits)
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                for peer in range(self.size()):
+                    if send_splits[peer]:
+                        self._comm.send(send_chunks[peer], peer, stream=s)
+                    if recv_splits[peer]:
+                        self._comm.recv(recv_chunks[peer], peer, stream=s)
+
+        return enqueue
+
+    def _splits(self, sizes: Sequence[int], rows: torch.Tensor, name: str) -> list[int]:
+        if not sizes:
+            self._check_divisible(rows.size(0), name)
+            return [rows.size(0) // self.size()] * self.size()
+        if (
+            len(sizes) != self.size()
+            or any(s < 0 for s in sizes)
+            or sum(sizes) != rows.size(0)
+        ):
+            raise RuntimeError(
+                f"pynccl all_to_all_single: {name} split sizes {list(sizes)} must "
+                f"be one non-negative entry per rank summing to {rows.size(0)} rows"
+            )
+        return list(sizes)
+
+    def _check_divisible(self, rows: int, name: str) -> None:
+        if rows % self.size():
+            raise RuntimeError(
+                f"pynccl all_to_all_single: {name} dim 0 ({rows}) does not divide "
+                f"equally across group size {self.size()}"
+            )
 
 
 def _backend_options(
