@@ -70,6 +70,16 @@ class NCCLOptions(BackendBase.Options):
         self.config = config
         self.is_high_priority_stream = is_high_priority_stream
 
+    def __copy__(self) -> NCCLOptions:
+        other = NCCLOptions(
+            self.config,
+            is_high_priority_stream=self.is_high_priority_stream,
+            timeout=self._timeout,
+        )
+        other.global_ranks_in_group = list(self.global_ranks_in_group)
+        other.group_name = self.group_name
+        return other
+
     def __repr__(self) -> str:
         return (
             f"NCCLOptions(config={self.config!r}, "
