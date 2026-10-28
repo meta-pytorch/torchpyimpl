@@ -76,6 +76,19 @@ def _reduce_scatter_in_batch(rank: int, ws: int) -> None:
 
 
 @dist_worker(backend=BACKEND)
+def _coalesced_future_in_batch(rank: int, ws: int) -> None:
+    pg = dist.distributed_c10d._get_default_group()
+    device = torch.device("cuda", rank)
+    tensors = [torch.full((4,), float(rank + i), device="cuda") for i in range(2)]
+    pg._start_coalescing(device)
+    fut = dist.all_reduce_coalesced(tensors, async_op=True)
+    assert fut is not None
+    pg._end_coalescing(device).wait()
+    for i, t in enumerate(fut.wait()):
+        assert torch.all(t == sum(r + i for r in range(ws)))
+
+
+@dist_worker(backend=BACKEND)
 def _manual_batch(rank: int, ws: int) -> None:
     backend = dist.get_backend_impl()
     a = torch.full((16,), rank + 1.0, device="cuda")
@@ -167,6 +180,11 @@ def test_allgather_in_batch_copies_after_launch() -> None:
 def test_reduce_scatter_in_batch_keeps_its_input() -> None:
     ws = world_size()
     mp.spawn(_reduce_scatter_in_batch, args=(ws, free_port()), nprocs=ws)
+
+
+def test_coalesced_future_in_batch() -> None:
+    ws = world_size()
+    mp.spawn(_coalesced_future_in_batch, args=(ws, free_port()), nprocs=ws)
 
 
 def test_manual_batch() -> None:

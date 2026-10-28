@@ -14,6 +14,7 @@ import nccl.core as nccl
 import torch
 import torch.distributed as dist
 from nccl.bindings.nccl import NCCLError, Result
+from torch._C import _distributed_c10d as c10d
 from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends._compat import BackendBase
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from torch._C._distributed_c10d import (
         _DistributedBackendOptions,
         AllgatherOptions,
+        AllreduceCoalescedOptions,
         AllreduceOptions,
         AllToAllOptions,
         BarrierOptions,
@@ -837,6 +839,87 @@ class NCCLBackend(BackendBase):
                 f"pynccl all_to_all_single: {name} dim 0 ({rows}) does not divide "
                 f"equally across group size {self.size()}"
             )
+
+    def allreduce_coalesced(
+        self, tensors: Sequence[torch.Tensor], opts: AllreduceCoalescedOptions
+    ) -> NCCLWork:
+        self._check_all(tensors)
+        single = c10d.AllreduceOptions()
+        single.reduceOp, single.timeout = opts.reduceOp, opts.timeout
+
+        def issue() -> None:
+            for t in tensors:
+                self.allreduce([t], single)
+
+        return self._coalesce(issue)
+
+    def allgather_coalesced(
+        self,
+        output_lists: Sequence[Sequence[torch.Tensor]],
+        inputs: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> NCCLWork:
+        self._check_all([*inputs, *(t for outs in output_lists for t in outs)])
+
+        def issue() -> None:
+            for outs, inp in zip(output_lists, inputs, strict=True):
+                self.allgather([outs], [inp], opts)
+
+        return self._coalesce(issue)
+
+    def all_gather_single_coalesced(
+        self,
+        outputs: Sequence[torch.Tensor],
+        inputs: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> NCCLWork:
+        for out, inp in zip(outputs, inputs, strict=True):
+            self._check_sharded(out, inp, "all_gather_single_coalesced")
+
+        def issue() -> None:
+            for out, inp in zip(outputs, inputs):
+                self.all_gather_single(out, inp, opts)
+
+        return self._coalesce(issue)
+
+    def reduce_scatter_single_coalesced(
+        self,
+        outputs: Sequence[torch.Tensor],
+        inputs: Sequence[torch.Tensor],
+        opts: ReduceScatterOptions,
+    ) -> NCCLWork:
+        for out, inp in zip(outputs, inputs, strict=True):
+            self._check_sharded(inp, out, "reduce_scatter_single_coalesced")
+
+        def issue() -> None:
+            for out, inp in zip(outputs, inputs):
+                self.reduce_scatter_single(out, inp, opts)
+
+        return self._coalesce(issue)
+
+    def _check_all(self, tensors: Sequence[torch.Tensor]) -> None:
+        for t in tensors:
+            check_tensor(t, self._device)
+
+    def _coalesce(self, issue: Callable[[], None]) -> NCCLWork:
+        batch = self._batch
+        if batch is None:
+            self.start_coalescing()
+            issue()
+            return self.end_coalescing()
+        first = len(batch.works)
+        issue()
+        works = batch.works[first:]
+        combined = NCCLWork(
+            self._device,
+            works[0]._stream,
+            None,
+            [t for w in works for t in w._result],
+            self._failure.check,
+            stream_ordered=all(w._stream_ordered for w in works),
+        )
+        batch.works.append(combined)
+        return combined
 
 
 def _backend_options(
