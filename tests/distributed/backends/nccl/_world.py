@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
+import torch.distributed as dist
 
 
 BACKEND: str = "pynccl"
@@ -14,3 +17,53 @@ BACKEND: str = "pynccl"
 
 def world_size() -> int:
     return torch.cuda.device_count()
+
+
+def py_work_overrides() -> bool:
+    class _Probe(dist.Work):
+        def is_completed(self) -> bool:
+            return True
+
+    return dist.Work.is_completed(_Probe())
+
+
+_NCCL_OPS = frozenset(
+    {
+        "allgather",
+        "allreduce",
+        "alltoall",
+        "broadcast",
+        "recv",
+        "reduce",
+        "reduce_scatter",
+        "resume",
+        "send",
+        "shrink",
+        "split",
+        "suspend",
+    }
+)
+
+
+class _Recorder:
+    def __init__(self, comm: object, calls: list[str]) -> None:
+        self._comm = comm
+        self._calls = calls
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._comm, name)
+        if name not in _NCCL_OPS:
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            self._calls.append(name)
+            return attr(*args, **kwargs)
+
+        return call
+
+
+def nccl_calls(group: dist.ProcessGroup | None = None) -> list[str]:
+    backend = dist.get_backend_impl(group)
+    calls: list[str] = []
+    backend._comm = _Recorder(backend._comm, calls)
+    return calls
