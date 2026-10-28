@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 import nccl.core as nccl
 import pytest
@@ -18,7 +18,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
-from tests.distributed.backends.nccl._world import BACKEND, world_size
+from tests.distributed.backends.nccl._world import BACKEND, held_elsewhere, world_size
 from torch._C import _distributed_c10d as c10d
 from torch._C._distributed_c10d import ErrorType
 
@@ -77,6 +77,19 @@ def _reduce_scatter_in_batch(rank: int, ws: int) -> None:
     for i, out in enumerate(outputs):
         want = sum(100 * i + rank + src for src in range(ws))
         assert torch.all(out == want), (i, out[:4], want)
+
+
+@dist_worker(backend=BACKEND)
+def _coalesced_future_in_batch(rank: int, ws: int) -> None:
+    pg = dist.distributed_c10d._get_default_group()
+    device = torch.device("cuda", rank)
+    tensors = [torch.full((4,), float(rank + i), device="cuda") for i in range(2)]
+    pg._start_coalescing(device)
+    fut = dist.all_reduce_coalesced(tensors, async_op=True)
+    assert fut is not None
+    pg._end_coalescing(device).wait()
+    for i, t in enumerate(fut.wait()):
+        assert torch.all(t == sum(r + i for r in range(ws)))
 
 
 @dist_worker(backend=BACKEND)
@@ -184,17 +197,6 @@ def _failed_end_fails_pending_futures(rank: int, ws: int) -> None:
     dist.destroy_process_group(pg)
 
 
-def _held_elsewhere(lock: Any) -> bool:
-    def probe() -> bool:
-        if not lock.acquire(blocking=False):
-            return True
-        lock.release()
-        return False
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(probe).result()
-
-
 @dist_worker(backend=BACKEND)
 def _per_op_timeout_reaches_the_wait(rank: int, ws: int) -> None:
     pg = dist.new_group(backend=BACKEND)
@@ -229,7 +231,7 @@ def _failed_group_start_leaves_no_batch(rank: int, ws: int) -> None:
     with pytest.raises(RuntimeError, match="injected"):
         backend.start_coalescing()
     nccl.group_start = group_start
-    assert backend._batch is None and not _held_elsewhere(backend._comm_lock)
+    assert backend._batch is None and not held_elsewhere(backend._comm_lock)
     t = torch.ones(4, device="cuda")
     dist.all_reduce(t, group=pg)
     assert torch.all(t == ws)
@@ -270,6 +272,11 @@ def test_allgather_in_batch_copies_after_launch() -> None:
 def test_reduce_scatter_in_batch_keeps_its_input() -> None:
     ws = world_size()
     mp.spawn(_reduce_scatter_in_batch, args=(ws, store_path()), nprocs=ws)
+
+
+def test_coalesced_future_in_batch() -> None:
+    ws = world_size()
+    mp.spawn(_coalesced_future_in_batch, args=(ws, store_path()), nprocs=ws)
 
 
 def test_manual_batch() -> None:
