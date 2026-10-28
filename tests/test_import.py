@@ -13,6 +13,8 @@ import torchpyimpl
 
 SUBPACKAGES = [
     "torchpyimpl.distributed",
+    "torchpyimpl.distributed.backends",
+    "torchpyimpl.distributed.backends.nccl",
     "torchpyimpl.distributed.symmetric_memory",
 ]
 
