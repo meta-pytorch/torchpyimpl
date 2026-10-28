@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from nccl.bindings.nccl import Result
 
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
     from datetime import timedelta
 
     from torch._C._distributed_c10d import _DistributedBackendOptions
@@ -49,18 +51,41 @@ def _unique_id(store: dist.Store, rank: int) -> nccl.UniqueId:
     return nccl.UniqueId.from_bytes(bytes(store.get(_UNIQUE_ID_KEY)))
 
 
-def wait_ready(comm: nccl.Communicator, timeout: timedelta) -> None:
+def _async_state(
+    comm: nccl.Communicator, lock: AbstractContextManager[object]
+) -> tuple[Result, str]:
+    with lock:
+        if not comm.is_valid:
+            raise dist.DistBackendError(
+                "pynccl: the communicator was aborted or destroyed"
+            )
+        state = comm.get_async_error()
+        if state in (Result.Success, Result.InProgress):
+            return state, ""
+        return state, comm.get_last_error()
+
+
+def wait_ready(
+    comm: nccl.Communicator,
+    timeout: timedelta,
+    *,
+    abort: bool = True,
+    lock: AbstractContextManager[object] | None = None,
+) -> None:
+    guard = contextlib.nullcontext() if lock is None else lock
     deadline = time.monotonic() + timeout.total_seconds()
-    while (state := comm.get_async_error()) == Result.InProgress:
+    while (status := _async_state(comm, guard))[0] == Result.InProgress:
         if time.monotonic() > deadline:
-            comm.abort()
+            if abort:
+                comm.abort()
             raise dist.DistBackendError(
                 f"pynccl: communicator not ready within {timeout}"
             )
         time.sleep(0.001)
+    state, reason = status
     if state != Result.Success:
-        reason = comm.get_last_error()
-        comm.abort()
+        if abort:
+            comm.abort()
         raise dist.DistBackendError(f"pynccl: communicator failed ({state}): {reason}")
 
 

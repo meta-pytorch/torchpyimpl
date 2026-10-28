@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import time
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _NO_TIMEOUT = timedelta(0)
 
@@ -22,6 +26,7 @@ class NCCLWork(dist.Work):
         device: torch.device,
         stream: torch.cuda.Stream,
         result: list[torch.Tensor],
+        check: Callable[[], None],
         *,
         sync_host: bool = False,
     ) -> None:
@@ -31,12 +36,15 @@ class NCCLWork(dist.Work):
         self._event = torch.cuda.Event()
         self._event.record(stream)
         self._result = result
+        self._check = check
         self._sync_host = sync_host
 
     def wait(self, timeout: timedelta = _NO_TIMEOUT) -> bool:
+        self._check()
         if timeout > _NO_TIMEOUT:
             deadline = time.monotonic() + timeout.total_seconds()
             while not self._event.query():
+                self._check()
                 if time.monotonic() > deadline:
                     raise dist.DistBackendError(
                         f"pynccl: work did not complete within {timeout}"
@@ -46,12 +54,17 @@ class NCCLWork(dist.Work):
         current.wait_event(self._event)
         if self._sync_host and not current.is_capturing():
             self._event.synchronize()
+            self._check()
         return True
 
     def synchronize(self) -> None:
         self.wait()
 
     def is_completed(self) -> bool:
+        try:
+            self._check()
+        except dist.DistBackendError:
+            return True
         return self._event.query()
 
     def result(self) -> list[torch.Tensor]:

@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from typing import TYPE_CHECKING
 
 import nccl.core as nccl
 import torch
 import torch.distributed as dist
-from nccl.bindings.nccl import NCCLError
+from nccl.bindings.nccl import NCCLError, Result
+from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends._compat import BackendBase
 from torchpyimpl.distributed.backends.nccl._bootstrap import (
@@ -31,11 +34,13 @@ from torchpyimpl.distributed.backends.nccl._types import (
     single_tensor,
     to_nccl_reduce_op,
 )
+from torchpyimpl.distributed.backends.nccl._watchdog import Failure, OpWatch
 from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from datetime import timedelta
 
     from torch._C._distributed_c10d import (
         _DistributedBackendOptions,
@@ -44,6 +49,9 @@ if TYPE_CHECKING:
     )
 
     from torchpyimpl.distributed.backends.nccl._types import NcclReduceOp
+
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 
 class NCCLBackend(BackendBase):
@@ -65,12 +73,19 @@ class NCCLBackend(BackendBase):
                 store, rank, size, device, options.config, options._timeout
             )
         self._comm = comm
+        self._comm_lock = threading.RLock()
+        self._free_lock = threading.RLock()
         blocking = None if options.config is None else options.config.blocking
         self._blocking = blocking is None or bool(blocking)
         self._stream = torch.cuda.Stream(
             device=device, priority=-1 if options.is_high_priority_stream else 0
         )
         self._barrier_buf = torch.zeros(1, device=device)
+        self._failure = Failure(self._abort_comm, self._try_abort_comm)
+        self._watch = OpWatch(
+            self._failure, self._describe, device.index, self._async_error
+        )
+        self._seq = 0
 
     def __repr__(self) -> str:
         return (
@@ -98,12 +113,79 @@ class NCCLBackend(BackendBase):
         return self._comm.ptr
 
     def shutdown(self) -> None:
-        destroy_communicator(self._comm, self._device, self._options._timeout)
+        failed = self._failure.kind != ErrorType.SUCCESS
+        try:
+            with self._comm_lock, self._free_lock:
+                destroy_communicator(
+                    self._comm, self._device, self._options._timeout, failed=failed
+                )
+        finally:
+            self._watch.close()
 
     def abort(self) -> None:
-        if self._comm.is_valid:
-            with torch.cuda.device(self._device):
-                self._comm.abort()
+        self._failure.mark(
+            ErrorType.COMM_ERROR, f"pynccl: the communicator of {self} was aborted"
+        )
+        self._abort_comm()
+
+    def _abort_comm(self) -> None:
+        with self._free_lock:
+            if self._comm.is_valid:
+                with torch.cuda.device(self._device):
+                    self._comm.abort()
+
+    def _try_abort_comm(self) -> None:
+        if not self._free_lock.acquire(blocking=False):
+            logger.error(
+                "pynccl: an NCCL call on %s is in progress; the process stops "
+                "without an abort",
+                self,
+            )
+            return
+        try:
+            self._abort_comm()
+        finally:
+            self._free_lock.release()
+
+    def _check_comm(self) -> None:
+        if not self._comm.is_valid:
+            self._failure.check()
+            raise dist.DistBackendError(
+                f"pynccl: the communicator of {self} is shut down"
+            )
+
+    def _reduce_op(
+        self, reduce_op: dist.ReduceOp | dist.ReduceOp.RedOpType, tensor: torch.Tensor
+    ) -> NcclReduceOp:
+        with self._free_lock:
+            self._check_comm()
+            return to_nccl_reduce_op(self._comm, reduce_op, tensor)
+
+    def _async_error(self) -> tuple[ErrorType, str] | None:
+        if not self._comm_lock.acquire(blocking=False):
+            return None
+        try:
+            with self._free_lock:
+                if not self._comm.is_valid:
+                    return None
+                state = self._comm.get_async_error()
+                if state in (Result.Success, Result.InProgress):
+                    return None
+                reason = self._comm.get_last_error()
+        finally:
+            self._comm_lock.release()
+        kind = (
+            ErrorType.REMOTE_ERROR
+            if state == Result.RemoteError
+            else ErrorType.COMM_ERROR
+        )
+        return kind, f"pynccl: NCCL reported {state} on {self}: {reason}"
+
+    def get_error(self) -> ErrorType:
+        return self._failure.kind
+
+    def set_timeout(self, timeout: timedelta) -> None:
+        self._options._timeout = timeout
 
     def _single(self, tensors: Sequence[torch.Tensor], op: str) -> torch.Tensor:
         tensor = single_tensor(tensors, op)
@@ -127,28 +209,59 @@ class NCCLBackend(BackendBase):
         reduce_op: NcclReduceOp | None = None,
         result: list[torch.Tensor] | None = None,
         sync_host: bool = False,
+        timeout: timedelta | None = None,
     ) -> NCCLWork:
+        self._failure.check()
+        if timeout is None or timeout.total_seconds() <= 0:
+            timeout = self._options._timeout
+        self._seq += 1
+        seq = self._seq
         stream = self._op_stream(async_op)
         try:
-            with torch.cuda.device(self._device), torch.cuda.stream(stream):
-                enqueue(stream.cuda_stream)
+            with (
+                self._comm_lock,
+                torch.cuda.device(self._device),
+                torch.cuda.stream(stream),
+            ):
+                with self._free_lock:
+                    self._check_comm()
+                    enqueue(stream.cuda_stream)
                 if not self._blocking:
-                    wait_ready(self._comm, self._options._timeout)
+                    wait_ready(self._comm, timeout, abort=False, lock=self._free_lock)
         except NCCLError as e:
-            raise dist.DistBackendError(f"pynccl {op} failed: {e}") from e
+            msg = f"{self._describe(op, seq)} failed: {e}"
+            if e.status not in (Result.InvalidArgument, Result.InvalidUsage):
+                remote = e.status == Result.RemoteError
+                kind = ErrorType.REMOTE_ERROR if remote else ErrorType.COMM_ERROR
+                self._failure.fail(kind, msg)
+            raise dist.DistBackendError(msg) from e
+        except dist.DistBackendError as e:
+            self._failure.fail(ErrorType.COMM_ERROR, str(e))
+            raise
         finally:
             if reduce_op is not None:
-                reduce_op.close()
+                with self._free_lock:
+                    reduce_op.close()
         if stream is self._stream:
             for t in tensors:
                 t.record_stream(stream)
             if reduce_op is not None and reduce_op.scalar is not None:
                 reduce_op.scalar.record_stream(stream)
-        return NCCLWork(
+        work = NCCLWork(
             self._device,
             stream,
             result if result is not None else [],
+            self._failure.check,
             sync_host=sync_host,
+        )
+        if not stream.is_capturing():
+            self._watch.add(work._event, stream.cuda_stream, timeout, op, seq)
+        return work
+
+    def _describe(self, op: str, seq: int) -> str:
+        return (
+            f"pynccl {op} #{seq} on rank {self.rank()} of group "
+            f"{self._options.group_name!r}"
         )
 
     def allreduce(
@@ -156,7 +269,7 @@ class NCCLBackend(BackendBase):
     ) -> NCCLWork:
         tensor = self._single(tensors, "allreduce")
         buf = nccl_view(tensor)
-        op = to_nccl_reduce_op(self._comm, opts.reduceOp, tensor)
+        op = self._reduce_op(opts.reduceOp, tensor)
         return self._launch(
             "allreduce",
             opts.asyncOp,
@@ -164,6 +277,7 @@ class NCCLBackend(BackendBase):
             (tensor,),
             reduce_op=op,
             result=[tensor],
+            timeout=opts.timeout,
         )
 
     def barrier(self, opts: BarrierOptions) -> NCCLWork:
@@ -174,6 +288,7 @@ class NCCLBackend(BackendBase):
             lambda s: self._comm.allreduce(buf, buf, nccl.SUM, stream=s),
             (buf,),
             sync_host=True,
+            timeout=opts.timeout,
         )
 
 
