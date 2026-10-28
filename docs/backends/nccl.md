@@ -71,8 +71,10 @@ Behavior follows ProcessGroupNCCL unless noted.
   the host, except for `barrier` or when given a timeout. In a CUDA graph
   capture, `barrier` does not block the host. `get_future()` is CUDA-aware:
   it completes at once, and consumers are stream-ordered after the op.
-- **Timeouts.** The `torch.distributed` watchdog tracks every op. An op that
-  misses its timeout (per-op, else the group's) aborts the communicator; that
+- **Timeouts.** Every op is watched: one thread per process polls the
+  communicators' in-flight ops every `TORCH_WATCHDOG_POLL_INTERVAL_SECS`
+  (default 1 s), skipping ops captured into CUDA graphs. An op that misses
+  its timeout (per-op, else the group's) aborts the communicator; that
   op's work and every later op raise `DistBackendError`, and `get_error()`
   reports `TIMEOUT`. The process keeps running.
 - **Coalescing.** `start_coalescing`/`end_coalescing` (and
@@ -117,13 +119,14 @@ Behavior follows ProcessGroupNCCL unless noted.
 ## Performance
 
 `benchmarks/backends/bench_collectives.py` compares backends. On 8 H100s
-(NCCL 2.32.3, PyTorch nightly 2026-10-24), pynccl is within about 3% of
-`nccl` at 256 MiB. Smaller messages are host-bound. pynccl uses about
-190-250 us of host time for each op, and `nccl` uses about 30-40 us, so
-small messages take 6-11x as long. On one rank, the nccl4py call takes 5
-us. The per-op watchdog timer (`torch.distributed._watchdog.stream_timeout`)
-uses most of the remaining time, and the Python code of the backend and
-the c10d dispatch use about 70 us.
+(NCCL 2.32.3, PyTorch nightly 2026-10-24), pynccl is within about 7% of
+`nccl` from 64 MiB up, and within about 2% at 256 MiB. Smaller messages
+are host-bound. pynccl uses about 80-100 us of host time for each op, and
+`nccl` uses about 30-40 us, so small messages take 2-3x as long. At 16
+MiB, `all_reduce` is within about 3%, but `all_gather_into_tensor` and
+`reduce_scatter_tensor` take 1.4-1.6x as long. Of the host time of
+pynccl, the c10d PyBackend dispatch uses about 22 us and the nccl4py call
+uses about 5 us.
 
 ## Testing
 

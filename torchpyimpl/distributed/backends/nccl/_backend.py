@@ -35,7 +35,7 @@ from torchpyimpl.distributed.backends.nccl._types import (
     single_tensor,
     to_nccl_reduce_op,
 )
-from torchpyimpl.distributed.backends.nccl._watchdog import Failure, watch
+from torchpyimpl.distributed.backends.nccl._watchdog import Failure, OpWatch
 from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 
 
@@ -59,6 +59,24 @@ if TYPE_CHECKING:
     )
 
     from torchpyimpl.distributed.backends.nccl._types import NcclReduceOp
+
+
+@contextlib.contextmanager
+def on_stream(device: int, stream: torch.cuda.Stream) -> Iterator[None]:
+    prev_device = torch.cuda.current_device()
+    if prev_device != device:
+        torch.cuda.set_device(device)
+    prev_stream = torch.cuda.current_stream(device)
+    switch = prev_stream != stream
+    if switch:
+        torch.cuda.set_stream(stream)
+    try:
+        yield
+    finally:
+        if switch:
+            torch.cuda.set_stream(prev_stream)
+        if prev_device != device:
+            torch.cuda.set_device(prev_device)
 
 
 @dataclass
@@ -116,6 +134,7 @@ class NCCLBackend(BackendBase):
         )
         self._barrier_buf = torch.zeros(1, device=device)
         self._failure = Failure(self.abort)
+        self._watch = OpWatch(self._failure, self._describe, device.index)
         self._seq = 0
         self._batch: _Batch | None = None
 
@@ -199,7 +218,7 @@ class NCCLBackend(BackendBase):
         return list(tensors)
 
     def _op_stream(self, async_op: bool) -> torch.cuda.Stream:
-        current = torch.cuda.current_stream(self._device)
+        current = torch.cuda.current_stream(self._device.index)
         if not async_op:
             return current
         self._stream.wait_stream(current)
@@ -297,7 +316,7 @@ class NCCLBackend(BackendBase):
     ) -> NCCLWork:
         stream = self._op_stream(async_op)
         try:
-            with torch.cuda.device(self._device), torch.cuda.stream(stream):
+            with on_stream(self._device.index, stream):
                 enqueue(stream.cuda_stream)
         except BaseException as e:
             self._batch = None
@@ -345,7 +364,7 @@ class NCCLBackend(BackendBase):
         reduce_ops: list[NcclReduceOp],
     ) -> Iterator[None]:
         try:
-            with torch.cuda.device(self._device), torch.cuda.stream(stream):
+            with on_stream(self._device.index, stream):
                 yield
         except NCCLError as e:
             msg = f"{self._describe(op, seq)} failed: {e}"
@@ -380,10 +399,10 @@ class NCCLBackend(BackendBase):
                     r.scalar.record_stream(stream)
         if timeout is None or timeout.total_seconds() <= 0:
             timeout = self._options._timeout
-        with torch.cuda.device(self._device), torch.cuda.stream(stream):
-            watch(self._failure, lambda: self._describe(op, seq), timeout)
-            event = torch.cuda.Event()
-            event.record(stream)
+        event = torch.cuda.Event()
+        event.record(stream)
+        if not torch.cuda.is_current_stream_capturing():
+            self._watch.add(event, stream.cuda_stream, timeout, op, seq)
         return NCCLWork(
             self._device,
             stream,

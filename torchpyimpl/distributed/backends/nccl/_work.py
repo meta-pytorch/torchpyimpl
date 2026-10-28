@@ -56,7 +56,7 @@ class NCCLWork(dist.Work):
                         f"pynccl: work did not complete within {timeout}"
                     )
                 time.sleep(1e-4)
-        current = torch.cuda.current_stream(self._device)
+        current = torch.cuda.current_stream(self._device.index)
         current.wait_event(event)
         if self._sync_host and not current.is_capturing():
             event.synchronize()

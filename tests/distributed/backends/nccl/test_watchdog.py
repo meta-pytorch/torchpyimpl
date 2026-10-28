@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import time
 from datetime import timedelta
 
@@ -18,7 +21,7 @@ from tests.distributed._dist_worker import dist_worker, free_port
 from tests.distributed.backends.nccl._world import BACKEND, world_size
 from torch._C._distributed_c10d import ErrorType
 
-from torchpyimpl.distributed.backends.nccl._watchdog import Failure
+from torchpyimpl.distributed.backends.nccl._watchdog import _Poller, Failure, OpWatch
 
 
 def test_failure_records_first_error_and_aborts_once() -> None:
@@ -30,6 +33,121 @@ def test_failure_records_first_error_and_aborts_once() -> None:
     assert failure.kind == ErrorType.TIMEOUT and aborts == [1]
     with pytest.raises(dist.DistBackendError, match="first"):
         failure.check()
+
+
+class _Event:
+    def __init__(self, done: bool = False) -> None:
+        self.done = done
+
+    def query(self) -> bool:
+        return self.done
+
+
+def _op_watch() -> tuple[OpWatch, list[tuple[ErrorType, str]]]:
+    failures: list[tuple[ErrorType, str]] = []
+    failure = Failure(lambda: None)
+    failure.fail = lambda kind, msg: failures.append((kind, msg))  # type: ignore[method-assign]
+    return OpWatch(failure, lambda op, seq: f"{op} #{seq}", 0), failures
+
+
+def test_op_watch_fails_on_overdue_op() -> None:
+    watch, failures = _op_watch()
+    done, hung = _Event(done=True), _Event()
+    watch.add(done, 1, timedelta(seconds=1), "broadcast", 1)  # pyrefly: ignore
+    watch.add(hung, 1, timedelta(seconds=1), "allreduce", 2)  # pyrefly: ignore
+    watch.poll(time.monotonic())
+    assert failures == []
+    watch.poll(time.monotonic() + 2)
+    assert failures == [
+        (ErrorType.TIMEOUT, "allreduce #2 did not complete within 0:00:01")
+    ]
+
+
+def test_op_watch_drops_completed_ops_per_stream() -> None:
+    watch, failures = _op_watch()
+    slow = _Event()
+    watch.add(slow, 1, timedelta(hours=1), "allreduce", 1)  # pyrefly: ignore
+    fast = [_Event(done=True) for _ in range(5)]
+    for i, e in enumerate(fast):
+        watch.add(e, 2, timedelta(hours=1), "allreduce", 2 + i)  # pyrefly: ignore
+    watch.add(_Event(), 2, timedelta(hours=1), "allreduce", 7)  # pyrefly: ignore
+    watch.poll(time.monotonic())
+    assert [len(ops) for ops in watch._streams.values()] == [1, 1]
+    slow.done = True
+    watch.poll(time.monotonic())
+    assert [len(ops) for ops in watch._streams.values()] == [0, 1]
+    assert failures == []
+
+
+def test_op_watch_trims_while_adding() -> None:
+    watch, _ = _op_watch()
+    for i in range(OpWatch._TRIM_EVERY * 4):
+        watch.add(
+            _Event(done=True), 1, timedelta(hours=1), "allreduce", i
+        )  # pyrefly: ignore
+    assert len(watch._streams[1]) < OpWatch._TRIM_EVERY
+
+
+class _PendingCudaEvent:
+    def __init__(self) -> None:
+        self._event = torch.cuda.Event()
+        self._event.record()
+
+    def query(self) -> bool:
+        self._event.query()
+        return False
+
+
+@pytest.mark.gpu
+def test_poller_does_not_invalidate_graph_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    watch, failures = _op_watch()
+    monkeypatch.setattr(_Poller.get(0), "_interval", 1e-3)
+    watch.add(
+        _PendingCudaEvent(), 1, timedelta(hours=1), "allreduce", 1
+    )  # pyrefly: ignore
+    x = torch.zeros(1, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        x.add_(1)
+        time.sleep(1.2)
+        x.add_(1)
+    graph.replay()
+    assert x.item() == 2
+    assert failures == []
+
+
+_EXIT_WITH_PENDING_OPS = """
+import os, sys
+import torch
+import torch.distributed as dist
+os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=sys.argv[1])
+device = torch.device("cuda", 0)
+torch.cuda.set_device(device)
+dist.init_process_group("pynccl", rank=0, world_size=1, device_id=device)
+t = torch.ones(1024, device=device)
+for _ in range(2000):
+    dist.all_reduce(t, async_op=True)
+"""
+
+
+@pytest.mark.gpu
+def test_process_exits_cleanly_with_pending_ops() -> None:
+    env = {**os.environ, "TORCH_WATCHDOG_POLL_INTERVAL_SECS": "0.0005"}
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _EXIT_WITH_PENDING_OPS, str(free_port())],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(8)
+    ]
+    for proc in procs:
+        _, err = proc.communicate(timeout=100)
+        assert proc.returncode == 0, err[-4000:]
 
 
 @dist_worker(backend=BACKEND)
