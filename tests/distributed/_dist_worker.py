@@ -41,11 +41,13 @@ def dist_worker(fn: Worker) -> Worker: ...
 
 
 @overload
-def dist_worker(*, backend: str) -> Callable[[Worker], Worker]: ...
+def dist_worker(
+    *, backend: str, bind_device: bool = True
+) -> Callable[[Worker], Worker]: ...
 
 
 def dist_worker(
-    fn: Worker | None = None, *, backend: str = "nccl"
+    fn: Worker | None = None, *, backend: str = "nccl", bind_device: bool = True
 ) -> Worker | Callable[[Worker], Worker]:
     def wrap(fn: Worker) -> Worker:
         @functools.wraps(fn)
@@ -57,7 +59,10 @@ def dist_worker(
                 WORLD_SIZE=str(world_size),
                 LOCAL_RANK=str(rank),
             )
-            if backend == "nccl":
+            torch.set_num_threads(max(1, (os.cpu_count() or 1) // world_size))
+            if backend == "gloo":
+                dist.init_process_group(backend, rank=rank, world_size=world_size)
+            elif bind_device:
                 device = torch.device(f"cuda:{rank}")
                 torch.cuda.set_device(device)
                 dist.init_process_group(

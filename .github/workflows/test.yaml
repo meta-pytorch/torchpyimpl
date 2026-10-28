@@ -95,7 +95,7 @@ jobs:
       contents: read
     with:
       test-infra-ref: a1a8f075de6859c2130f960ed710871b5f99ac19
-      timeout: 60
+      timeout: 150
       runner: mt-l-x86aavx2-45-167-a10g-4
       gpu-arch-type: cuda
       gpu-arch-version: "13.0"
@@ -114,7 +114,7 @@ jobs:
       contents: read
     with:
       test-infra-ref: a1a8f075de6859c2130f960ed710871b5f99ac19
-      timeout: 60
+      timeout: 150
       runner: mt-l-x86iamx-88-900-h100-4
       gpu-arch-type: cuda
       gpu-arch-version: "13.0"

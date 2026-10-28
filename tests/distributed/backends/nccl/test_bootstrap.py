@@ -25,7 +25,7 @@ from torchpyimpl.distributed.backends.nccl._bootstrap import (
     resolve_device,
     wait_ready,
 )
-from torchpyimpl.distributed.backends.nccl._options import NCCLOptions
+from torchpyimpl.distributed.backends.nccl._options import nccl_config, NCCLOptions
 
 
 def _opts(pg: Any = None, ranks: list[int] | None = None, rank: int = 0) -> Any:
@@ -60,6 +60,23 @@ def test_options_defaults() -> None:
     )
     assert opts.config is config and opts.is_high_priority_stream
     assert opts._timeout == timedelta(seconds=5)
+
+
+def test_process_group_nccl_config_translates() -> None:
+    assert nccl_config(None) is None
+    native = nccl.NCCLConfig(blocking=False)
+    assert nccl_config(native) is native
+    config = dist.ProcessGroupNCCL.Options().config
+    assert nccl_config(config) == nccl.NCCLConfig()
+    config.blocking = 0
+    config.max_ctas = 8
+    config.cta_policy = 1
+    config.net_name = "Socket"
+    assert nccl_config(config) == nccl.NCCLConfig(
+        blocking=False, max_ctas=8, cta_policy=nccl.CTAPolicy(1), net_name="Socket"
+    )
+    with pytest.raises(TypeError, match="pynccl config must be"):
+        nccl_config(object())
 
 
 def test_resolve_device_prefers_bound_device() -> None:
