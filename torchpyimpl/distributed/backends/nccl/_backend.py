@@ -86,10 +86,13 @@ def _rows(tensor: torch.Tensor) -> torch.Tensor:
     return view.as_strided((rows, per_row), (per_row, 1))
 
 
+_SHRINK_ABORT = 0x01
+
+
 class NCCLBackend(BackendBase):
     def __init__(
         self,
-        store: dist.Store,
+        store: dist.Store | None,
         rank: int,
         size: int,
         options: NCCLOptions,
@@ -101,6 +104,8 @@ class NCCLBackend(BackendBase):
         self._options = options
         self._device = device
         if comm is None:
+            if store is None:
+                raise ValueError("pynccl: a store is required to create a communicator")
             comm = create_communicator(
                 store, rank, size, device, options.config, options._timeout
             )
@@ -152,6 +157,24 @@ class NCCLBackend(BackendBase):
 
     def set_timeout(self, timeout: timedelta) -> None:
         self._options._timeout = timeout
+
+    def _derive_options(
+        self, ranks: list[int], opts: BackendBase.Options | None
+    ) -> NCCLOptions:
+        parent = self._options
+        child = NCCLOptions(
+            nccl_config(getattr(opts, "config", None)) or parent.config,
+            is_high_priority_stream=getattr(
+                opts, "is_high_priority_stream", parent.is_high_priority_stream
+            ),
+            timeout=opts._timeout if opts is not None else parent._timeout,
+        )
+        parent_global = parent.global_ranks_in_group
+        child.global_ranks_in_group = (
+            [parent_global[r] for r in ranks] if parent_global else ranks
+        )
+        child.group_name = opts.group_name if opts is not None else parent.group_name
+        return child
 
     def _single(self, tensors: Sequence[torch.Tensor], op: str) -> torch.Tensor:
         tensor = single_tensor(tensors, op)
@@ -937,7 +960,7 @@ class NCCLBackend(BackendBase):
     ) -> Self | None:
         self._failure.check()
         ranks = list(ranks)
-        options = self._child_options(ranks, opts)
+        options = self._derive_options(ranks, opts)
         member = self.rank() in ranks
         with torch.cuda.device(self._device):
             comm = self._comm.split(
@@ -962,23 +985,46 @@ class NCCLBackend(BackendBase):
         with torch.cuda.device(self._device):
             self._comm.split(color=None)
 
-    def _child_options(
-        self, ranks: list[int], opts: BackendBase.Options | None
-    ) -> NCCLOptions:
-        parent = self._options
-        child = NCCLOptions(
-            getattr(opts, "config", None) or parent.config,
-            is_high_priority_stream=getattr(
-                opts, "is_high_priority_stream", parent.is_high_priority_stream
-            ),
-            timeout=opts._timeout if opts is not None else parent._timeout,
+    @property
+    def supports_shrinking(self) -> bool:
+        return True
+
+    def shrink(
+        self,
+        ranks_to_exclude: Sequence[int],
+        shrink_flags: int = 0,
+        opts_override: BackendBase.Options | None = None,
+    ) -> Self:
+        excluded = sorted(set(ranks_to_exclude))
+        if self.rank() in excluded:
+            raise ValueError("pynccl shrink: excluded ranks must not call shrink")
+        abort = bool(shrink_flags & _SHRINK_ABORT)
+        if not abort:
+            self._failure.check()
+        remaining = [r for r in range(self.size()) if r not in excluded]
+        options = self._derive_options(remaining, opts_override)
+        flag = nccl.CommShrinkFlag.ABORT if abort else nccl.CommShrinkFlag.DEFAULT
+        with torch.cuda.device(self._device):
+            comm = self._comm.shrink(excluded, config=options.config, flag=flag)
+            wait_ready(comm, options._timeout)
+        if abort:
+            self.abort()
+        return type(self)(
+            None,
+            remaining.index(self.rank()),
+            len(remaining),
+            options,
+            self._device,
+            comm=comm,
         )
-        parent_global = parent.global_ranks_in_group
-        child.global_ranks_in_group = (
-            [parent_global[r] for r in ranks] if parent_global else ranks
-        )
-        child.group_name = opts.group_name if opts is not None else ""
-        return child
+
+    def suspend(self) -> None:
+        with torch.cuda.device(self._device):
+            self._comm.suspend(nccl.CommSuspendFlag.MEM)
+
+    def resume(self) -> None:
+        with torch.cuda.device(self._device):
+            self._comm.resume()
 
 
 def _backend_options(
