@@ -44,6 +44,10 @@ if TYPE_CHECKING:
         _DistributedBackendOptions,
         AllreduceOptions,
         BarrierOptions,
+        BroadcastOptions,
+        GatherOptions,
+        ReduceOptions,
+        ScatterOptions,
     )
 
     from torchpyimpl.distributed.backends.nccl._types import NcclReduceOp
@@ -119,6 +123,23 @@ class NCCLBackend(BackendBase):
         tensor = single_tensor(tensors, op)
         check_tensor(tensor, self._device)
         return tensor
+
+    def _peer_tensors(
+        self, tensors: Sequence[torch.Tensor], like: torch.Tensor, op: str
+    ) -> list[torch.Tensor]:
+        if len(tensors) != self.size():
+            raise ValueError(
+                f"pynccl {op} expects {self.size()} tensors, one per rank, got "
+                f"{len(tensors)}"
+            )
+        for t in tensors:
+            check_tensor(t, self._device)
+            if t.dtype != like.dtype or t.numel() != like.numel():
+                raise ValueError(
+                    f"pynccl {op}: every tensor must match the {like.dtype} input "
+                    f"of {like.numel()} elements, got {t.dtype} with {t.numel()}"
+                )
+        return list(tensors)
 
     def _op_stream(self, async_op: bool) -> torch.cuda.Stream:
         current = torch.cuda.current_stream(self._device)
@@ -209,6 +230,134 @@ class NCCLBackend(BackendBase):
             sync_host=True,
             timeout=opts.timeout,
         )
+
+    def broadcast(
+        self, tensors: Sequence[torch.Tensor], opts: BroadcastOptions
+    ) -> NCCLWork:
+        tensor = self._single(tensors, "broadcast")
+        buf, root = nccl_view(tensor), opts.rootRank
+        return self._launch(
+            "broadcast",
+            opts.asyncOp,
+            lambda s: self._comm.broadcast(buf, buf, root, stream=s),
+            (tensor,),
+            result=[tensor],
+            timeout=opts.timeout,
+        )
+
+    def reduce(self, tensors: Sequence[torch.Tensor], opts: ReduceOptions) -> NCCLWork:
+        tensor = self._single(tensors, "reduce")
+        buf, root = nccl_view(tensor), opts.rootRank
+        op = to_nccl_reduce_op(self._comm, opts.reduceOp, tensor)
+        return self._launch(
+            "reduce",
+            opts.asyncOp,
+            lambda s: self._comm.reduce(buf, buf, op.op, root=root, stream=s),
+            (tensor,),
+            reduce_op=op,
+            result=[tensor],
+            timeout=opts.timeout,
+        )
+
+    def gather(
+        self,
+        output_tensors: Sequence[Sequence[torch.Tensor]],
+        input_tensors: Sequence[torch.Tensor],
+        opts: GatherOptions,
+    ) -> NCCLWork:
+        inp = self._single(input_tensors, "gather")
+        root = opts.rootRank
+        outputs = self._root_tensors(output_tensors, inp, root, "gather")
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                if self.rank() != root:
+                    self._comm.send(nccl_view(inp), root, stream=s)
+                    return
+                for peer, out in enumerate(outputs):
+                    if peer == root:
+                        out.copy_(inp)
+                    else:
+                        self._comm.recv(nccl_view(out), peer, stream=s)
+
+        return self._launch(
+            "gather",
+            opts.asyncOp,
+            enqueue,
+            (inp, *outputs),
+            result=outputs,
+            timeout=opts.timeout,
+        )
+
+    def gather_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: GatherOptions
+    ) -> NCCLWork:
+        check_tensor(input, self._device)
+        root = opts.rootRank
+        if self.rank() == root:
+            check_tensor(output, self._device)
+            if (
+                output.dtype != input.dtype
+                or output.numel() != self.size() * input.numel()
+            ):
+                raise ValueError(
+                    "pynccl gather_single: output must have the input's dtype and "
+                    "world_size times its elements"
+                )
+        send, recv = nccl_view(input), nccl_view(output)
+        return self._launch(
+            "gather_single",
+            opts.asyncOp,
+            lambda s: self._comm.gather(send, recv, root=root, stream=s),
+            (input, output),
+            result=[output],
+            timeout=opts.timeout,
+        )
+
+    def scatter(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[Sequence[torch.Tensor]],
+        opts: ScatterOptions,
+    ) -> NCCLWork:
+        out = self._single(output_tensors, "scatter")
+        root = opts.rootRank
+        inputs = self._root_tensors(input_tensors, out, root, "scatter")
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                if self.rank() != root:
+                    self._comm.recv(nccl_view(out), root, stream=s)
+                    return
+                for peer, t in enumerate(inputs):
+                    if peer == root:
+                        out.copy_(t)
+                    else:
+                        self._comm.send(nccl_view(t), peer, stream=s)
+
+        return self._launch(
+            "scatter",
+            opts.asyncOp,
+            enqueue,
+            (out, *inputs),
+            result=[out],
+            timeout=opts.timeout,
+        )
+
+    def _root_tensors(
+        self,
+        lists: Sequence[Sequence[torch.Tensor]],
+        like: torch.Tensor,
+        root: int,
+        op: str,
+    ) -> list[torch.Tensor]:
+        if self.rank() != root:
+            if any(lists):
+                raise ValueError(f"pynccl {op}: only the root rank takes a tensor list")
+            return []
+        if len(lists) != 1:
+            raise ValueError(f"pynccl {op} expects one tensor list on the root rank")
+        return self._peer_tensors(lists[0], like, op)
 
 
 def _backend_options(
