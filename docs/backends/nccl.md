@@ -142,14 +142,15 @@ Behavior follows ProcessGroupNCCL unless noted.
 ## Performance
 
 `benchmarks/backends/bench_collectives.py` compares backends. On 8 H100s
-(NCCL 2.32.3, PyTorch nightly 2026-10-24), pynccl is within about 6% of
+(NCCL 2.32.3, PyTorch nightly 2026-10-24), pynccl is within about 7% of
 `nccl` from 64 MiB up, and within about 2% at 256 MiB. Smaller messages
-are host-bound. pynccl uses about 110-150 us of host time for each op, and
-`nccl` uses about 30-60 us, so small messages take 3-4x as long. At 16
-MiB, `all_reduce` takes about 1.2x as long, and `all_gather_into_tensor`
-and `reduce_scatter_tensor` take about 2x as long. On one rank, a 1 KiB
-`all_reduce` uses about 70 us of host time. Of this time, the c10d
-PyBackend dispatch uses about 22 us and the nccl4py call uses about 5 us.
+are host-bound. pynccl uses about 80-100 us of host time for each op, and
+`nccl` uses about 30-40 us, so small messages take 2-3x as long. At 16
+MiB, `all_reduce` is within about 3%, but `all_gather_into_tensor` and
+`reduce_scatter_tensor` take 1.4-1.6x as long. On one rank, a 1 KiB
+`all_reduce` uses about 46 us of host time, and `nccl` uses about 14 us.
+Of the 46 us, the c10d PyBackend dispatch uses about 22 us and the
+nccl4py call uses about 5 us.
 
 ## Testing
 
