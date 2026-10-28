@@ -123,6 +123,12 @@ class OpWatch:
             self._async_error = None
             self._streams.clear()
 
+    def idle(self) -> bool:
+        with self._lock:
+            return all(
+                _completed_prefix(ops) == len(ops) for ops in self._streams.values()
+            )
+
     def poll(self, now: float) -> None:
         async_error = self._async_error
         if async_error is not None and (error := async_error()):
