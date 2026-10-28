@@ -13,6 +13,7 @@ on regular `torch.Tensor`s, and require no C++ build.
 | Component | Module | Status |
 |---|---|---|
 | Symmetric memory | `torchpyimpl.distributed.symmetric_memory` | In progress |
+| NCCL process-group backend (`pynccl`, [docs](docs/backends/nccl.md)) | `torchpyimpl.distributed.backends.nccl` | In progress |
 
 Design notes: [`docs/symmetric_memory`](docs/symmetric_memory/README.md).
 
