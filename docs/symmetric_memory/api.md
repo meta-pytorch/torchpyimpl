@@ -65,6 +65,18 @@ The handle also carries `group_name`, the group it was rendezvoused on, as
 torch's `hdl.group_name`. A buffer rendezvoused on two groups has two handles,
 one per group. The handle holds its group weakly.
 
+## CUDA graphs
+
+You cannot capture an allocation or the first rendezvous of a buffer on a
+group. If the current stream is capturing a graph, both raise `RuntimeError`,
+as in torch. `empty()` raises only if it allocates a new block. Allocate the
+buffer and call `rendezvous` before you start capture.
+
+You can capture later `rendezvous` calls on the same buffer and group, also
+for a new view of the buffer. You can also capture `barrier`, `put_signal` and
+`wait_signal`. Each rank must replay the graph the same number of times,
+because each replay does one side of the synchronization.
+
 ## The handle contract
 
 | accessor | returns | offset convention |
