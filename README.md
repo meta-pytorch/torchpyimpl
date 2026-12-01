@@ -33,9 +33,11 @@ Each symmetric memory feature needs specific hardware:
 | Peer buffers, `fabric` transport | Fabric-capable GPUs (GB200, GB300, H100 with NVSwitch) and an IMEX channel |
 | Multicast (`multimem`) | GPUs that report `CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED` (NVSwitch systems) |
 
-The backend uses the `fabric` transport when the device supports it. If the
-node has no IMEX channel, set `TORCHPYIMPL_CUDA_IPC_TRANSPORT=fd`. The tests
-skip the cases that need hardware that the node does not have. CI uses A10G
+The backend uses the `fabric` transport if the device can create, export and
+import a fabric handle. If it cannot, for example because the node has no IMEX
+channel, the backend uses the `fd` transport. To select a transport, set
+`TORCHPYIMPL_CUDA_IPC_TRANSPORT` to `fabric` or `fd`. The tests skip the cases
+that need hardware that the node does not have. CI uses A10G
 GPUs, which have no peer-to-peer access and no multicast. Thus, CI skips those
 tests.
 
