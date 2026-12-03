@@ -89,7 +89,7 @@ jobs:
   gpu-test:
     if: github.repository_owner == 'meta-pytorch'
     name: GPU tests
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@a1a8f075de6859c2130f960ed710871b5f99ac19
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@415810dbc9fba1846c86594464a1afc36f361618
     permissions:
       id-token: write
       contents: read
