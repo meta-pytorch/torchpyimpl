@@ -64,7 +64,7 @@ def _resolve_transport(device: int) -> IpcHandleType:
     if requested == "fd":
         _require(cu_device_supports_posix_fd(device), device, "POSIX-fd")
         return IpcHandleType.POSIX_FD
-    if cu_device_supports_fabric(device):
+    if cu_device_supports_fabric(device) and cu_fabric_handles_usable(device):
         return IpcHandleType.FABRIC
     _require(cu_device_supports_posix_fd(device), device, "POSIX-fd")
     return IpcHandleType.POSIX_FD
@@ -140,6 +140,45 @@ def cu_device_supports_fabric(device: int) -> bool:
     attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
     err, val = driver.cuDeviceGetAttribute(attr, device)
     return err == driver.CUresult.CUDA_SUCCESS and int(val) == 1
+
+
+@functools.cache
+def cu_fabric_handles_usable(device: int) -> bool:
+    _cuda._init()
+    prop = _alloc_prop(device, IpcHandleType.FABRIC)
+    err, gran = driver.cuMemGetAllocationGranularity(
+        prop,
+        driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+    )
+    if err != driver.CUresult.CUDA_SUCCESS:
+        return _fabric_unusable(device, "cuMemGetAllocationGranularity", err)
+    err, handle = driver.cuMemCreate(int(gran), prop, 0)
+    if err != driver.CUresult.CUDA_SUCCESS:
+        return _fabric_unusable(device, "cuMemCreate", err)
+    try:
+        err, shared = driver.cuMemExportToShareableHandle(handle, _FABRIC, 0)
+        if err != driver.CUresult.CUDA_SUCCESS:
+            return _fabric_unusable(device, "cuMemExportToShareableHandle", err)
+        err, imported = driver.cuMemImportFromShareableHandle(
+            bytes(shared.data), _FABRIC
+        )
+        if err != driver.CUresult.CUDA_SUCCESS:
+            return _fabric_unusable(device, "cuMemImportFromShareableHandle", err)
+        driver.cuMemRelease(imported)
+        return True
+    finally:
+        driver.cuMemRelease(handle)
+
+
+def _fabric_unusable(device: int, what: str, err: object) -> bool:
+    logger.info(
+        "Device %d cannot use fabric handles: %s returned %s. The CUDA-IPC "
+        "backend uses the fd transport.",
+        device,
+        what,
+        err,
+    )
+    return False
 
 
 @functools.cache

@@ -147,9 +147,7 @@ def _launch_pair(
         kernel = _torchpyimpl_wait_signal_kernel(
             pads_addr, rank, peer_rank, timeout_ns, world_size, channel, bounded
         )
-    kernel.launch(
-        grid=[1, 1, 1], block=[threads, 1, 1], cluster=(1, 1, 1), smem=0, stream=stream
-    )
+    kernel.launch(grid=[1, 1, 1], block=[threads, 1, 1], smem=0, stream=stream)
 
 
 @cute.jit
@@ -165,9 +163,7 @@ def _launch_barrier(
 ) -> None:
     _torchpyimpl_signal_barrier_kernel(
         pads_addr, rank, timeout_ns, world_size, channel, bounded
-    ).launch(
-        grid=[1, 1, 1], block=[threads, 1, 1], cluster=(1, 1, 1), smem=0, stream=stream
-    )
+    ).launch(grid=[1, 1, 1], block=[threads, 1, 1], smem=0, stream=stream)
 
 
 def _threads(world_size: int) -> int:

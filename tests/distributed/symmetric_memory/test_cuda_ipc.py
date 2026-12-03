@@ -38,6 +38,20 @@ def test_cuda_ipc_transport_env_is_validated(
         _cuda_ipc.reset_transport()
 
 
+@pytest.mark.parametrize(
+    ("usable", "expected"),
+    [(True, IpcHandleType.FABRIC), (False, IpcHandleType.POSIX_FD)],
+)
+def test_auto_transport_uses_fabric_only_if_fabric_handles_work(
+    monkeypatch: pytest.MonkeyPatch, usable: bool, expected: IpcHandleType
+) -> None:
+    monkeypatch.delitem(os.environ, "TORCHPYIMPL_CUDA_IPC_TRANSPORT", raising=False)
+    monkeypatch.setattr(_cuda_ipc, "cu_device_supports_fabric", lambda _device: True)
+    monkeypatch.setattr(_cuda_ipc, "cu_fabric_handles_usable", lambda _device: usable)
+    monkeypatch.setattr(_cuda_ipc, "cu_device_supports_posix_fd", lambda _device: True)
+    assert _cuda_ipc._resolve_transport(0) is expected
+
+
 def _peer(host: str, transport: IpcHandleType, device: int = 0) -> dict[str, object]:
     return {
         "size": 4096,

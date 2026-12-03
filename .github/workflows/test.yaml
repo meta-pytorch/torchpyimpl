@@ -104,3 +104,48 @@ jobs:
         pip install uv==0.13.9
         uv sync --locked
         uv run pytest tests/ -v -rs
+
+  gpu-test-h100:
+    if: github.repository_owner == 'meta-pytorch'
+    name: GPU tests (4x H100)
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@a1a8f075de6859c2130f960ed710871b5f99ac19
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      test-infra-ref: a1a8f075de6859c2130f960ed710871b5f99ac19
+      timeout: 60
+      runner: mt-l-x86iamx-88-900-h100-4
+      gpu-arch-type: cuda
+      gpu-arch-version: "13.0"
+      script: |
+        set -exo pipefail
+        nvidia-smi topo -m
+        ls -l /dev/nvidia-caps-imex-channels || true
+        cat /etc/nccl.conf || true
+        env | grep -E '^(NCCL|NVSHMEM)_' || true
+        export NCCL_NVLS_ENABLE=1
+        pip install uv==0.13.9
+        uv sync --locked
+        uv run python - <<'PY'
+        import torch
+        from cuda.bindings import driver
+
+        from torchpyimpl.distributed.symmetric_memory.backends._cuda_ipc import get_transport
+
+        driver.cuInit(0)
+        attr = driver.CUdevice_attribute
+        n = torch.cuda.device_count()
+        for i in range(n):
+            _, dev = driver.cuDeviceGet(i)
+            _, mc = driver.cuDeviceGetAttribute(attr.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, dev)
+            _, fab = driver.cuDeviceGetAttribute(attr.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, dev)
+            peers = [j for j in range(n) if j != i and torch.cuda.can_device_access_peer(i, j)]
+            print(f"GPU {i} {torch.cuda.get_device_name(i)}: multicast={mc} fabric_handles={fab} peers={peers}")
+        print(f"transport: {get_transport(0).name}")
+        PY
+        uv run pytest tests/ -v -rs | tee pytest.log
+        if grep -q "requires peer access" pytest.log; then
+          echo "The H100 runner skipped the peer access tests"
+          exit 1
+        fi

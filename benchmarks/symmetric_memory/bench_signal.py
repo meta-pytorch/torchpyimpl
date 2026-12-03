@@ -63,7 +63,11 @@ def _op(hdl: symm.SymmMemHandle, name: str) -> Callable[[], None]:
 
 
 def _time(
-    op: Callable[[], None], streams: list[torch.cuda.Stream], batch: int, iters: int
+    op: Callable[[], None],
+    streams: list[torch.cuda.Stream],
+    batch: int,
+    iters: int,
+    warmup: int,
 ) -> dict[str, tuple[float, float, float]]:
     def run() -> float:
         torch.cuda.synchronize()
@@ -74,7 +78,7 @@ def _time(
                 op()
         return (time.perf_counter_ns() - t0) / 1e3 / batch
 
-    for _ in range(3):
+    for _ in range(warmup):
         run()
     issue, total = [], []
     for _ in range(iters):
@@ -117,7 +121,7 @@ def _worker(rank: int, world_size: int, port: int, args: argparse.Namespace) -> 
                 guarded if guard else lambda _hdl: contextlib.nullcontext()
             )
             try:
-                q = _time(op, streams, args.batch, args.iters)
+                q = _time(op, streams, args.batch, args.iters, args.warmup)
             finally:
                 _api.group_stream_guard = guarded
             rows.append((name, guard, label, q))
@@ -147,6 +151,7 @@ def main() -> None:
     parser.add_argument("--world-size", type=int, default=None)
     parser.add_argument("--batch", type=int, default=100)
     parser.add_argument("--iters", type=int, default=50)
+    parser.add_argument("--warmup", type=int, default=3)
     args = parser.parse_args()
     world_size = args.world_size or min(torch.cuda.device_count(), 8)
     mp.spawn(_worker, args=(world_size, _free_port(), args), nprocs=world_size)

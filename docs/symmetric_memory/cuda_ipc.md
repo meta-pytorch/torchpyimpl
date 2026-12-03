@@ -87,9 +87,13 @@ processes:
 | hardware | fabric-capable (GB200/GB300, IMEX-enabled H100 NVSwitch) | any P2P-capable GPU |
 | reach | across nodes in the fabric | **single node only** |
 
-`get_transport(device)` picks one on first use — fabric when the device supports
-it, otherwise fds — and **freezes it for the process**, because §2's handle type
-is baked into every block at creation. `TORCHPYIMPL_CUDA_IPC_TRANSPORT=fabric|fd`
+`get_transport(device)` picks one on first use and **freezes it for the
+process**, because §2's handle type is baked into every block at creation. It
+picks fabric if the device reports fabric support and a test allocation can
+create, export and import a fabric handle, as torch's `isFabricSupported` does.
+Otherwise it picks fds. On a node without an IMEX channel, the device can report
+fabric support, but `cuMemCreate` with a fabric handle returns
+`CUDA_ERROR_NOT_PERMITTED`. `TORCHPYIMPL_CUDA_IPC_TRANSPORT=fabric|fd`
 forces the choice, and an unsupported forced value is rejected up front rather
 than failing later in the driver.
 
