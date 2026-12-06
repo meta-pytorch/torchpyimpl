@@ -94,6 +94,7 @@ def _two_shot_kernel(
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
     staged: cutlass.Constexpr[bool],
+    scatter: cutlass.Constexpr[bool],
 ) -> None:
     deadline = deadline_after(timeout_ns)
     if cutlass.const_expr(staged):
@@ -106,12 +107,16 @@ def _two_shot_kernel(
         i = start + cute.arch.thread_idx()[0]
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
-            mc_st_v4(mc_data + offset, mc_ld_reduce_v4(mc_data + offset, kind))
+            sums = mc_ld_reduce_v4(mc_data + offset, kind)
+            if cutlass.const_expr(scatter):
+                st_v4(out + Int64(i - rank * per_rank) * Int64(VEC_BYTES), sums)
+            else:
+                mc_st_v4(mc_data + offset, sums)
             i = i + Int32(_THREADS)
         aborted = block_barrier(
             counters, mc_pad, pad, abort_flag, rank, deadline, world_size
         )
-        if cutlass.const_expr(staged) and aborted == Int32(0):
+        if cutlass.const_expr(staged and not scatter) and aborted == Int32(0):
             _copy_parts(out, data, per_rank, per_block, n_vec, world_size)
 
 
@@ -134,18 +139,21 @@ def _launch_two_shot(
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
     staged: cutlass.Constexpr[bool],
+    scatter: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _two_shot_kernel(
         inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_rank, per_block, timeout_ns, world_size, kind, staged,
+        per_rank, per_block, timeout_ns, world_size, kind, staged, scatter,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _two_shot(world_size: int, kind: int, staged: bool, device: int) -> Launcher:
+def _two_shot(
+    world_size: int, kind: int, staged: bool, scatter: bool, device: int
+) -> Launcher:
     types = (Int64,) * 8 + (Int32, Int32, Int32, Int32, Int64, Int32)
-    return Launcher(_launch_two_shot, types, world_size, kind, staged)
+    return Launcher(_launch_two_shot, types, world_size, kind, staged, scatter)
 
 
 def _launch(
@@ -183,7 +191,7 @@ def two_shot_all_reduce(
     stream: int,
     timeout_ns: int,
 ) -> None:
-    launch = _two_shot(world_size, DTYPES[dtype], True, device)
+    launch = _two_shot(world_size, DTYPES[dtype], True, False, device)
     chunk = ws.nbytes // VEC_BYTES * VEC_BYTES
     for offset in range(0, nbytes, chunk):
         n_vec = min(chunk, nbytes - offset) // VEC_BYTES
@@ -206,8 +214,31 @@ def two_shot_all_reduce_symmetric(
     stream: int,
     timeout_ns: int,
 ) -> None:
-    launch = _two_shot(world_size, DTYPES[dtype], False, device)
+    launch = _two_shot(world_size, DTYPES[dtype], False, False, device)
     _launch(
         launch, ptr, ptr, ptr, mc_ptr, nbytes // VEC_BYTES, ws, rank, world_size,
         stream, timeout_ns,
+    )  # fmt: skip
+
+
+def reduce_scatter(
+    inp: int,
+    mc_inp: int,
+    out: int,
+    nbytes: int,
+    dtype: torch.dtype,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    staged = mc_inp == 0
+    launch = _two_shot(world_size, DTYPES[dtype], staged, True, device)
+    data, mc_data = (ws.data, ws.mc_data) if staged else (inp, mc_inp)
+    _launch(
+        launch, inp, out, data, mc_data, world_size * nbytes // VEC_BYTES, ws, rank,
+        world_size, stream, timeout_ns,
     )  # fmt: skip
