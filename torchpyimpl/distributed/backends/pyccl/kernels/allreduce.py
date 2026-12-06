@@ -8,13 +8,12 @@
 from __future__ import annotations
 
 import functools
+from typing import TYPE_CHECKING
 
 import cutlass
 import cutlass.cute as cute
-import torch
 from cuda.bindings import driver as cuda_driver  # noqa: TC002
-from cutlass import Int32, Int64, Vector
-from cutlass.cutlass_dsl import T
+from cutlass import Int32, Int64
 from cutlass.utils.distributed import (
     multimem_ld_reduce_4xf32,
     multimem_ld_reduce_8xbf16,
@@ -23,32 +22,24 @@ from cutlass.utils.distributed import (
 
 from torchpyimpl.distributed.backends.pyccl._buffers import MAX_BLOCKS, Workspace
 from torchpyimpl.distributed.backends.pyccl.kernels._launch import Launcher
+from torchpyimpl.distributed.backends.pyccl.kernels._ops import (
+    DTYPES,
+    ld_v4,
+    st_v4,
+    VEC_BYTES,
+)
 from torchpyimpl.distributed.backends.pyccl.kernels._sync import (
     block_barrier,
     deadline_after,
 )
 
 
+if TYPE_CHECKING:
+    import torch
+
+
 _GMEM = cutlass.AddressSpace.gmem
 _THREADS = 512
-VEC_BYTES = 16
-
-DTYPES: dict[torch.dtype, int] = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
-
-
-@cute.jit
-def _ld_v4(addr: Int64) -> tuple[Int32, Int32, Int32, Int32]:
-    """Load 16 bytes from ``addr`` as four 32-bit words."""
-    ptr = cute.make_ptr(Int32, addr, _GMEM)
-    a, b, c, d = cute.arch.load(ptr, T.vector(4, element_type=T.i32())).to_elements()
-    return a, b, c, d
-
-
-@cute.jit
-def _st_v4(addr: Int64, a: Int32, b: Int32, c: Int32, d: Int32) -> None:
-    """Store four 32-bit words to ``addr`` as one 16-byte store."""
-    ptr = cute.make_ptr(Int32, addr, _GMEM)
-    cute.arch.store(ptr, Vector.from_elements((a, b, c, d), Int32))
 
 
 @cute.jit
@@ -137,8 +128,7 @@ def _one_shot_kernel(
     i = start + tidx
     while i < end:
         offset = Int64(i) * Int64(VEC_BYTES)
-        a, b, c, d = _ld_v4(inp + offset)
-        _st_v4(data + offset, a, b, c, d)
+        st_v4(data + offset, ld_v4(inp + offset))
         i = i + Int32(_THREADS)
     aborted = block_barrier(
         counters, mc_pad, pad, abort_flag, rank, deadline, world_size
@@ -147,8 +137,7 @@ def _one_shot_kernel(
         i = start + tidx
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
-            a, b, c, d = _ld_reduce_v4(mc_data + offset, kind)
-            _st_v4(out + offset, a, b, c, d)
+            st_v4(out + offset, list(_ld_reduce_v4(mc_data + offset, kind)))
             i = i + Int32(_THREADS)
         block_barrier(counters, mc_pad, pad, abort_flag, rank, deadline, world_size)
 

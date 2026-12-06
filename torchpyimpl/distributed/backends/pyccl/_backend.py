@@ -25,11 +25,8 @@ from torchpyimpl.distributed.backends.nccl._bootstrap import resolve_device
 from torchpyimpl.distributed.backends.nccl._types import check_tensor, single_tensor
 from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Workspace
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
-from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import (
-    DTYPES,
-    one_shot_all_reduce,
-    VEC_BYTES,
-)
+from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
+from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
 
 
 if TYPE_CHECKING:
