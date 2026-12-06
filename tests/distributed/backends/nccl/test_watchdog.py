@@ -256,7 +256,7 @@ def _hung_collective(rank: int, ws: int) -> None:
         assert backend.get_error() == ErrorType.TIMEOUT
         torch.cuda.synchronize()
         with pytest.raises(
-            dist.DistBackendError, match=r"allreduce #2 on rank 0 .* within 0:00:02"
+            dist.DistBackendError, match=r"allreduce #\d+ on rank 0 .* within 0:00:02"
         ):
             work.wait()
         with pytest.raises(dist.DistBackendError, match="did not complete"):

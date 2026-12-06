@@ -8,23 +8,39 @@
 from __future__ import annotations
 
 import logging
+import time
 import weakref
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
-from torchpyimpl.distributed.backends.nccl._backend import _create_backend, NCCLBackend
+from torchpyimpl.distributed.backends.nccl._backend import (
+    _batchable,
+    _create_backend,
+    _SHRINK_ABORT,
+    NCCLBackend,
+)
 from torchpyimpl.distributed.backends.nvls._buffers import create_workspace, Workspace
 from torchpyimpl.distributed.backends.nvls._options import check_provider, NVLSOptions
+from torchpyimpl.distributed.backends.nvls.kernels.allreduce import (
+    DTYPES,
+    one_shot_all_reduce,
+    VEC_BYTES,
+)
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from datetime import timedelta
+    from typing import Self
+
     import nccl.core as nccl
-    from torch._C._distributed_c10d import _DistributedBackendOptions
+    from torch._C._distributed_c10d import _DistributedBackendOptions, AllreduceOptions
 
     from torchpyimpl.distributed.backends._compat import BackendBase
     from torchpyimpl.distributed.backends.nccl._options import NCCLOptions
+    from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -32,6 +48,9 @@ logger: logging.Logger = logging.getLogger(__name__)
 BACKEND_NAME = "nvls"
 
 _WORKSPACE_BYTES = 4 << 20
+ONE_SHOT_MAX_BYTES = 128 << 10
+
+_RedOpType = dist.ReduceOp.RedOpType
 
 _warned_no_multicast = False
 
@@ -55,6 +74,8 @@ class NVLSBackend(NCCLBackend):
         self._workspace: Workspace | None = None
         self._workspace_state = "unset"
         self._group: weakref.ref[dist.ProcessGroup] | None = None
+        self._nvls_stream: torch.cuda.Stream | None = None
+        self._nvls_done = torch.cuda.Event()
 
     def getBackendName(self) -> str:
         return BACKEND_NAME
@@ -91,6 +112,100 @@ class NVLSBackend(NCCLBackend):
             if self._workspace is None:
                 _warn_no_multicast()
         return self._workspace
+
+    @_batchable
+    def allreduce(
+        self, tensors: Sequence[torch.Tensor], opts: AllreduceOptions
+    ) -> NCCLWork:
+        tensor = self._single(tensors, "allreduce")
+        op = opts.reduceOp
+        op = op if isinstance(op, _RedOpType) else op.op
+        nbytes = tensor.numel() * tensor.element_size()
+        ws = None
+        if (
+            self._batch is None
+            and op == dist.ReduceOp.SUM
+            and tensor.dtype in DTYPES
+            and 0 < nbytes <= ONE_SHOT_MAX_BYTES
+            and nbytes % VEC_BYTES == 0
+        ):
+            ws = self.workspace()
+        if ws is None:
+            return super().allreduce(tensors, opts)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            aligned = tensor.data_ptr() % VEC_BYTES == 0
+            buf = tensor if aligned else tensor.clone()
+            one_shot_all_reduce(
+                buf.data_ptr(),
+                buf.data_ptr(),
+                nbytes,
+                tensor.dtype,
+                ws,
+                rank=self.rank(),
+                world_size=self.size(),
+                device=self.device.index,
+                stream=stream,
+                timeout_ns=timeout_ns,
+            )
+            if not aligned:
+                tensor.copy_(buf)
+
+        return self._nvls_launch("allreduce", opts, kernel, tensor)
+
+    def _nvls_launch(
+        self,
+        op: str,
+        opts: AllreduceOptions,
+        kernel: Callable[[int], None],
+        tensor: torch.Tensor,
+    ) -> NCCLWork:
+        def enqueue(stream: int) -> None:
+            current = torch.cuda.current_stream()
+            last = self._nvls_stream
+            capturing = torch.cuda.is_current_stream_capturing()
+            if last is not None and last != current and not capturing:
+                current.wait_stream(last)
+            self._nvls_stream = current
+            kernel(stream)
+            self._nvls_done.record(current)
+
+        return self._launch(
+            op, opts.asyncOp, enqueue, (tensor,), result=[tensor], timeout=opts.timeout
+        )
+
+    def _trap_after_ns(self, timeout: timedelta) -> int:
+        if timeout.total_seconds() <= 0:
+            timeout = self._options._timeout
+        return int((2 * timeout.total_seconds() + 60) * 1e9)
+
+    def _release_kernels(self) -> None:
+        if self._workspace is None:
+            return
+        self._workspace.abort()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if self._nvls_done.query():
+                    return
+            except RuntimeError:
+                return
+            time.sleep(1e-3)
+
+    def _abort_comm(self) -> None:
+        self._release_kernels()
+        super()._abort_comm()
+
+    def shrink(
+        self,
+        ranks_to_exclude: Sequence[int],
+        shrink_flags: int = 0,
+        opts_override: BackendBase.Options | None = None,
+    ) -> Self:
+        if shrink_flags & _SHRINK_ABORT:
+            self._release_kernels()
+        return super().shrink(ranks_to_exclude, shrink_flags, opts_override)
 
     def _process_group(self) -> dist.ProcessGroup:
         group = self._group() if self._group is not None else None
