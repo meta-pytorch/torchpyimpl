@@ -61,8 +61,10 @@ def _ll_kernel(
     n_vec: Int32,
     per_block: Int32,
     timeout_ns: Int64,
+    out_stride: Int64,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    gather: cutlass.Constexpr[bool],
 ) -> None:
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -104,11 +106,16 @@ def _ll_kernel(
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
             slot = bufs + buf + offset
-            acc = unpack_v4(ld_v4(slot), kind)
-            for peer in cutlass.range_constexpr(1, world_size):
-                peer_slot = slot + Int64(peer) * slot_bytes
-                acc = add_v4(acc, ld_v4(peer_slot), kind)
-            st_v4(out + offset, pack_v4(acc, kind))
+            if cutlass.const_expr(gather):
+                for peer in cutlass.range_constexpr(world_size):
+                    peer_out = out + Int64(peer) * out_stride + offset
+                    st_v4(peer_out, ld_v4(slot + Int64(peer) * slot_bytes))
+            else:
+                acc = unpack_v4(ld_v4(slot), kind)
+                for peer in cutlass.range_constexpr(1, world_size):
+                    peer_slot = slot + Int64(peer) * slot_bytes
+                    acc = add_v4(acc, ld_v4(peer_slot), kind)
+                st_v4(out + offset, pack_v4(acc, kind))
             i = i + Int32(_THREADS)
 
 
@@ -127,21 +134,45 @@ def _launch_ll(
     n_vec: Int32,
     per_block: Int32,
     timeout_ns: Int64,
+    out_stride: Int64,
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    gather: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _ll_kernel(
         inp, out, bufs, mc_bufs, slot_bytes, pad, mc_pad, counters, abort_flag,
-        rank, n_vec, per_block, timeout_ns, world_size, kind,
+        rank, n_vec, per_block, timeout_ns, out_stride, world_size, kind, gather,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _ll(world_size: int, kind: int, device: int) -> Launcher:
-    types = (Int64,) * 9 + (Int32, Int32, Int32, Int64, Int32)
-    return Launcher(_launch_ll, types, world_size, kind)
+def _ll(world_size: int, kind: int, gather: bool, device: int) -> Launcher:
+    types = (Int64,) * 9 + (Int32, Int32, Int32, Int64, Int64, Int32)
+    return Launcher(_launch_ll, types, world_size, kind, gather)
+
+
+def _launch(
+    launch: Launcher,
+    inp: int,
+    out: int,
+    nbytes: int,
+    out_stride: int,
+    ws: Workspace,
+    rank: int,
+    world_size: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    n_vec = nbytes // VEC_BYTES
+    blocks = min(MAX_BLOCKS, -(-n_vec // _THREADS))
+    per_block = -(-n_vec // blocks)
+    launch(
+        stream, inp, out, ws.ll, ws.mc_ll, ll_slot_bytes(ws, world_size),
+        ws.pad, ws.mc_pad, ws.counters.data_ptr(), ws.abort_flag.data_ptr(), rank,
+        n_vec, per_block, timeout_ns, out_stride, blocks,
+    )  # fmt: skip
 
 
 def ll_slot_bytes(ws: Workspace, world_size: int) -> int:
@@ -161,11 +192,21 @@ def ll_all_reduce(
     stream: int,
     timeout_ns: int,
 ) -> None:
-    n_vec = nbytes // VEC_BYTES
-    blocks = min(MAX_BLOCKS, -(-n_vec // _THREADS))
-    per_block = -(-n_vec // blocks)
-    _ll(world_size, DTYPES[dtype], device)(
-        stream, inp, out, ws.ll, ws.mc_ll, ll_slot_bytes(ws, world_size),
-        ws.pad, ws.mc_pad, ws.counters.data_ptr(), ws.abort_flag.data_ptr(), rank,
-        n_vec, per_block, timeout_ns, blocks,
-    )  # fmt: skip
+    launch = _ll(world_size, DTYPES[dtype], False, device)
+    _launch(launch, inp, out, nbytes, 0, ws, rank, world_size, stream, timeout_ns)
+
+
+def ll_all_gather(
+    inp: int,
+    out: int,
+    nbytes: int,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    launch = _ll(world_size, 0, True, device)
+    _launch(launch, inp, out, nbytes, nbytes, ws, rank, world_size, stream, timeout_ns)

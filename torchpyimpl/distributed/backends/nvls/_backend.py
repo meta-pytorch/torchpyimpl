@@ -30,6 +30,7 @@ from torchpyimpl.distributed.backends.nvls.kernels.ht import (
     two_shot_all_reduce_symmetric,
 )
 from torchpyimpl.distributed.backends.nvls.kernels.ll import (
+    ll_all_gather,
     ll_all_reduce,
     ll_slot_bytes,
 )
@@ -42,7 +43,11 @@ if TYPE_CHECKING:
     from typing import Self
 
     import nccl.core as nccl
-    from torch._C._distributed_c10d import _DistributedBackendOptions, AllreduceOptions
+    from torch._C._distributed_c10d import (
+        _DistributedBackendOptions,
+        AllgatherOptions,
+        AllreduceOptions,
+    )
 
     from torchpyimpl.distributed.backends._compat import BackendBase
     from torchpyimpl.distributed.backends.nccl._options import NCCLOptions
@@ -190,12 +195,45 @@ class NVLSBackend(NCCLBackend):
 
         return self._nvls_launch("allreduce", opts, kernel, tensor)
 
+    @_batchable
+    def all_gather_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: AllgatherOptions
+    ) -> NCCLWork:
+        self._check_sharded(output, input, "all_gather_single")
+        nbytes = input.numel() * input.element_size()
+        ws = None
+        if self._batch is None and nbytes > 0 and nbytes % VEC_BYTES == 0:
+            ws = self.workspace()
+        if ws is None or nbytes > ll_slot_bytes(ws, self.size()):
+            return super().all_gather_single(output, input, opts)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            src = input if input.data_ptr() % VEC_BYTES == 0 else input.clone()
+            aligned = output.data_ptr() % VEC_BYTES == 0
+            dst = output if aligned else torch.empty_like(output)
+            ll_all_gather(
+                src.data_ptr(),
+                dst.data_ptr(),
+                nbytes,
+                ws,
+                rank=self.rank(),
+                world_size=self.size(),
+                device=self.device.index,
+                stream=stream,
+                timeout_ns=timeout_ns,
+            )
+            if not aligned:
+                output.copy_(dst)
+
+        return self._nvls_launch("all_gather_single", opts, kernel, input, output)
+
     def _nvls_launch(
         self,
         op: str,
-        opts: AllreduceOptions,
+        opts: AllreduceOptions | AllgatherOptions,
         kernel: Callable[[int], None],
-        tensor: torch.Tensor,
+        *tensors: torch.Tensor,
     ) -> NCCLWork:
         def enqueue(stream: int) -> None:
             current = torch.cuda.current_stream()
@@ -208,7 +246,12 @@ class NVLSBackend(NCCLBackend):
             self._nvls_done.record(current)
 
         return self._launch(
-            op, opts.asyncOp, enqueue, (tensor,), result=[tensor], timeout=opts.timeout
+            op,
+            opts.asyncOp,
+            enqueue,
+            tensors,
+            result=[tensors[-1]],
+            timeout=opts.timeout,
         )
 
     def _trap_after_ns(self, timeout: timedelta) -> int:
