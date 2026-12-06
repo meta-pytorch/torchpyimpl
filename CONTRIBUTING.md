@@ -36,6 +36,10 @@ outlined on that page and do not file a public issue.
   `@pytest.mark.sm90` (compute capability 9.0+). They are skipped when a probe
   finds the hardware missing.
 
+## Releases
+To publish a release to PyPI, follow the steps in
+[docs/releasing.md](docs/releasing.md).
+
 ## License
 By contributing to torchpyimpl, you agree that your contributions will be
 licensed under the LICENSE file in the root directory of this source tree.
