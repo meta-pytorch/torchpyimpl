@@ -12,13 +12,13 @@ import weakref
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 from cuda.bindings import driver
 
 
 if TYPE_CHECKING:
     from types import TracebackType
 
+    from torchpyimpl.distributed.symmetric_memory._exchange import Group
     from torchpyimpl.distributed.symmetric_memory._symm_mem import SymmMemHandle
 
 
@@ -47,13 +47,13 @@ class _State:
         self.capture = _LastOp()
 
 
-_states: weakref.WeakKeyDictionary[dist.ProcessGroup, dict[int, _State]] = (
+_states: weakref.WeakKeyDictionary[Group, dict[int, _State]] = (
     weakref.WeakKeyDictionary()
 )
 _states_lock = threading.Lock()
 
 
-def _state(group: dist.ProcessGroup, device: int) -> _State:
+def _state(group: Group, device: int) -> _State:
     with _states_lock:
         per_device = _states.get(group)
         if per_device is None:

@@ -15,10 +15,9 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-import torch.distributed as dist
 from cuda.bindings import driver
 
-from torchpyimpl.distributed.symmetric_memory import _cuda
+from torchpyimpl.distributed.symmetric_memory import _cuda, _exchange
 from torchpyimpl.distributed.symmetric_memory._symm_mem import (
     _device_index,
     _PeerAllocInfo,
@@ -420,8 +419,8 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
                 "handles; call rendezvous(tensor, group) (the group is threaded "
                 "through to the allocator)."
             )
-        pg = cast(dist.ProcessGroup, group)
-        rank = dist.get_rank(pg)
+        pg = cast(_exchange.Group, group)
+        rank = _exchange.group_rank(pg)
         mine = cast(_CudaMapping, rec.handle)
         transport = get_transport(mine.device)
 
@@ -437,9 +436,10 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
             "multicast": cu_device_supports_multicast(mine.device),
             "transport": transport.value,
         }
-        gathered_objects: list[object] = [None] * world_size
-        dist.all_gather_object(gathered_objects, payload, group=pg)
-        gathered = [cast(dict[str, object], info) for info in gathered_objects]
+        gathered = [
+            cast(dict[str, object], info)
+            for info in _exchange.all_gather_object(pg, payload)
+        ]
         self._validate(gathered, rank, mine.size, transport)
 
         off = buffer_offset()
@@ -513,7 +513,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         mine: _CudaMapping,
         dev_idx: int,
         transport: IpcHandleType,
-        pg: dist.ProcessGroup,
+        pg: _exchange.Group,
         world_size: int,
     ) -> int | None:
         local_error: Exception | None = None
@@ -551,7 +551,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
     def _import_peers(
         mine: _CudaMapping,
         gathered: list[dict[str, object]],
-        pg: dist.ProcessGroup,
+        pg: _exchange.Group,
         rank: int,
         world_size: int,
         dev_idx: int,
@@ -611,7 +611,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         self,
         mine: _CudaMapping,
         gathered: list[dict[str, object]],
-        pg: dist.ProcessGroup,
+        pg: _exchange.Group,
         rank: int,
         world_size: int,
         dev_idx: int,
@@ -751,16 +751,14 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
             )
 
 
-def _all_agree(pg: dist.ProcessGroup, world_size: int, ok: bool) -> bool:
-    flags: list[object] = [None for _ in range(world_size)]
-    dist.all_gather_object(flags, ok, group=pg)
-    return all(flags)
+def _all_agree(pg: _exchange.Group, world_size: int, ok: bool) -> bool:
+    return all(_exchange.all_gather_object(pg, ok))
 
 
 def _share_handles(
     exported: int | None,
     gathered: list[dict[str, object]],
-    pg: dist.ProcessGroup,
+    pg: _exchange.Group,
     rank: int,
     world_size: int,
     transport: IpcHandleType,
@@ -784,14 +782,13 @@ def _share_handles(
 
 def _broadcast_handle(
     exported: bytes | int | None,
-    pg: dist.ProcessGroup,
+    pg: _exchange.Group,
     rank: int,
     world_size: int,
     transport: IpcHandleType,
 ) -> tuple[bytes | int | None, list[int | None]]:
     if transport is IpcHandleType.FABRIC:
-        shared: list[object] = [None for _ in range(world_size)]
-        dist.all_gather_object(shared, exported, group=pg)
+        shared = _exchange.all_gather_object(pg, exported)
         return cast(bytes | int | None, shared[0]), []
     fd = cast(int | None, exported)
     try:

@@ -166,17 +166,16 @@ def test_rendezvous_oom_reuses_existing_agreement(
     agreements: list[bool] = []
     freed: list[int] = []
 
-    monkeypatch.setattr(_cuda_ipc.dist, "get_rank", lambda _pg: 0)
+    monkeypatch.setattr(_cuda_ipc._exchange, "group_rank", lambda _group: 0)
     monkeypatch.setattr(
         _cuda_ipc, "get_transport", lambda _dev: _cuda_ipc.IpcHandleType.FABRIC
     )
     monkeypatch.setattr(_cuda_ipc, "cu_mem_export", lambda *_args: b"handle")
     monkeypatch.setattr(_cuda_ipc, "cu_device_supports_multicast", lambda _dev: False)
 
-    def gather(out: list[object], payload: object, group: object) -> None:
-        out[0] = payload
-
-    monkeypatch.setattr(_cuda_ipc.dist, "all_gather_object", gather)
+    monkeypatch.setattr(
+        _cuda_ipc._exchange, "all_gather_object", lambda _group, payload: [payload]
+    )
     monkeypatch.setattr(
         _cuda_ipc.CUDAIPCAllocator,
         "_agree_ready_to_exchange",

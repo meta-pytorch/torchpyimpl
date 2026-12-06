@@ -18,7 +18,11 @@ from torchpyimpl.distributed.symmetric_memory import (
     _signal,
     _symm_mem,
 )
-from torchpyimpl.distributed.symmetric_memory._comm import get_group_info
+from torchpyimpl.distributed.symmetric_memory._comm import (
+    get_group_info,
+    get_store_group_info,
+)
+from torchpyimpl.distributed.symmetric_memory._exchange import StoreGroup
 from torchpyimpl.distributed.symmetric_memory._stream_order import group_stream_guard
 from torchpyimpl.distributed.symmetric_memory._symm_mem import (
     barrier_state_offset,
@@ -71,13 +75,21 @@ def empty(
 
 def rendezvous(
     tensor: torch.Tensor,
-    group: dist.ProcessGroup | str,
+    group: dist.ProcessGroup | str | StoreGroup,
 ) -> _symm_mem.SymmMemHandle:
-    if isinstance(group, str):
-        group = dist.distributed_c10d._resolve_process_group(GroupName(group))
     device = tensor.device
     allocator = _symm_mem.get_allocator_instance()
-    info = get_group_info(group, device, require_comm=allocator.requires_nccl_comm)
+    if isinstance(group, StoreGroup):
+        if allocator.requires_nccl_comm:
+            raise ValueError(
+                "rendezvous: a StoreGroup needs the CUDA backend. The "
+                f"{_symm_mem.get_active_backend()} backend needs a process group."
+            )
+        info = get_store_group_info(group, device)
+    else:
+        if isinstance(group, str):
+            group = dist.distributed_c10d._resolve_process_group(GroupName(group))
+        info = get_group_info(group, device, require_comm=allocator.requires_nccl_comm)
     return allocator.rendezvous(
         int(tensor.data_ptr()),
         info.comm_ptr,

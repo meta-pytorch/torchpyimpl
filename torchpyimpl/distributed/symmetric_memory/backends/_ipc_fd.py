@@ -13,7 +13,7 @@ import shutil
 import socket
 import tempfile
 
-import torch.distributed as dist
+from torchpyimpl.distributed.symmetric_memory import _exchange
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -47,12 +47,12 @@ def _remove_dir(sock_dir: str) -> None:
 
 def all_gather_fds(
     local_fd: int | None,
-    pg: dist.ProcessGroup | None,
+    group: _exchange.Group | None,
 ) -> list[int | None]:
-    if pg is None:
+    if group is None:
         return [local_fd]
-    rank = dist.get_rank(pg)
-    world_size = dist.get_world_size(pg)
+    rank = _exchange.group_rank(group)
+    world_size = _exchange.group_size(group)
     if world_size == 1:
         return [local_fd]
 
@@ -66,10 +66,12 @@ def all_gather_fds(
 
     fds: list[int | None] = [None for _ in range(world_size)]
     try:
-        paths: list[str] = [""] * world_size
-        dist.all_gather_object(
-            paths, sock.getsockname() if sock is not None else "", group=pg
-        )
+        paths = [
+            str(p)
+            for p in _exchange.all_gather_object(
+                group, sock.getsockname() if sock is not None else ""
+            )
+        ]
         if not all(paths):
             if setup_error is not None:
                 raise setup_error
@@ -92,8 +94,7 @@ def all_gather_fds(
                 fds[(rank - step) % world_size] = in_flight
         except Exception as e:
             ring_error = e
-        oks: list[object] = [None] * world_size
-        dist.all_gather_object(oks, ring_error is None, group=pg)
+        oks = _exchange.all_gather_object(group, ring_error is None)
         if ring_error is not None:
             raise ring_error
         if not all(oks):

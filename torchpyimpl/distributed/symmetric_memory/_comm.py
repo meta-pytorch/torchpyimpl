@@ -10,9 +10,14 @@ import logging
 import threading
 import weakref
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+
+
+if TYPE_CHECKING:
+    from torchpyimpl.distributed.symmetric_memory._exchange import Group, StoreGroup
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -55,17 +60,17 @@ def get_nccl_comm_ptr(pg: dist.ProcessGroup, device: torch.device) -> int:
     return get_group_info(pg, device).comm_ptr
 
 
-_synthetic_ids: weakref.WeakKeyDictionary[dist.ProcessGroup, dict[int, int]] = (
+_synthetic_ids: weakref.WeakKeyDictionary[Group, dict[int, int]] = (
     weakref.WeakKeyDictionary()
 )
 _next_synthetic_id: int = 0
 _synthetic_lock: threading.Lock = threading.Lock()
 
 
-def _synthetic_group_id(pg: dist.ProcessGroup, dev_index: int) -> int:
+def _synthetic_group_id(group: Group, dev_index: int) -> int:
     global _next_synthetic_id
     with _synthetic_lock:
-        per_device = _synthetic_ids.setdefault(pg, {})
+        per_device = _synthetic_ids.setdefault(group, {})
         existing = per_device.get(dev_index)
         if existing is not None:
             return existing
@@ -113,3 +118,15 @@ def get_group_info(
     )
     _group_cache[key] = _CacheEntry(info, weakref.ref(pg))
     return info
+
+
+def get_store_group_info(group: StoreGroup, device: torch.device) -> GroupInfo:
+    dev_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    return GroupInfo(
+        comm_ptr=_synthetic_group_id(group, dev_index),
+        rank=group.rank,
+        world_size=group.world_size,
+        timeout_ms=group.timeout_ms,
+    )

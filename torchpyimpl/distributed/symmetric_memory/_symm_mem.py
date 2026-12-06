@@ -21,6 +21,7 @@ from torchpyimpl.distributed.symmetric_memory._cuda import (
     cu_memset_d8,
     should_skip_cuda_cleanup,
 )
+from torchpyimpl.distributed.symmetric_memory._exchange import Group, StoreGroup
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -145,7 +146,7 @@ class SymmMemHandle:
     comm_ptr: int
     data_ptr: int = 0
     group_name: str = ""
-    group_ref: weakref.ref[dist.ProcessGroup] | None = field(
+    group_ref: weakref.ref[Group] | None = field(
         default=None, repr=False, compare=False
     )
     group_timeout_ms: int = 0
@@ -168,6 +169,14 @@ class SymmMemHandle:
         from torchpyimpl.distributed.symmetric_memory import _api
 
         _api.wait_signal(self, src_rank, channel, timeout_ms)
+
+
+def _group_name(group: Group | None) -> str:
+    if group is None:
+        return ""
+    if isinstance(group, StoreGroup):
+        return group.name
+    return group.group_name
 
 
 class SymmetricMemoryAllocatorBase:
@@ -518,7 +527,7 @@ class SymmetricMemoryAllocatorBase:
         timeout_ms: int,
     ) -> SymmMemHandle:
         multicast_ptr = pai.multicast_ptr + offset if pai.multicast_ptr != 0 else 0
-        pg = group if isinstance(group, dist.ProcessGroup) else None
+        pg = group if isinstance(group, (dist.ProcessGroup, StoreGroup)) else None
         return SymmMemHandle(
             buffer_ptr=pai.buffers[rank] + offset,
             signal_pad_ptr=pai.signal_pads[rank],
@@ -535,7 +544,7 @@ class SymmetricMemoryAllocatorBase:
             world_size=world_size,
             comm_ptr=comm_ptr,
             data_ptr=data_ptr,
-            group_name="" if pg is None else pg.group_name,
+            group_name=_group_name(pg),
             group_ref=None if pg is None else weakref.ref(pg),
             group_timeout_ms=timeout_ms,
         )

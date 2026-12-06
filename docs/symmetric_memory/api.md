@@ -48,7 +48,8 @@ Both converge on the same allocator and the same handle.
 | `set_backend(name)` | `"CUDA"` (default) or `"NCCL"`; before the first allocation |
 | `set_signal_pad_size(n)` / `get_signal_pad_size()` | signal-pad bytes; frozen at the first allocation |
 | `empty(*size, dtype, device)` | tensor from the symmetric `MemPool` |
-| `rendezvous(tensor, group)` | collective; `group` is a process group or its name; returns a cached `SymmMemHandle` |
+| `rendezvous(tensor, group)` | collective; `group` is a process group, its name, or a `StoreGroup`; returns a cached `SymmMemHandle` |
+| `StoreGroup(store, rank, world_size, name, timeout_ms=0)` | a group of ranks that exchanges data through a `torch.distributed.Store`, with no process group |
 | `free_pool(device, group=None)` | tear down peer state and release the device's pool; with `group`, the ranks agree first; returns a `FreePoolStatus` |
 | `get_buffer`, `get_remote_tensor`, `get_signal_pad` | views over peer memory |
 | `has_multicast_support(handle)` | whether the allocation has a multimem pointer |
@@ -64,6 +65,25 @@ Both converge on the same allocator and the same handle.
 The handle also carries `group_name`, the group it was rendezvoused on, as
 torch's `hdl.group_name`. A buffer rendezvoused on two groups has two handles,
 one per group. The handle holds its group weakly.
+
+## Rendezvous without a process group
+
+A `StoreGroup` lets you call `rendezvous` before a process group exists. A
+library that creates a c10d backend needs this, because its own group does not
+exist yet. The CUDA backend exchanges the IPC handles through the store. The
+NCCL backend needs a communicator, so it does not accept a `StoreGroup`.
+
+Every rank must use the same `name`, and the ranks must call `rendezvous` in
+the same order. Two groups on one store must have different names. Each
+exchange deletes its store keys after all ranks read them. The handle uses
+`timeout_ms` as the timeout of its signal operations.
+
+```python
+store = dist.TCPStore(host, port, world_size, is_master=(rank == 0))
+group = symm_mem.StoreGroup(store, rank, world_size, "pyccl", timeout_ms=60_000)
+t = symm_mem.empty(n, dtype=torch.bfloat16, device=device)
+hdl = symm_mem.rendezvous(t, group)
+```
 
 ## CUDA graphs
 

@@ -16,10 +16,12 @@ from torchpyimpl.distributed.symmetric_memory._api import (
     set_backend,
     set_signal_pad_size,
 )
+from torchpyimpl.distributed.symmetric_memory._exchange import StoreGroup
 from torchpyimpl.distributed.symmetric_memory._symm_mem import SymmMemHandle
 
 
 __all__ = [
+    "StoreGroup",
     "SymmMemHandle",
     "empty",
     "free_pool",
