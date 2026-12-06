@@ -4,7 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-
 from __future__ import annotations
 
 import contextlib
@@ -61,6 +60,22 @@ def _kernel_calls(group: dist.ProcessGroup | None = None) -> Iterator[list[str]]
         setattr(nvls, name, fn)
 
 
+@contextlib.contextmanager
+def _forced(
+    op: str, algo: str, group: dist.ProcessGroup | None = None
+) -> Iterator[None]:
+    forced = dist.get_backend_impl(group)._model.forced
+    prev = dict(forced)
+    forced[op] = algo
+    yield
+    forced.clear()
+    forced.update(prev)
+
+
+def _staging_bytes() -> int:
+    return dist.get_backend_impl().workspace().nbytes
+
+
 def _input(rank: int, numel: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
     g = torch.Generator().manual_seed(seed * 1000 + rank)
     return torch.randn(numel, generator=g).to(dtype)
@@ -82,7 +97,7 @@ def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> Non
     elems_per_vec = 16 // dtype.itemsize
     sizes = [elems_per_vec, 1024, 16384 + elems_per_vec]
     sizes.append((1 << 20) // dtype.itemsize + elems_per_vec)
-    sizes.append(nvls.ALLREDUCE_MAX_BYTES // dtype.itemsize)
+    sizes.append(_staging_bytes() // dtype.itemsize)
     with _kernel_calls() as calls:
         for seed, numel in enumerate(sizes):
             t = _input(rank, numel, dtype, seed).cuda()
@@ -95,7 +110,7 @@ def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> Non
 
 @dist_worker(backend="nvls")
 def _falls_back(rank: int, ws: int) -> None:
-    max_elems = nvls.ALLREDUCE_MAX_BYTES // 4
+    max_elems = _staging_bytes() // 4
     with _kernel_calls() as calls:
         for seed, (numel, dtype, op) in enumerate(
             [
@@ -211,16 +226,25 @@ def _hung_kernel(rank: int, ws: int) -> None:
 
 
 @dist_worker(backend="nvls")
-def _kernel_by_size(rank: int, ws: int) -> None:
-    nvls.ll_slot_bytes = lambda *_: 4096
-    sizes = [1024, 1028, nvls.ONE_SHOT_MAX_BYTES // 4, nvls.ONE_SHOT_MAX_BYTES // 4 + 4]
-    with _kernel_calls() as calls:
-        for seed, numel in enumerate(sizes):
+def _model_picks(rank: int, ws: int) -> None:
+    numel = 1 << 14
+    expected = {
+        "ll": ["ll_all_reduce"],
+        "one_shot": ["one_shot_all_reduce"],
+        "two_shot": ["two_shot_all_reduce"],
+        "nccl": [],
+    }
+    for seed, (algo, kernels) in enumerate(expected.items()):
+        with _forced("allreduce", algo), _kernel_calls() as calls:
             t = _input(rank, numel, torch.float32, seed).cuda()
             dist.all_reduce(t)
             _check(t, ws, seed)
-    one_shot, two_shot = "one_shot_all_reduce", "two_shot_all_reduce"
-    assert calls == ["ll_all_reduce", one_shot, one_shot, two_shot]
+        assert calls == kernels, algo
+    with _forced("allreduce", "two_shot_symmetric"), _kernel_calls() as calls:
+        t = _input(rank, numel, torch.float32, 9).cuda()
+        dist.all_reduce(t)
+        _check(t, ws, 9)
+    assert calls == ["ll_all_reduce"]
 
 
 @pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
@@ -240,9 +264,9 @@ def test_alignment_differs_across_ranks() -> None:
     mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
 
 
-def test_kernel_by_size() -> None:
+def test_model_picks_the_kernel() -> None:
     ws = world_size()
-    mp.spawn(_kernel_by_size, args=(ws, store_path()), nprocs=ws)
+    mp.spawn(_model_picks, args=(ws, store_path()), nprocs=ws)
 
 
 def test_back_to_back() -> None:

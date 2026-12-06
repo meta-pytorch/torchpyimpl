@@ -4,7 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-
 from __future__ import annotations
 
 import random
@@ -16,7 +15,12 @@ import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
-from tests.distributed.backends.nvls.test_allreduce import _input, _kernel_calls, _TOL
+from tests.distributed.backends.nvls.test_allreduce import (
+    _forced,
+    _input,
+    _kernel_calls,
+    _TOL,
+)
 
 from torchpyimpl.distributed import symmetric_memory as symm_mem
 
@@ -44,7 +48,7 @@ def _staged_numel(dtype: torch.dtype) -> int:
 def _sums(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     per_vec = 16 // dtype.itemsize
     sizes = [per_vec, 1000 * per_vec, _staged_numel(dtype)]
-    with _kernel_calls() as calls:
+    with _forced("reduce_scatter", "staged"), _kernel_calls() as calls:
         for seed, n in enumerate(sizes):
             inp = _input(rank, ws * n, dtype, seed).cuda()
             out = torch.empty(n, dtype=dtype, device="cuda")
