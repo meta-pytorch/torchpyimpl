@@ -14,7 +14,7 @@ on regular `torch.Tensor`s, and require no C++ build.
 |---|---|---|
 | Symmetric memory | `torchpyimpl.distributed.symmetric_memory` | In progress |
 
-Design notes: [`docs/symmetric_memory`](docs/symmetric_memory/README.md).
+Design notes: [`docs/symmetric_memory`](https://github.com/meta-pytorch/torchpyimpl/blob/main/docs/symmetric_memory/README.md).
 
 ## Prerequisites
 
@@ -43,9 +43,21 @@ CI runs the GPU tests on two runners. The A10G runner has no peer-to-peer
 access and no multicast, so it skips those tests. The 4x H100 runner has NVLink
 peer-to-peer access. Its job fails if it skips the peer access tests.
 
-Read [`SECURITY.md`](SECURITY.md) for the trust model.
+Read [`SECURITY.md`](https://github.com/meta-pytorch/torchpyimpl/blob/main/SECURITY.md) for the trust model.
 
 ## Installation
+
+### From PyPI
+
+torchpyimpl needs a PyTorch nightly build, and PyPI does not have PyTorch
+nightly builds. Install PyTorch nightly before you install torchpyimpl:
+
+```bash
+pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu132
+pip install torchpyimpl
+```
+
+### From source
 
 With [uv](https://docs.astral.sh/uv/) (recommended):
 
@@ -127,7 +139,7 @@ uv run python benchmarks/symmetric_memory/bench_signal.py --backend NCCL --world
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](https://github.com/meta-pytorch/torchpyimpl/blob/main/CONTRIBUTING.md).
 
 ## Third-party dependencies
 
@@ -154,4 +166,4 @@ package metadata and its source repository.
 
 ## License
 
-torchpyimpl is BSD 3-Clause licensed, as found in the [LICENSE](LICENSE) file.
+torchpyimpl is BSD 3-Clause licensed, as found in the [LICENSE](https://github.com/meta-pytorch/torchpyimpl/blob/main/LICENSE) file.
