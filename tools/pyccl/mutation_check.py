@@ -16,11 +16,24 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PKG = "torchpyimpl/distributed/comms/pyccl"
 TESTS = "tests/distributed/comms/pyccl"
-ONE = f"{PKG}/algorithms/one_shot.py"
-TWO = f"{PKG}/algorithms/two_shot.py"
+ALGO = f"{PKG}/algorithms"
+ONE = f"{ALGO}/one_shot.py"
+TWO = f"{ALGO}/two_shot.py"
+RS = f"{ALGO}/reduce_scatter.py"
+EXCH = f"{ALGO}/exchange.py"
+P2P = f"{ALGO}/p2p.py"
+COMMON = f"{ALGO}/_common.py"
 SYNC = f"{PKG}/device/sync.py"
 COMM = f"{PKG}/_communicator.py"
 NUMERICS = f"{PKG}/testing/numerics.py"
+BARRIER_0 = (
+    "        block_barrier(flag_table, rank, 0, deadline, world_size, bounded)\n"
+)
+BARRIER_1 = (
+    "        block_barrier(flag_table, rank, 1, deadline, world_size, bounded)\n"
+)
+DELAYS = "injected_delays"
+VIRTUAL = "virtual_ranks_match"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -33,86 +46,147 @@ class Mutant:
 
 
 MUTANTS: tuple[Mutant, ...] = (
+    Mutant("one-shot: no barrier before the reduce", ONE, BARRIER_0, "", DELAYS),
+    Mutant("one-shot: no barrier after the reduce", ONE, BARRIER_1, "", DELAYS),
     Mutant(
-        "one-shot: no barrier before the reduce",
+        "one-shot: copy the input to region 0",
         ONE,
-        "        block_barrier(flag_table, rank, 0, deadline, world_size, bounded)\n",
-        "",
-        "delays",
+        "vec_tensor(mine, rank * slot + v, dtype, vec)",
+        "vec_tensor(mine, v, dtype, vec)",
+        VIRTUAL,
     ),
     Mutant(
-        "one-shot: no barrier after the reduce",
+        "one-shot: reduce in the reverse rank order",
         ONE,
-        "        block_barrier(flag_table, rank, 1, deadline, world_size, bounded)\n",
-        "",
-        "delays",
+        "                    for r in range(world_size)\n",
+        "                    for r in reversed(range(world_size))\n",
+        VIRTUAL,
     ),
+    Mutant("two-shot: no barrier before the reduce", TWO, BARRIER_0, "", DELAYS),
+    Mutant("two-shot: no barrier before the result copy", TWO, BARRIER_1, "", DELAYS),
     Mutant(
-        "one-shot: add the own input first",
-        ONE,
-        "acc = vec_tensor(peers[0], v, dtype, vec).load().to(Float32)",
-        "acc = vec_tensor(mine, v, dtype, vec).load().to(Float32) * 0.0 + "
-        "vec_tensor(peers[0], v, dtype, vec).load().to(Float32) * 0.0 + "
-        "vec_tensor(mine, v, dtype, vec).load().to(Float32)",
-        "virtual_ranks_match",
-    ),
-    Mutant(
-        "one-shot: round after each add",
-        ONE,
-        "acc = acc + vec_tensor(peers[r], v, dtype, vec).load().to(Float32)",
-        "acc = (acc + vec_tensor(peers[r], v, dtype, vec).load().to(Float32))"
-        ".to(dtype).to(Float32)",
-        "virtual_ranks_match",
-    ),
-    Mutant(
-        "two-shot: no barrier before the reduce",
+        "two-shot: result area in the IN half",
         TWO,
-        "        block_barrier(flag_table, rank, 0, deadline, world_size, bounded)\n",
-        "",
-        "delays",
-    ),
-    Mutant(
-        "two-shot: no barrier before the gather copy",
-        TWO,
-        "        block_barrier(flag_table, rank, 1, deadline, world_size, bounded)\n",
-        "",
-        "delays",
-    ),
-    Mutant(
-        "two-shot: round after each add",
-        TWO,
-        "acc = acc + vec_tensor(mine, r * seg + i, dtype, vec).load().to(Float32)",
-        "acc = (acc + vec_tensor(mine, r * seg + i, dtype, vec).load().to(Float32))"
-        ".to(dtype).to(Float32)",
-        "virtual_ranks_match",
+        "        result = world_size * slot\n",
+        "        result = world_size * seg\n",
+        f"{DELAYS} or {VIRTUAL}",
     ),
     Mutant(
         "two-shot: segments ignore the end of the data",
         TWO,
         "    return cutlass.min(cutlass.max(n_vec - q * seg, Int32(0)), seg)",
         "    return seg",
-        "virtual_ranks_match",
+        VIRTUAL,
+    ),
+    Mutant("reduce-scatter: no barrier before the reduce", RS, BARRIER_0, "", DELAYS),
+    Mutant("reduce-scatter: no barrier after the reduce", RS, BARRIER_1, "", DELAYS),
+    Mutant(
+        "reduce: each rank writes the result",
+        RS,
+        "        if (root < Int32(0)) | (root == rank):\n",
+        "        if True:\n",
+        VIRTUAL,
+    ),
+    Mutant("exchange: no barrier before the copy", EXCH, BARRIER_0, "", DELAYS),
+    Mutant("exchange: no barrier after the copy", EXCH, BARRIER_1, "", DELAYS),
+    Mutant(
+        "gather: each rank receives",
+        EXCH,
+        "    if cutlass.const_expr(pattern == Pattern.GATHER):\n        return rank == root",
+        "    if cutlass.const_expr(pattern == Pattern.GATHER):\n        return True",
+        VIRTUAL,
+    ),
+    Mutant(
+        "broadcast and scatter: read the slot of rank 0",
+        EXCH,
+        "        return root == Int32(p)",
+        "        return Int32(0) == Int32(p)",
+        VIRTUAL,
+    ),
+    Mutant(
+        "p2p: the sender does not wait for DONE",
+        P2P,
+        "        if sends:\n            block_wait(",
+        "        if False:\n            block_wait(",
+        DELAYS,
+    ),
+    Mutant(
+        "p2p: the receiver does not wait for READY",
+        P2P,
+        "            block_wait(\n                flag_table, rank, P2P_READY, recv_peer,"
+        " deadline, world_size, bounded\n            )\n",
+        "",
+        f"{DELAYS} or {VIRTUAL}",
+    ),
+    Mutant(
+        "p2p rounds: receives use the send distance",
+        COMM,
+        "((sends, 0, 1), (recvs, 1, -1))",
+        "((sends, 0, 1), (recvs, 1, 1))",
+        f"{VIRTUAL} and p2p",
+    ),
+    Mutant(
+        "max: no tie rule for signed zeros",
+        COMMON,
+        "            return cute.where(a == b, tie, cute.math.max(a, b))",
+        "            return cute.math.max(a, b)",
+        VIRTUAL,
+    ),
+    Mutant(
+        "min: no tie rule for signed zeros",
+        COMMON,
+        "        return cute.where(a == b, tie, cute.math.min(a, b))",
+        "        return cute.math.min(a, b)",
+        VIRTUAL,
+    ),
+    Mutant(
+        "avg: multiply by the rounded reciprocal",
+        COMMON,
+        "            acc = acc / acc_t(world_size)",
+        "            acc = acc * acc_t(1.0 / world_size)",
+        VIRTUAL,
+    ),
+    Mutant(
+        "integer avg: floor division",
+        COMMON,
+        "        return cute.where(inexact & (x < acc_t(0)), q + acc_t(1), q)",
+        "        return q",
+        VIRTUAL,
+    ),
+    Mutant(
+        "premul: ignore the factor",
+        COMMON,
+        "        acc = acc * acc_t(scale)",
+        "        acc = acc",
+        VIRTUAL,
     ),
     Mutant(
         "barrier: wait does not wait",
         SYNC,
         '    _spin_cas(flag, 1, 0, "acquire", deadline, bounded)',
         "    pass",
-        "delays",
+        DELAYS,
     ),
     Mutant(
-        "communicator: drop the tail",
+        "communicator: drop the all-reduce tail",
         COMM,
-        "        if tail:\n",
-        "        if False:\n",
-        "contract and fp32",
+        "        if tail:\n            tail_ptr",
+        "        if False:\n            tail_ptr",
+        "contract",
     ),
     Mutant(
-        "oracle: reference starts from +0",
+        "oracle: fold starts from +0",
         NUMERICS,
-        "    acc = inputs[0].to(torch.float64).clone()\n    for x in inputs[1:]:",
-        "    acc = torch.zeros_like(inputs[0], dtype=torch.float64)\n    for x in inputs:",
-        "neg_zero",
+        "    acc = inputs[0].to(dtype)\n    for x in inputs[1:]:",
+        "    acc = torch.zeros_like(inputs[0], dtype=dtype)\n    for x in inputs:",
+        "neg_zero or min_max or contract_is_within",
+    ),
+    Mutant(
+        "oracle: a min/max tie keeps the first operand",
+        NUMERICS,
+        "        tie, pick = bits(a) & bits(b), torch.fmax(a, b)",
+        "        tie, pick = bits(a), torch.fmax(a, b)",
+        "min_max",
     ),
 )
 

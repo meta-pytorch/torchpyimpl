@@ -51,6 +51,11 @@ def make_input(
     seed: int = 0,
 ) -> torch.Tensor:
     gen = _generator(pattern, rank, seed)
+    if not dtype.is_floating_point:
+        info = torch.iinfo(dtype)
+        return torch.randint(
+            info.min, info.max, (numel,), generator=gen, dtype=torch.int64
+        ).to(dtype)
     if pattern is Pattern.NORMAL:
         return torch.randn(numel, generator=gen).to(dtype)
     if pattern is Pattern.EXACT:
@@ -82,6 +87,8 @@ def _special(
         x[idx % 89 == 1] = float("-inf")
     x[idx % 79 == 3] = info.max
     x[idx % 73 == 4] = -0.0
+    x[idx % 67 == 6] = -0.0 if rank % 2 else 0.0
+    x[idx % 61 == 7] = 0.0 if rank % 2 else -0.0
     x[idx % 71 == 5] = info.smallest_normal * 2.0 ** -(precision(dtype) - 1)
     return x
 

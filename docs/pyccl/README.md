@@ -12,16 +12,20 @@ This page is for maintainers. It gives the design and the reasons for it.
 ```
 torchpyimpl/distributed/comms/pyccl/
   __init__.py          Communicator
-  _communicator.py     setup, algorithm selection, host launch path
+  _communicator.py     setup, kernel loading, chunks, host launch path
+  _ops.py              ReduceOp and the accumulation dtypes
   _streams.py          the order of calls across streams
   _jit.py              compile a kernel with TVM-FFI and load it
   algorithms/
-    _common.py         dtypes, vector access, launch constants
+    _common.py         dtypes, vector access, reduce ops, debug delays
     one_shot.py        one-shot all-reduce kernel
     two_shot.py        two-shot all-reduce kernel
+    reduce_scatter.py  reduce-scatter and reduce kernel
+    exchange.py        all-gather, all-to-all, broadcast, gather, scatter
+    p2p.py             send and receive kernel
   device/
-    sync.py            flags, block barrier, deadlines
-  testing/             the numerics oracle and the input patterns
+    sync.py            flags, block barrier, point-to-point flags, deadlines
+  testing/             the numerics oracle, the input patterns, virtual ranks
 ```
 
 ## The Communicator
@@ -29,7 +33,7 @@ torchpyimpl/distributed/comms/pyccl/
 ```python
 store = dist.TCPStore(host, port, world_size, is_master=(rank == 0))
 comm = Communicator(store, rank, world_size, device)
-comm.all_reduce(tensor)
+comm.all_reduce(tensor, ReduceOp.AVG)
 ```
 
 `Communicator` needs a store, not a process group. It allocates one symmetric
@@ -38,27 +42,89 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 
 | Part | Size | Use |
 |---|---|---|
-| flags | `2 * 128 * world_size` int32, rounded up to 128 bytes | block barriers |
+| flags | `4 * 128 * world_size` int32, rounded up to 128 bytes | barriers and point-to-point flags |
 | scratch | `scratch_bytes` (default 64 MiB) | data of the algorithms |
 
-`all_reduce(tensor)` is a sum in place, on the current stream. It accepts
-contiguous bf16, fp16 and fp32 tensors on the device of the communicator.
+| Method | Semantics |
+|---|---|
+| `all_reduce(tensor, op, factor=None)` | in place |
+| `reduce(tensor, root, op, factor=None)` | in place on the root; other ranks do not change `tensor` |
+| `reduce_scatter(output, input, op, factor=None)` | `input` has `W * output.numel()` elements |
+| `all_gather(output, input)` | `output` has `W * input.numel()` elements |
+| `all_to_all(output, input)` | equal parts of `numel / W` elements |
+| `broadcast(tensor, root)` | in place |
+| `gather(output, input, root)` | `output` only on the root, `None` on the other ranks |
+| `scatter(output, input, root)` | `input` only on the root, `None` on the other ranks |
+| `barrier()` | a device barrier on the current stream |
+| `send(tensor, peer)`, `recv(tensor, peer)` | one transfer |
+| `batch_p2p(sends, recvs)` | lists of `(tensor, peer)`; transfers that must occur together |
+
+All calls are on the current stream and do not block the host. The tensors must
+be contiguous and on the device of the communicator. The reductions accept
+bf16, fp16, fp32, fp64, int8, uint8, int32 and int64. The exchange collectives
+and point-to-point accept all dtypes, because they copy bytes.
+
+`ReduceOp` has `SUM`, `AVG`, `PRODUCT`, `MIN`, `MAX` and `PREMUL_SUM`.
+`PREMUL_SUM` needs a `factor` and a floating-point dtype.
+
+### Kernel loading
+
+A kernel compiles and loads at the first call that uses it. pyccl loads all
+kernels of a call before it launches the first one, and synchronizes the device
+before a load. A load can wait for a kernel that spins on this device. The
+synchronization makes sure that no pyccl kernel of this process spins at the
+time of the load. With one process for each GPU, this synchronization cannot
+deadlock, because each kernel waits only for calls that the peers make in the
+same order.
+
+The communicator loads the `SUM` all-reduce kernels for bf16, fp16 and fp32 at
+setup. A load cannot occur in a CUDA graph capture. Thus make the first call
+with a new collective, dtype and op before the capture. pyccl gives an error if
+you do not.
 
 ## Numerics
 
-All algorithms have the same numerics contract: convert to fp32, add in rank
-order from rank 0, and round one time to the input dtype. Thus the selection of
-an algorithm never changes a result, and all ranks get the same bits. See
+All algorithms have the same numerics contract: convert to the accumulation
+dtype (fp32 for bf16, fp16 and fp32), combine in rank order from rank 0, apply
+the `AVG` or `PREMUL_SUM` scale one time, and round one time to the input dtype.
+Thus the selection of an algorithm never changes a result, and all ranks get the
+same bits. `MIN`, `MAX` and the integer ops follow the semantics of NCCL. See
 [verification.md](verification.md).
+
+## The scratch layout
+
+The scratch buffer has an IN half and an OUT half. Each half has `world_size`
+regions of the same size. Region `s` of each half is written only by rank `s`:
+
+- Before barrier 0 of a collective, a rank writes only region `rank` of the IN
+  half of its peers (or its own).
+- Two-shot writes its results to region `rank` of the OUT half of its peers,
+  after barrier 0. It reads the OUT half after barrier 1.
+- A send writes region `rank` of the IN half of the receiver.
+
+A rank writes a region only after the owner has read the previous data in it:
+
+- A collective ends on a rank only after barrier 1, and each peer gives barrier
+  1 after it reads its IN half.
+- A send ends only when the receiver gives `DONE`, after its copy.
+- The OUT half is written only after barrier 0 of the next two-shot call. The
+  owner gives that barrier after it has read its OUT half in the previous call.
+
+Thus a rank that runs ahead into the next call cannot change data that a slow
+peer still reads, for any order of collectives. Each call moves at most one
+region of data for each rank. A larger tensor goes in chunks.
 
 ## Algorithms
 
-The communicator selects an algorithm from the size in bytes. At
-`ONE_SHOT_MAX_BYTES` (64 KiB) or less it uses one-shot, and above it uses
-two-shot. A
-tensor larger than the scratch buffer goes in chunks. The elements after the last
-full 16-byte vector, and tensors that are not 16-byte aligned, use the one-shot
+For all-reduce, the communicator selects an algorithm from the size in bytes.
+At `ONE_SHOT_MAX_BYTES` (64 KiB) or less it uses one-shot, and above it uses
+two-shot. The elements after the last full 16-byte vector use the one-shot
 kernel with one element in each vector.
+
+All decisions (algorithm, vector width, chunks, grid) come from the sizes only,
+never from a pointer. Thus all ranks launch the same kernels with the same
+grids. A tensor that is not aligned for the selected vector width goes through
+an aligned staging buffer.
 
 Each block of a grid works on the vectors `v` where `v mod (blocks * threads)`
 is in the range of that block. All ranks use the same grid for the same size.
@@ -67,10 +133,10 @@ wrote, and a barrier between the blocks `b` of all ranks is sufficient.
 
 ### One-shot
 
-1. Copy the input to the scratch buffer of this rank.
+1. Copy the input to IN region `rank` of this rank.
 2. Barrier 0.
-3. Read the same part from the scratch buffer of each rank, add in rank order,
-   and write the output.
+3. Read IN region `r` of each rank `r`, reduce in rank order, and write the
+   output.
 4. Barrier 1.
 
 Barrier 1 is necessary. Without it, a rank can start the next call and write its
@@ -78,40 +144,70 @@ scratch buffer while a peer still reads it in step 3.
 
 ### Two-shot
 
-Each rank owns one segment of `ceil(n / world_size)` vectors. The scratch buffer
-has an area for the inputs (one slot for each rank) and an area for the results
-(one slot for each rank).
+Each rank owns one segment of `ceil(n / world_size)` vectors.
 
-1. Write segment `q` of the input to slot `rank` of the input area of rank `q`.
+1. Write segment `q` of the input to IN region `rank` of rank `q`.
 2. Barrier 0.
-3. Add the slots of the input area in rank order. Write the result to the output
-   and to slot `rank` of the result area of each peer.
+3. Reduce the IN regions in rank order. Write the result to the output and to
+   OUT region `rank` of each peer.
 4. Barrier 1.
-5. Copy the result area to the output.
+5. Copy the OUT regions to the output.
 
 All remote access is a write. A write to a peer does not wait for the
 interconnect, so two-shot does not need the latency hiding that remote reads
-need. Two barriers are sufficient:
+need.
 
-- Step 1 of the next call writes the input area of a peer before a barrier. The
-  current call ends on this rank only after barrier 1 of each block. Each peer
-  gives barrier 1 after it reads its input area in step 3.
-- Step 3 of the next call writes the result area of a peer after barrier 0 of the
-  next call. The peer gives that barrier only after the current call ended on
-  that peer, which includes step 5.
+### Reduce-scatter and reduce
+
+1. Write part `q` of the input to IN region `rank` of rank `q`. For reduce,
+   write the full input to IN region `rank` of the root.
+2. Barrier 0.
+3. Reduce the IN regions in rank order and write the output. For reduce, only
+   the root does this step.
+4. Barrier 1.
+
+### Exchange collectives
+
+All-gather, all-to-all, broadcast, gather and scatter use one kernel with a
+compile-time pattern:
+
+1. Each sender writes its part for rank `q` to IN region `rank` of rank `q`.
+2. Barrier 0.
+3. Each receiver copies IN region `p` to part `p` of its output.
+4. Barrier 1.
+
+The copy unit is 16, 8, 4, 2 or 1 bytes, from the size of a part. A part that is
+not 16-byte aligned on one rank goes through a staging buffer, so that all
+ranks use the same unit.
+
+### Send and receive
+
+One kernel does at most one send and one receive. Each block of the sender
+writes its vectors to IN region `rank` of the receiver and sets `READY`. The
+block of the receiver waits for `READY`, copies, and sets `DONE`. The sender
+block ends after `DONE`. A block sends, then receives, then waits for `DONE`.
+Thus two ranks that send to each other in one kernel do not deadlock.
+
+`batch_p2p` puts the transfers in rounds. Round `(j, k)` has the `j`-th send to
+rank `rank + k` and the `j`-th receive from rank `rank - k` (modulo
+`world_size`). All ranks run the rounds in the same order, and the two sides of
+a transfer are in the same round. A round waits only for rounds that come
+before it, so the batch does not deadlock if the sends and receives match.
 
 ### Barriers
 
 The flag of block `b`, phase `p`, from rank `s` is at index
-`(p * 128 + b) * world_size + s` in the flag area. A rank sets a flag of a peer
+`(p * 128 + b) * world_size + s` in the flag area. Phases 0 and 1 are the
+barriers. Phases 2 and 3 are `READY` and `DONE` of point-to-point. A rank sets a flag of a peer
 from 0 to 1 (CAS with release, system scope). The peer sets it back to 0 (CAS
 with acquire). Each flag has one writer for each value. A rank cannot set a flag
 again before the peer resets it, so no signal is lost.
 
 The flags reset themselves, and a capture records no sequence number. Thus a
-CUDA graph can replay any number of times, also between eager calls. Both
-algorithms use the same flags. This is safe because all ranks select the same
-algorithm for the same call.
+CUDA graph can replay any number of times, also between eager calls. All
+collectives use the same barrier flags. This is safe because all ranks make the
+same calls in the same order. Point-to-point uses two more flag phases, `READY`
+and `DONE`, for each block and each peer.
 
 Each spin has a deadline (`timeout`). After the deadline the kernel stops with a
 trap, and CUDA reports an error on the next synchronization.
@@ -142,18 +238,17 @@ A call costs about 5 us of host time. These decisions keep it low:
 - Kernels compile with TVM-FFI (`_jit.compile_and_load`). A launch takes plain
   Python integers. The default CuTe DSL launch path packs each argument with
   ctypes and costs about 100 us.
-- The communicator compiles all kernels before the first call, and launches each
-  one time with `n_vec = -1` (the kernel returns at once). This loads the module.
-  CuTe DSL loads a module at the first launch, and a load can wait for a kernel
-  that spins on other ranks. Do not compile or load a kernel while a pyccl kernel
-  can spin.
+- A kernel loads at its first use (see "Kernel loading"). `compile_and_load`
+  launches it one time with a negative count, and the kernel returns at once.
+  This loads the module. CuTe DSL loads a module at the first launch, and a load
+  can wait for a kernel that spins.
 - `StreamOrder` orders calls on different streams. It records an event only
   when the stream changes, on the previous stream. A capture has its own state.
 - The launch uses pointers, not tensor views.
 
 ## Not yet in pyccl
 
-- Reduce operations other than sum.
-- Other collectives.
+- All-to-all with parts of different sizes.
 - RDMA between nodes.
+- A pipelined two-shot for large messages.
 - The c10d backend.

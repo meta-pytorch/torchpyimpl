@@ -9,30 +9,57 @@ that the tests can find errors.
 Each collective has an exact numerics specification. The tests compare the
 output with this specification bit for bit. They do not use a tolerance.
 
-| Collective | Specification |
-|---|---|
-| `all_reduce` (sum), bf16, fp16, fp32 | Convert each input to fp32. Add the inputs in rank order 0, 1, ..., W-1, starting from the input of rank 0. Round the fp32 sum to the input dtype one time. |
+The reductions (`all_reduce`, `reduce`, `reduce_scatter`) use one contract:
 
-The one-shot and two-shot algorithms have the same contract. The contract tests
-run each algorithm, and also the automatic selection.
+1. Convert each input to the accumulation dtype: fp32 for bf16, fp16 and fp32;
+   fp64 for fp64; the input dtype for integers.
+2. Combine the inputs in rank order 0, 1, ..., W-1, starting from the input of
+   rank 0.
+3. For `AVG`, divide by W. For `PREMUL_SUM`, multiply by the factor, converted
+   to the accumulation dtype. Do this one time, after step 2.
+4. Round to the input dtype one time.
 
-`testing.fp32_accumulated_sum()` computes the specification on the CPU. The
-specification has these properties:
+| Op | Combine | Notes |
+|---|---|---|
+| `SUM` | `a + b` | Integers wrap around. |
+| `AVG` | `a + b`, then `/ W` | Integers divide with truncation toward zero, after a sum that wraps around. |
+| `PRODUCT` | `a * b` | Integers wrap around. |
+| `MIN`, `MAX` | `fmin`, `fmax` | A NaN input is ignored, unless all inputs are NaN. `-0.0 < +0.0`. |
+| `PREMUL_SUM` | `a + b`, then `* factor` | Floating-point dtypes only. |
+
+`MIN`, `MAX` and the integer semantics are the semantics of NCCL 2.32.6. We
+measured them with a probe.
+
+`AVG` and `PREMUL_SUM` add first and scale one time. NCCL scales each input
+first. Our order is more accurate, but the sum can overflow when the scaled
+result does not. This occurs only when the sum of the inputs is larger than the
+largest value of the accumulation dtype, for example bf16 values near the bf16
+maximum. `testing.sum_overflows()` finds these elements.
+
+The exchange collectives (`all_gather`, `all_to_all`, `broadcast`, `gather`,
+`scatter`) and point-to-point (`batch_p2p`, `send`, `recv`) copy bytes. Their
+contract is the copy, with no change to a bit.
+
+All algorithms of a collective have the same contract. Thus the selection of an
+algorithm never changes a result, and all ranks get the same bits.
+
+`testing.contract()` computes the specification on the CPU. These properties
+follow from it:
 
 - All ranks compute the same operations in the same order. Thus all ranks get
   the same bits, and every call gets the same bits.
 - The result has one rounding to the input dtype. A ring all-reduce in the input
   dtype rounds after each step, W-1 times.
-- The sum starts from the input of rank 0, not from +0. Thus a sum of -0.0
-  values is -0.0.
-- NaN, inf and overflow follow IEEE fp32 arithmetic.
+- A sum starts from the input of rank 0, not from +0. Thus a sum of -0.0 values
+  is -0.0.
 
 The tests also measure the error against a float64 reference, as a second and
 independent check:
 
-- `sum_error_bound()` is the error bound of recursive summation in fp32,
-  gamma(W-1) * sum(|x|), plus one rounding to the output dtype. No element can
-  be outside the bound.
+- `error_bound()` is the error bound of the contract for each op: recursive
+  summation in the accumulation dtype, gamma(W-1) * sum(|x|), plus the scale
+  step, plus one rounding to the output dtype. No element can be outside the
+  bound.
 - `error_stats()` gives the maximum and mean error in ulps, and the fraction of
   elements that are correctly rounded.
 
@@ -43,10 +70,14 @@ it, so `tests/distributed/comms/pyccl/test_numerics.py` checks the oracle
 first. These tests run on the CPU.
 
 - `round_to()` rounds float64 to a dtype correctly. The tests compare it with a
-  brute-force search over all finite bf16 and fp16 values. Do not use the torch
-  conversion from float64 to bf16 or fp16 as a reference. It converts through
-  fp32 and rounds two times.
-- The bound holds for fp32 accumulation and fails for rounding after each add.
+  brute-force search over all finite bf16 and fp16 values.
+- The sum bound holds for fp32 accumulation and fails for rounding after each
+  add.
+- The contract is in the error bound for each op, dtype, pattern and W = 2, 3
+  and 8.
+- Hand examples fix the semantics of `MIN` and `MAX` with NaN and signed zeros,
+  of integer `AVG`, and of integer wrap-around. The values come from the NCCL
+  probe.
 
 ## Input patterns
 
@@ -57,51 +88,74 @@ communication.
 | Pattern | What it finds |
 |---|---|
 | `EXACT` | Small integers, so that all partial sums are exact. The result does not depend on the order. A wrong offset, a lost chunk or a stale buffer gives a wrong value. |
-| `NORMAL` | The usual case. |
+| `NORMAL` | The usual case. For integer dtypes, random values in the full range. |
 | `CANCEL` | Large values that cancel across ranks. The result depends on the accumulation precision and the order. |
 | `NEG_ZERO` | The sign of zero. |
-| `SPECIAL` | NaN, +inf, -inf, inf - inf, overflow to inf, subnormals. |
+| `SPECIAL` | NaN, +inf, -inf, inf - inf, overflow to inf, subnormals, and +0.0 on some ranks with -0.0 on the other ranks. |
 
 The tests use sizes that are not a multiple of the vector width, tensors that
-are not 16-byte aligned, and tensors that are larger than the scratch buffer.
+are larger than the scratch buffer, and tensors that are not 16-byte aligned.
+The alignment is different on even and odd ranks. pyccl selects the vector
+width and the chunks from the sizes only, so all ranks launch the same kernels.
+A tensor that is not aligned goes through an aligned staging buffer.
 
 Each test tensor is in a larger buffer, with 256 elements of guard bytes
 (`0x5A`) before and after it. The tests check that the guard bytes do not
 change, so a write outside the tensor fails a test.
+
+## One table of cases
+
+`tests/distributed/comms/pyccl/_cases.py` describes each case: the collective,
+dtype, size, op, pattern, root and alignment. It has three functions:
+`prepare()` makes the buffers, `run()` calls the communicator, and `check()`
+compares the result with the contract and checks the guard bands. The tests on
+two GPUs and the tests with virtual ranks use the same table.
 
 ## Synchronization tests
 
 A missing or wrong barrier gives a race. A race can stay hidden for a long
 time, because the time window is small. These tests make the window large.
 
-- **Fault injection.** The one-shot kernel has a compile-time `delay_phase`.
-  With `delay_phase = -1` (the default) the delay code is not in the kernel. The
-  tests set a random delay before the copy-in phase or before the reduce phase,
-  on random ranks, for each call. Set it with `Communicator._debug_delay`.
-- **Back-to-back calls.** The tests make many calls with no host
-  synchronization, with different sizes, and check all outputs at the end.
+- **Fault injection.** Each kernel has a debug variant with a delay at a
+  phase. The phase and the length are kernel arguments, so ranks can use
+  different phases in one call. The production variant has no delay code. Set
+  the delay with `Communicator._debug_delay = (phase, ns)`.
+- **Mixed collectives back to back.** The tests make 300 random calls of all
+  collectives with no host synchronization, with random delays, and check all
+  outputs at the end. A rank that runs ahead into the next call must not change
+  data that a slow peer still reads.
 - **Streams and communicators.** Calls on two streams must not overlap. Two
   communicators on one store must not share state.
 
 ## Virtual ranks on one GPU
 
 The order of the reduction is not visible with two ranks, because
-`x0 + x1 == x1 + x0`. `test_one_shot_virtual.py` runs W ranks on W streams of
-one GPU. The scratch and flag tables point to W buffers on that GPU. This tests
-the protocol and the reduction order for W = 2, 3, 4, 5 and 8 on one GPU.
+`x0 + x1 == x1 + x0`. `testing.virtual_world(W)` makes W communicators on one
+GPU, with one buffer for each rank. The tests run each rank on its own stream.
+This tests the protocol, the reduction order and the host logic for W = 2, 3,
+4, 5 and 8.
 
-The kernels of all virtual ranks must be on the GPU at the same time. The test
-checks that the blocks fit. Compile all kernel variants before the first
-concurrent launch. A compile or a module load that occurs while a kernel spins
-can wait for that kernel, and the kernel waits for the other ranks.
+These rules apply only to virtual ranks:
+
+- The kernels of all virtual ranks must be on the GPU at the same time. Keep
+  the scratch buffer small, so that the grids are small.
+- Rank 0 must be the first rank that uses a kernel. A kernel loads with a device
+  synchronization. With virtual ranks, that synchronization waits for the
+  kernels of the other ranks of the same process, and these kernels wait for
+  rank 0. Thus all ranks must use the same kernels, and a debug delay must use
+  the debug variant on all ranks.
 
 ## CUDA graphs
 
-The flags of the barriers reset themselves: a rank sets a flag of a peer from 0
-to 1, and the peer sets it back to 0. A capture does not record a sequence
-number. Thus a graph can replay any number of times, and you can mix replays
-with eager calls. The tests capture three calls, replay the graph 20 times with
-new inputs, and make eager calls between some of the replays.
+The flags reset themselves: a rank sets a flag of a peer from 0 to 1, and the
+peer sets it back to 0. A capture does not record a sequence number. Thus a
+graph can replay any number of times, and you can mix replays with eager calls.
+The tests capture eleven calls of all collectives, replay the graph with new
+inputs, and make eager calls between some of the replays.
+
+A kernel loads at the first call that uses it. The load cannot occur in a
+capture, so the first call with a new collective, dtype and op must occur
+before the capture. A test checks that pyccl gives a clear error in that case.
 
 ## Failures
 
@@ -114,41 +168,66 @@ rank and checks that the other rank gets the error.
 A test that cannot fail does not prove anything. `tools/pyccl/mutation_check.py`
 changes the code in ways that a real error would, runs the tests that must find
 the error, and puts the code back. It fails if a test does not find a change.
-A run with no tests is an error, not a find.
+A run with no tests is an error, not a find. A hang counts as a find, because
+the kernel deadline makes it a test failure.
 
 ```
 python tools/pyccl/mutation_check.py           # all changes
-python tools/pyccl/mutation_check.py -k two-shot
+python tools/pyccl/mutation_check.py -k p2p
 ```
 
 | Change | Test that fails |
 |---|---|
-| One-shot or two-shot: remove a barrier | the tests with injected delays |
-| One-shot: add the input of this rank first | virtual ranks, W >= 3 |
-| One-shot or two-shot: round after each add | virtual ranks, W >= 3 |
+| Each kernel: remove a barrier | the tests with injected delays |
+| One-shot: copy the input to region 0 | the contract tests |
+| One-shot: reduce in the reverse rank order | virtual ranks, W >= 3 |
+| Two-shot: the result area in the IN half | the tests with injected delays |
 | Two-shot: segments do not stop at the end of the data | the guard bands |
-| Barrier: the wait does not wait | the tests with injected delays (timeout) |
-| Communicator: drop the elements after the last full vector | the contract test |
-| Oracle: the reference starts from +0 | `test_numerics.py` (`NEG_ZERO`) |
-
-`test_numerics.py` also fails if `round_to()` uses the torch conversion, or if
-the bound has no final rounding or is 1000 times too large.
+| Reduce: each rank writes the result | the contract tests |
+| Gather: each rank receives | the contract tests |
+| Broadcast and scatter: read the slot of rank 0 | the contract tests (root W-1) |
+| p2p: the sender does not wait for DONE | the tests with injected delays |
+| p2p: the receiver does not wait for READY | the tests with injected delays |
+| p2p rounds: receives use the send distance | virtual ranks, W >= 3 (deadlock) |
+| `MIN`, `MAX`: no rule for signed zeros | the contract tests (`SPECIAL`) |
+| `AVG`: multiply by the rounded reciprocal | virtual ranks, W = 3 |
+| Integer `AVG`: floor division | the contract tests |
+| `PREMUL_SUM`: ignore the factor | the contract tests |
+| Barrier: the wait does not wait | the tests with injected delays |
+| Communicator: drop the elements after the last full vector | the contract tests |
+| Oracle: the fold starts from +0 | `test_numerics.py` |
+| Oracle: a `MIN` or `MAX` tie keeps the first operand | `test_numerics.py` |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.
 
 ## Comparison with NCCL
 
-`test_nccl_parity.py` runs pyccl and NCCL on the same inputs, for each dtype
-and each pattern, and measures both against the float64 reference. pyccl must
-be as accurate as NCCL or better: the maximum and mean error in ulps must not
-be larger, and the fraction of correctly rounded elements must not be smaller.
+`test_nccl_parity.py` runs pyccl and NCCL on the same inputs and compares them.
 Run it with `-s` to print the table.
 
-On two GB200 GPUs with NCCL 2.32.6, the pyccl output is equal to the NCCL
-output bit for bit, for all dtypes and patterns. With two ranks both add once in
-fp32 and round once. With more ranks, a ring all-reduce rounds after each step,
-and pyccl rounds once.
+- For floating-point reductions, it measures both against the float64
+  reference. pyccl must be as accurate as NCCL or better: the maximum and mean
+  error in ulps must not be larger, and the fraction of correctly rounded
+  elements must not be smaller.
+- For `MIN`, `MAX`, all integer reductions and all exchange collectives, the
+  outputs must be equal bit for bit.
+
+Results on two GB200 GPUs with NCCL 2.32.6:
+
+| Collective and op | Result |
+|---|---|
+| `SUM`, `PRODUCT`, all float dtypes | equal to NCCL bit for bit |
+| `MIN`, `MAX`, all integer ops | equal to NCCL bit for bit |
+| `AVG`, `NORMAL` inputs | equal to NCCL bit for bit |
+| `AVG`, `SPECIAL` inputs | pyccl maximum error 0.5 ulp, NCCL 1 ulp |
+| `PREMUL_SUM` | pyccl maximum error 0.5 ulp (bf16, fp16), NCCL thousands of ulps near cancellation |
+| reduce-scatter (`SUM`, `AVG`, `MAX`) | equal to NCCL bit for bit |
+| reduce | as accurate as NCCL |
+| all-gather, all-to-all, broadcast, gather, scatter, send and receive | equal to NCCL bit for bit |
+
+NCCL multiplies each input by the factor before the sum. When the inputs
+cancel, the errors of these products are large compared with the result.
 
 `benchmarks/comms/pyccl/bench_all_reduce.py` measures the time of pyccl and
 NCCL on the same tensors, eager and in a CUDA graph. Before it measures a size,

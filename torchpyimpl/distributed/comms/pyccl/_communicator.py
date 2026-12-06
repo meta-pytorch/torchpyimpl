@@ -7,41 +7,93 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import NamedTuple, TYPE_CHECKING
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+    from types import ModuleType
 
 import torch
 import torch.distributed as dist
 
 from torchpyimpl.distributed import symmetric_memory as symm_mem
+from torchpyimpl.distributed.comms.pyccl import _ops
+from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
-from torchpyimpl.distributed.comms.pyccl.algorithms import one_shot, two_shot
+from torchpyimpl.distributed.comms.pyccl.algorithms import (
+    exchange,
+    one_shot,
+    p2p,
+    reduce_scatter,
+    two_shot,
+)
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
-    CUTE_DTYPES,
+    copy_unit,
     NO_DELAY,
     VEC_BYTES,
 )
+from torchpyimpl.distributed.comms.pyccl.algorithms.exchange import Pattern
 from torchpyimpl.distributed.comms.pyccl.device.sync import flag_slots
 
 
 DEFAULT_SCRATCH_BYTES: int = 64 << 20
+MAX_SCRATCH_BYTES: int = 1 << 30
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
 ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot")
+PRELOADED: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16, torch.float32)
 _ALIGN: int = 128
+_ALL: int = -1
+_LOADED: dict[tuple[Any, ...], Callable[..., None]] = {}
 
 
 def _round_up(n: int, alignment: int) -> int:
     return (n + alignment - 1) // alignment * alignment
 
 
-class _Kernels(NamedTuple):
-    one_shot: Callable[..., None]
-    one_shot_scalar: Callable[..., None]
-    two_shot: Callable[..., None]
+def flag_area_bytes(world_size: int) -> int:
+    return _round_up(4 * flag_slots(world_size), _ALIGN)
+
+
+def _slot_bytes(scratch_bytes: int, world_size: int) -> int:
+    slot_bytes = scratch_bytes // 2 // world_size // VEC_BYTES * VEC_BYTES
+    if slot_bytes < VEC_BYTES or scratch_bytes > MAX_SCRATCH_BYTES:
+        raise ValueError(
+            f"Communicator: scratch_bytes must be in the range "
+            f"[{2 * world_size * VEC_BYTES}, {MAX_SCRATCH_BYTES}], got {scratch_bytes}"
+        )
+    return slot_bytes
+
+
+def _device_index(device: torch.device | int) -> int:
+    index = device if isinstance(device, int) else device.index
+    if index is None:
+        raise ValueError(f"Communicator: device needs an index, got {device}")
+    return index
+
+
+class _Transfer(NamedTuple):
+    tensor: torch.Tensor
+    peer: int
+
+
+def p2p_rounds(
+    rank: int,
+    world_size: int,
+    sends: Sequence[tuple[torch.Tensor, int]],
+    recvs: Sequence[tuple[torch.Tensor, int]],
+) -> list[tuple[_Transfer | None, _Transfer | None]]:
+    rounds: dict[tuple[int, int], list[_Transfer | None]] = {}
+    for transfers, side, sign in ((sends, 0, 1), (recvs, 1, -1)):
+        count = [0] * world_size
+        for tensor, peer in transfers:
+            distance = (sign * (peer - rank)) % world_size
+            rounds.setdefault((count[peer], distance), [None, None])[side] = _Transfer(
+                tensor, peer
+            )
+            count[peer] += 1
+    return [(s, r) for _, (s, r) in sorted(rounds.items())]
 
 
 class Communicator:
@@ -56,14 +108,56 @@ class Communicator:
         scratch_bytes: int = DEFAULT_SCRATCH_BYTES,
         timeout: timedelta = DEFAULT_TIMEOUT,
     ) -> None:
-        if scratch_bytes < 2 * world_size * VEC_BYTES or scratch_bytes % VEC_BYTES:
-            raise ValueError(
-                f"Communicator: scratch_bytes must be a multiple of {VEC_BYTES} "
-                f"and at least {2 * world_size * VEC_BYTES}, got {scratch_bytes}"
+        index = _device_index(device)
+        _slot_bytes(scratch_bytes, world_size)
+        timeout_ms = int(timeout.total_seconds() * 1000)
+        group = symm_mem.StoreGroup(store, rank, world_size, name, timeout_ms)
+        flag_bytes = flag_area_bytes(world_size)
+        with torch.cuda.device(index):
+            buffer = symm_mem.empty(
+                flag_bytes + scratch_bytes,
+                dtype=torch.uint8,
+                device=torch.device("cuda", index),
             )
-        index = device if isinstance(device, int) else device.index
-        if index is None:
-            raise ValueError(f"Communicator: device needs an index, got {device}")
+            buffer[:flag_bytes].zero_()
+            torch.cuda.synchronize()
+            handle = symm_mem.rendezvous(buffer, group)
+        self._buffer = buffer
+        self._handle = handle
+        bases = [p + handle.offset for p in handle.buffer_ptrs]
+        self._setup(name, rank, world_size, index, bases, scratch_bytes, timeout)
+        group.barrier()
+
+    @classmethod
+    def _over_buffers(
+        cls,
+        buffers: torch.Tensor,
+        rank: int,
+        *,
+        scratch_bytes: int,
+        timeout: timedelta,
+    ) -> Communicator:
+        world_size = buffers.shape[0]
+        self = cls.__new__(cls)
+        self._buffer = buffers
+        bases = [int(b.data_ptr()) for b in buffers]
+        index = _device_index(buffers.device)
+        self._setup("virtual", rank, world_size, index, bases, scratch_bytes, timeout)
+        return self
+
+    def _setup(
+        self,
+        name: str,
+        rank: int,
+        world_size: int,
+        index: int,
+        bases: list[int],
+        scratch_bytes: int,
+        timeout: timedelta,
+    ) -> None:
+        if any(b % _ALIGN for b in bases):
+            raise RuntimeError(f"Communicator: unaligned buffer bases {bases}")
+        self.name = name
         self.rank = rank
         self.world_size = world_size
         self.device = torch.device("cuda", index)
@@ -71,25 +165,13 @@ class Communicator:
         self._index = index
         self._timeout_ns = self.timeout_ms * 1_000_000
         self._bounded = self.timeout_ms > 0
-        self._scratch_bytes = scratch_bytes
+        self._slot_bytes = _slot_bytes(scratch_bytes, world_size)
         self._debug_delay = NO_DELAY
         self._algorithm: str | None = None
+        self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self._order = StreamOrder(index)
-        self._group = symm_mem.StoreGroup(
-            store, rank, world_size, name, self.timeout_ms
-        )
-
-        flag_bytes = _round_up(4 * flag_slots(world_size), _ALIGN)
+        flag_bytes = flag_area_bytes(world_size)
         with torch.cuda.device(index):
-            self._buffer = symm_mem.empty(
-                flag_bytes + scratch_bytes, dtype=torch.uint8, device=self.device
-            )
-            self._buffer[:flag_bytes].zero_()
-            torch.cuda.synchronize()
-            self._handle = symm_mem.rendezvous(self._buffer, self._group)
-            bases = [p + self._handle.offset for p in self._handle.buffer_ptrs]
-            if any(b % _ALIGN for b in bases):
-                raise RuntimeError(f"Communicator: unaligned heap bases {bases}")
             self._flag_table = torch.tensor(
                 bases, dtype=torch.int64, device=self.device
             )
@@ -99,50 +181,180 @@ class Communicator:
             torch.cuda.synchronize()
             self._flag_ptr = int(self._flag_table.data_ptr())
             self._scratch_ptr = int(self._scratch_table.data_ptr())
-            self._kernels = {d: self._kernel_set(d, NO_DELAY[0]) for d in CUTE_DTYPES}
-        self._group.barrier()
+            for dtype in PRELOADED:
+                self._all_reduce_kernels(dtype, ReduceOp.SUM)
 
     def __repr__(self) -> str:
         return (
-            f"Communicator(name={self._group.name!r}, rank={self.rank}, "
+            f"Communicator(name={self.name!r}, rank={self.rank}, "
             f"world_size={self.world_size}, device={self.device})"
         )
 
-    def all_reduce(self, tensor: torch.Tensor) -> None:
-        kernels = self._kernels.get(tensor.dtype)
-        if (
-            kernels is None
-            or tensor.device != self.device
-            or not tensor.is_contiguous()
-        ):
-            raise self._invalid(tensor)
-        n = tensor.numel()
-        if n == 0:
-            return
-        if self._debug_delay is not NO_DELAY:
-            kernels = self._kernel_set(tensor.dtype, self._debug_delay[0])
+    def all_reduce(
+        self,
+        tensor: torch.Tensor,
+        op: ReduceOp = ReduceOp.SUM,
+        *,
+        factor: float | None = None,
+    ) -> None:
+        self._check_reduction("all_reduce", op, factor, tensor)
+        if tensor.numel():
+            self._run(self._all_reduce, tensor, op, factor or 1.0)
+
+    def reduce(
+        self,
+        tensor: torch.Tensor,
+        root: int,
+        op: ReduceOp = ReduceOp.SUM,
+        *,
+        factor: float | None = None,
+    ) -> None:
+        self._check_reduction("reduce", op, factor, tensor)
+        self._check_peer("reduce", root, allow_self=True)
+        if tensor.numel():
+            self._run(self._reduce, tensor, root, op, factor or 1.0)
+
+    def reduce_scatter(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        op: ReduceOp = ReduceOp.SUM,
+        *,
+        factor: float | None = None,
+    ) -> None:
+        self._check_reduction("reduce_scatter", op, factor, output, input)
+        self._check_sizes("reduce_scatter", input, output, self.world_size)
+        if output.numel():
+            self._run(self._reduce_scatter, output, input, op, factor or 1.0)
+
+    def all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
+        self._check("all_gather", output, input)
+        self._check_sizes("all_gather", output, input, self.world_size)
+        nbytes = _nbytes(input)
+        self._run(self._exchange, Pattern.ALL_GATHER, 0, input, output, nbytes, 0, 1)
+
+    def all_to_all(self, output: torch.Tensor, input: torch.Tensor) -> None:
+        self._check("all_to_all", output, input)
+        self._check_sizes("all_to_all", output, input, 1)
+        if input.numel() % self.world_size:
+            raise ValueError(
+                f"all_to_all: the number of elements ({input.numel()}) must be "
+                f"a multiple of the world size ({self.world_size})"
+            )
+        nbytes = _nbytes(input) // self.world_size
+        self._run(self._exchange, Pattern.ALL_TO_ALL, 0, input, output, nbytes, 1, 1)
+
+    def broadcast(self, tensor: torch.Tensor, root: int) -> None:
+        self._check("broadcast", tensor)
+        self._check_peer("broadcast", root, allow_self=True)
+        nbytes = _nbytes(tensor)
+        self._run(self._exchange, Pattern.BROADCAST, root, tensor, tensor, nbytes, 0, 0)
+
+    def gather(
+        self, output: torch.Tensor | None, input: torch.Tensor, root: int
+    ) -> None:
+        self._check_peer("gather", root, allow_self=True)
+        if self.rank == root:
+            if output is None:
+                raise ValueError("gather: the root needs an output tensor")
+            self._check("gather", output, input)
+            self._check_sizes("gather", output, input, self.world_size)
+        else:
+            self._check("gather", input)
+            output = None
+        nbytes = _nbytes(input)
+        self._run(self._exchange, Pattern.GATHER, root, input, output, nbytes, 0, 1)
+
+    def scatter(
+        self, output: torch.Tensor, input: torch.Tensor | None, root: int
+    ) -> None:
+        self._check_peer("scatter", root, allow_self=True)
+        if self.rank == root:
+            if input is None:
+                raise ValueError("scatter: the root needs an input tensor")
+            self._check("scatter", output, input)
+            self._check_sizes("scatter", input, output, self.world_size)
+        else:
+            self._check("scatter", output)
+            input = None
+        nbytes = _nbytes(output)
+        self._run(self._exchange, Pattern.SCATTER, root, input, output, nbytes, 1, 0)
+
+    def barrier(self) -> None:
+        self._run(self._barrier)
+
+    def send(self, tensor: torch.Tensor, peer: int) -> None:
+        self.batch_p2p([(tensor, peer)], [])
+
+    def recv(self, tensor: torch.Tensor, peer: int) -> None:
+        self.batch_p2p([], [(tensor, peer)])
+
+    def batch_p2p(
+        self,
+        sends: Sequence[tuple[torch.Tensor, int]],
+        recvs: Sequence[tuple[torch.Tensor, int]],
+    ) -> None:
+        for tensor, peer in (*sends, *recvs):
+            self._check("batch_p2p", tensor)
+            self._check_peer("batch_p2p", peer, allow_self=False)
+        rounds = p2p_rounds(self.rank, self.world_size, sends, recvs)
+        if rounds:
+            self._run(self._batch_p2p, rounds)
+
+    def _run(self, fn: Callable[..., None], *args: Any) -> None:
         if torch.cuda.current_device() == self._index:
-            self._all_reduce(tensor, n, kernels)
+            fn(*args)
         else:
             with torch.cuda.device(self._index):
-                self._all_reduce(tensor, n, kernels)
+                fn(*args)
 
-    def _all_reduce(self, tensor: torch.Tensor, n: int, kernels: _Kernels) -> None:
+    def _stream(self) -> int:
         stream = torch._C._cuda_getCurrentRawStream(self._index)
         self._order.enter(stream)
-        ptr = tensor.data_ptr()
+        return stream
+
+    def _kernel(self, module: ModuleType, *key: Any) -> Callable[..., None]:
+        debug = self._debug_delay[0] >= 0
+        kernel = self._loaded.get((module, *key, debug))
+        if kernel is None:
+            args = (self.world_size, *key, self._bounded, debug, self._index)
+            kernel = _LOADED.get((module, *args))
+            if kernel is None:
+                kernel = _load(module, args)
+            self._loaded[(module, *key, debug)] = kernel
+        return kernel
+
+    def _all_reduce_kernels(
+        self, dtype: torch.dtype, op: ReduceOp
+    ) -> tuple[Callable[..., None], ...]:
+        vec = VEC_BYTES // dtype.itemsize
+        return (
+            self._kernel(one_shot, dtype, vec, op),
+            self._kernel(one_shot, dtype, 1, op),
+            self._kernel(two_shot, dtype, vec, op),
+        )
+
+    def _all_reduce(self, tensor: torch.Tensor, op: ReduceOp, scale: float) -> None:
+        work = _staged(tensor, VEC_BYTES)
+        stream = self._stream()
+        vec_kernel, scalar_kernel, two_shot_kernel = self._all_reduce_kernels(
+            tensor.dtype, op
+        )
+        ptr = work.data_ptr()
         itemsize = tensor.element_size()
-        vec = VEC_BYTES // itemsize
-        n_vec = n // vec if ptr % VEC_BYTES == 0 else 0
+        n = tensor.numel()
+        n_vec = n * itemsize // VEC_BYTES
         if n_vec:
             if self._select(n_vec * VEC_BYTES) == "one_shot":
-                self._one_shot(kernels.one_shot, ptr, n_vec, VEC_BYTES, stream)
+                self._one_shot(vec_kernel, ptr, n_vec, VEC_BYTES, scale, stream)
             else:
-                self._two_shot(kernels.two_shot, ptr, n_vec, stream)
-        tail = n - n_vec * vec
+                self._two_shot(two_shot_kernel, ptr, n_vec, scale, stream)
+        tail = n - n_vec * VEC_BYTES // itemsize
         if tail:
             tail_ptr = ptr + n_vec * VEC_BYTES
-            self._one_shot(kernels.one_shot_scalar, tail_ptr, tail, itemsize, stream)
+            self._one_shot(scalar_kernel, tail_ptr, tail, itemsize, scale, stream)
+        if work is not tensor:
+            tensor.copy_(work)
 
     def _select(self, nbytes: int) -> str:
         if self._algorithm is not None:
@@ -155,11 +367,12 @@ class Communicator:
         ptr: int,
         count: int,
         unit: int,
+        scale: float,
         stream: int,
     ) -> None:
-        chunk = self._scratch_bytes // unit
-        for start in range(0, count, chunk):
-            n = min(chunk, count - start)
+        slot = self._slot_bytes // unit
+        for start in range(0, count, slot):
+            n = min(slot, count - start)
             p = ptr + start * unit
             kernel(
                 p,
@@ -168,19 +381,26 @@ class Communicator:
                 self._flag_ptr,
                 self.rank,
                 n,
+                slot,
+                scale,
                 self._timeout_ns,
-                self._debug_delay[1],
+                *self._debug_delay,
                 one_shot.blocks(n),
                 stream,
             )
 
     def _two_shot(
-        self, kernel: Callable[..., None], ptr: int, n_vec: int, stream: int
+        self,
+        kernel: Callable[..., None],
+        ptr: int,
+        n_vec: int,
+        scale: float,
+        stream: int,
     ) -> None:
         w = self.world_size
-        chunk = self._scratch_bytes // VEC_BYTES // (2 * w) * w
-        for start in range(0, n_vec, chunk):
-            n = min(chunk, n_vec - start)
+        slot = self._slot_bytes // VEC_BYTES
+        for start in range(0, n_vec, w * slot):
+            n = min(w * slot, n_vec - start)
             p = ptr + start * VEC_BYTES
             kernel(
                 p,
@@ -190,31 +410,284 @@ class Communicator:
                 self.rank,
                 n,
                 two_shot.segment(n, w),
+                slot,
+                scale,
                 self._timeout_ns,
-                self._debug_delay[1],
+                *self._debug_delay,
                 two_shot.blocks(n, w),
                 stream,
             )
 
-    def _kernel_set(self, dtype: torch.dtype, delay_phase: int) -> _Kernels:
-        vec = VEC_BYTES // dtype.itemsize
-        args = (self.world_size, dtype)
-        tail = (self._bounded, delay_phase, self._index)
-        return _Kernels(
-            one_shot=one_shot.kernel(*args, vec, *tail),
-            one_shot_scalar=one_shot.kernel(*args, 1, *tail),
-            two_shot=two_shot.kernel(*args, vec, *tail),
+    def _reduce(
+        self, tensor: torch.Tensor, root: int, op: ReduceOp, scale: float
+    ) -> None:
+        itemsize = tensor.element_size()
+        vec_kernel = self._kernel(
+            reduce_scatter, tensor.dtype, VEC_BYTES // itemsize, op
+        )
+        scalar_kernel = self._kernel(reduce_scatter, tensor.dtype, 1, op)
+        work = _staged(tensor, VEC_BYTES)
+        stream = self._stream()
+        n = tensor.numel()
+        n_vec = n * itemsize // VEC_BYTES
+        ptr = work.data_ptr()
+        if n_vec:
+            self._reduce_launch(
+                vec_kernel, root, ptr, ptr, n_vec, 0, VEC_BYTES, scale, stream
+            )
+        tail = n - n_vec * VEC_BYTES // itemsize
+        if tail:
+            p = ptr + n_vec * VEC_BYTES
+            self._reduce_launch(
+                scalar_kernel, root, p, p, tail, 0, itemsize, scale, stream
+            )
+        if work is not tensor and self.rank == root:
+            tensor.copy_(work)
+
+    def _reduce_scatter(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        op: ReduceOp,
+        scale: float,
+    ) -> None:
+        itemsize = output.element_size()
+        n = output.numel()
+        unit = VEC_BYTES if n * itemsize % VEC_BYTES == 0 else itemsize
+        src = _staged(input, unit)
+        dst = _staged(output, unit)
+        stream = self._stream()
+        kernel = self._kernel(reduce_scatter, output.dtype, unit // itemsize, op)
+        count = n * itemsize // unit
+        self._reduce_launch(
+            kernel,
+            _ALL,
+            src.data_ptr(),
+            dst.data_ptr(),
+            count,
+            count,
+            unit,
+            scale,
+            stream,
+        )
+        if dst is not output:
+            output.copy_(dst)
+
+    def _reduce_launch(
+        self,
+        kernel: Callable[..., None],
+        root: int,
+        src: int,
+        dst: int,
+        count: int,
+        src_stride: int,
+        unit: int,
+        scale: float,
+        stream: int,
+    ) -> None:
+        slot = self._slot_bytes // unit
+        for start in range(0, count, slot):
+            n = min(slot, count - start)
+            kernel(
+                src + start * unit,
+                dst + start * unit,
+                self._scratch_ptr,
+                self._flag_ptr,
+                self.rank,
+                root,
+                n,
+                src_stride,
+                slot,
+                scale,
+                self._timeout_ns,
+                *self._debug_delay,
+                reduce_scatter.blocks(n),
+                stream,
+            )
+
+    def _exchange(
+        self,
+        pattern: Pattern,
+        root: int,
+        input: torch.Tensor | None,
+        output: torch.Tensor | None,
+        nbytes: int,
+        src_slots: int,
+        dst_slots: int,
+    ) -> None:
+        if nbytes == 0:
+            return
+        unit = copy_unit(nbytes)
+        src = None if input is None else _staged(input, unit)
+        dst = None if output is None else _staged(output, unit, copy=False)
+        stream = self._stream()
+        kernel = self._kernel(exchange, unit, pattern)
+        count = nbytes // unit
+        slot = self._slot_bytes // unit
+        src_ptr = 0 if src is None else src.data_ptr()
+        dst_ptr = 0 if dst is None else dst.data_ptr()
+        for start in range(0, count, slot):
+            n = min(slot, count - start)
+            kernel(
+                src_ptr + start * unit,
+                dst_ptr + start * unit,
+                self._scratch_ptr,
+                self._flag_ptr,
+                self.rank,
+                root,
+                n,
+                count * src_slots,
+                count * dst_slots,
+                slot,
+                self._timeout_ns,
+                *self._debug_delay,
+                exchange.blocks(n),
+                stream,
+            )
+        if output is not None and dst is not None and dst is not output:
+            output.copy_(dst)
+
+    def _barrier(self) -> None:
+        stream = self._stream()
+        kernel = self._kernel(exchange, VEC_BYTES, Pattern.ALL_GATHER)
+        kernel(
+            0,
+            0,
+            self._scratch_ptr,
+            self._flag_ptr,
+            self.rank,
+            0,
+            0,
+            0,
+            0,
+            0,
+            self._timeout_ns,
+            *self._debug_delay,
+            1,
+            stream,
         )
 
-    def _invalid(self, tensor: torch.Tensor) -> Exception:
-        if tensor.device != self.device:
-            return ValueError(
-                f"all_reduce: the tensor is on {tensor.device}, but the "
-                f"communicator uses {self.device}"
+    def _batch_p2p(
+        self, rounds: list[tuple[_Transfer | None, _Transfer | None]]
+    ) -> None:
+        units = [(_unit(send), _unit(recv)) for send, recv in rounds]
+        kernels = [self._kernel(p2p, *u) for u in units]
+        for (send, recv), (send_unit, recv_unit), kernel in zip(rounds, units, kernels):
+            self._p2p_round(kernel, send, recv, send_unit, recv_unit)
+
+    def _p2p_round(
+        self,
+        kernel: Callable[..., None],
+        send: _Transfer | None,
+        recv: _Transfer | None,
+        send_unit: int,
+        recv_unit: int,
+    ) -> None:
+        send_bytes = 0 if send is None else _nbytes(send.tensor)
+        recv_bytes = 0 if recv is None else _nbytes(recv.tensor)
+        src = None if send is None else _staged(send.tensor, send_unit)
+        dst = None if recv is None else _staged(recv.tensor, recv_unit, copy=False)
+        stream = self._stream()
+        slot_bytes = self._slot_bytes
+        for start in range(0, max(send_bytes, recv_bytes), slot_bytes):
+            s = _piece(send, src, start, slot_bytes, send_bytes, send_unit)
+            r = _piece(recv, dst, start, slot_bytes, recv_bytes, recv_unit)
+            kernel(
+                *s,
+                *r,
+                self._scratch_ptr,
+                self._flag_ptr,
+                self.rank,
+                slot_bytes // send_unit,
+                slot_bytes // recv_unit,
+                self._timeout_ns,
+                *self._debug_delay,
+                max(s[3], r[3]),
+                stream,
             )
-        if tensor.dtype not in CUTE_DTYPES:
-            return TypeError(
-                f"all_reduce: dtype {tensor.dtype} is not supported; use one of "
-                f"{sorted(str(d) for d in CUTE_DTYPES)}"
+        if recv is not None and dst is not None and dst is not recv.tensor:
+            recv.tensor.copy_(dst)
+
+    def _check(self, name: str, *tensors: torch.Tensor) -> None:
+        for t in tensors:
+            if t.device != self.device:
+                raise ValueError(
+                    f"{name}: the tensor is on {t.device}, but the communicator "
+                    f"uses {self.device}"
+                )
+            if not t.is_contiguous():
+                raise ValueError(f"{name}: the tensor must be contiguous")
+
+    def _check_reduction(
+        self,
+        name: str,
+        op: ReduceOp,
+        factor: float | None,
+        *tensors: torch.Tensor,
+    ) -> None:
+        self._check(name, *tensors)
+        _ops.check(name, op, tensors[0].dtype, factor)
+        if any(t.dtype != tensors[0].dtype for t in tensors):
+            raise TypeError(f"{name}: the tensors must have the same dtype")
+
+    def _check_sizes(
+        self, name: str, big: torch.Tensor, small: torch.Tensor, ratio: int
+    ) -> None:
+        if big.dtype != small.dtype:
+            raise TypeError(f"{name}: the tensors must have the same dtype")
+        if big.numel() != ratio * small.numel():
+            raise ValueError(
+                f"{name}: the tensor sizes must have the ratio {ratio}, got "
+                f"{big.numel()} and {small.numel()} elements"
             )
-        return ValueError("all_reduce: the tensor must be contiguous")
+
+    def _check_peer(self, name: str, peer: int, *, allow_self: bool) -> None:
+        if not 0 <= peer < self.world_size or (peer == self.rank and not allow_self):
+            raise ValueError(
+                f"{name}: rank {peer} is not a valid peer of rank {self.rank} "
+                f"in a world of {self.world_size}"
+            )
+
+
+def _load(module: ModuleType, args: tuple[Any, ...]) -> Callable[..., None]:
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"pyccl: the first call with {module.__name__.rsplit('.', 1)[-1]} "
+            f"{args[1:-3]} is in a CUDA graph capture. Do the same call one time "
+            f"before the capture"
+        )
+    torch.cuda.synchronize(args[-1])
+    kernel = module.kernel(*args)
+    _LOADED[(module, *args)] = kernel
+    return kernel
+
+
+def _nbytes(t: torch.Tensor) -> int:
+    return t.numel() * t.element_size()
+
+
+def _unit(transfer: _Transfer | None) -> int:
+    return copy_unit(0 if transfer is None else _nbytes(transfer.tensor))
+
+
+def _staged(t: torch.Tensor, unit: int, *, copy: bool = True) -> torch.Tensor:
+    if t.data_ptr() % unit == 0:
+        return t
+    staging = torch.empty_like(t)
+    if copy:
+        staging.copy_(t)
+    return staging
+
+
+def _piece(
+    transfer: _Transfer | None,
+    work: torch.Tensor | None,
+    start: int,
+    slot_bytes: int,
+    nbytes: int,
+    unit: int,
+) -> tuple[int, int, int, int]:
+    if transfer is None or work is None or start >= nbytes:
+        return 0, p2p.NO_PEER, 0, 0
+    n = min(slot_bytes, nbytes - start) // unit
+    return work.data_ptr() + start, transfer.peer, n, p2p.blocks(n)

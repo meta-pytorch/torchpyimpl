@@ -72,7 +72,7 @@ def _check(
     inputs = T.make_inputs(T.Pattern.NORMAL, size, n, dtype, seed=n)
     x = inputs[rank].cuda()
     comm.all_reduce(x)
-    mismatch = T.first_bitwise_mismatch(x, T.fp32_accumulated_sum(inputs))
+    mismatch = T.first_bitwise_mismatch(x, T.contract(inputs))
     if mismatch is not None:
         raise RuntimeError(f"pyccl result differs from the contract at {mismatch}")
 
