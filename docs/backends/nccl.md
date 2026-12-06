@@ -62,7 +62,9 @@ Behavior follows ProcessGroupNCCL unless noted.
   all-gather outputs may also be on other devices. Complex tensors are
   reduced as reals (SUM, AVG and PREMUL_SUM only); bool SUM is a logical OR.
   `float8_e4m3fn` and `float8_e5m2` use NCCL's FP8 types; the other Float8
-  formats move as bytes and can not be reduced.
+  formats move as bytes and can not be reduced. NCCL reduces the FP8 types
+  only on sm_90 and later GPUs. On older GPUs, these reductions raise
+  `DistBackendError`.
 - **Streams.** Synchronous ops run on the caller's current stream.
   Asynchronous ops, sends and receives run on an internal stream that first
   waits on the caller's; their tensors are recorded on it, so the caching
@@ -161,6 +163,17 @@ nccl4py call uses about 5 us.
 Tests live in `tests/distributed/backends/nccl/`. Each test starts its ranks
 with `mp.spawn` and a `@dist_worker` worker. The tests need two or more GPUs
 and use every visible GPU as a rank.
+
+`test_parity.py` runs each op on pynccl and on ProcessGroupNCCL. It
+compares the results with each other and with the exact expected values.
+The ops are the collectives, the point-to-point ops, the coalesced ops and
+the collectives of subgroups. Each op runs synchronously and
+asynchronously, on the dtypes of the c10d API. If both backends reject an
+op, the test checks that both raise the same exception type. pynccl also
+supports uint32, uint64 and float8_e8m0fnu, and complex `gather` and
+`reduce_scatter`. For these, ProcessGroupNCCL raises an error, and the test
+compares pynccl only with the expected values. A second set of tests
+captures the ops in a CUDA graph and replays the graph with new inputs.
 
 PyTorch's backend-neutral c10d suites also pass on pynccl. These are
 `test_c10d_collectives.py`, `test_c10d_p2p.py`, `test_c10d_cuda_graphs.py`,
