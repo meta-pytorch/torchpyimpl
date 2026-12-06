@@ -1,0 +1,185 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+from __future__ import annotations
+
+import itertools
+import random
+
+import pytest
+import torch
+
+from torchpyimpl.distributed.comms.pyccl import testing as T
+
+
+_LOW = [torch.bfloat16, torch.float16]
+_ALL = [torch.bfloat16, torch.float16, torch.float32]
+
+
+def _grid(dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    raw = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
+    values = raw.view(dtype)
+    keep = torch.isfinite(values) & (raw != torch.iinfo(torch.int16).min)
+    values, raw = values[keep].double(), raw[keep]
+    order = torch.argsort(values)
+    return values[order], raw[order]
+
+
+def _brute_round(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    grid, raw = _grid(dtype)
+    i = torch.searchsorted(grid, x).clamp(1, grid.numel() - 1)
+    lo, hi = grid[i - 1], grid[i]
+    d_lo, d_hi = (x - lo).abs(), (hi - x).abs()
+    pick_hi = (d_hi < d_lo) | ((d_hi == d_lo) & (raw[i] % 2 == 0))
+    return torch.where(pick_hi, raw[i], raw[i - 1])
+
+
+def _probe_values(dtype: torch.dtype, n: int) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(1)
+    grid, _ = _grid(dtype)
+    fmax = torch.finfo(dtype).max
+    tiny = torch.finfo(dtype).smallest_normal * 2.0 ** -(T.precision(dtype) - 1)
+    lo_exp, hi_exp = torch.log2(torch.tensor(tiny)), torch.log2(torch.tensor(fmax))
+    exps = torch.rand(n, generator=gen, dtype=torch.float64) * (hi_exp - lo_exp)
+    signs = torch.where(torch.rand(n, generator=gen) < 0.5, -1.0, 1.0).double()
+    spread = signs * torch.exp2(exps + lo_exp)
+    j = torch.randint(0, grid.numel() - 1, (n,), generator=gen)
+    mid = (grid[j] + grid[j + 1]) / 2
+    nudge = mid * 2.0**-40
+    probes = torch.cat([spread, mid, mid + nudge, mid - nudge])
+    return probes[probes.abs() < fmax]
+
+
+@pytest.mark.parametrize("dtype", _LOW)
+def test_round_to_matches_brute_force(dtype: torch.dtype) -> None:
+    x = _probe_values(dtype, 20_000)
+    got = T.bits(T.round_to(x, dtype))
+    want = _brute_round(x, dtype)
+    bad = (got != want).nonzero()
+    assert bad.numel() == 0, (dtype, x[bad[:5, 0]].tolist())
+
+
+def test_torch_conversion_rounds_twice_and_round_to_does_not() -> None:
+    x = torch.tensor([1 + 2**-8 + 2**-30], dtype=torch.float64)
+    assert x.to(torch.bfloat16).item() == 1.0
+    assert T.round_to(x, torch.bfloat16).item() == 1 + 2**-7
+
+
+@pytest.mark.parametrize("dtype", _ALL)
+def test_round_to_overflow_and_special_values(dtype: torch.dtype) -> None:
+    fmax = torch.finfo(dtype).max
+    half_ulp = 0.5 * float(T.ulp(torch.tensor(fmax), dtype))
+    x = torch.tensor(
+        [fmax + half_ulp * 0.99, fmax + half_ulp, -(fmax + half_ulp), float("nan")],
+        dtype=torch.float64,
+    )
+    out = T.round_to(x, dtype)
+    assert out[0].item() == fmax
+    assert out[1].item() == float("inf")
+    assert out[2].item() == float("-inf")
+    assert torch.isnan(out[3])
+    zeros = T.round_to(torch.tensor([-0.0, 0.0], dtype=torch.float64), dtype)
+    assert torch.signbit(zeros).tolist() == [True, False]
+
+
+@pytest.mark.parametrize("dtype", _ALL)
+def test_ulp_known_values(dtype: torch.dtype) -> None:
+    p = T.precision(dtype)
+    tiny = torch.finfo(dtype).smallest_normal * 2.0 ** -(p - 1)
+    x = torch.tensor([1.0, -1.0, 3.0, 0.0, tiny], dtype=torch.float64)
+    expected = [2.0 ** -(p - 1), 2.0 ** -(p - 1), 2.0 ** -(p - 2), tiny, tiny]
+    assert T.ulp(x, dtype).tolist() == expected
+
+
+def _fp32_accumulate(inputs: list[torch.Tensor], dtype: torch.dtype) -> torch.Tensor:
+    acc = inputs[0].float()
+    for x in inputs[1:]:
+        acc = acc + x.float()
+    return acc.to(dtype)
+
+
+def _rounded_each_step(inputs: list[torch.Tensor], dtype: torch.dtype) -> torch.Tensor:
+    acc = inputs[0]
+    for x in inputs[1:]:
+        acc = (acc.float() + x.float()).to(dtype)
+    return acc
+
+
+@pytest.mark.parametrize("dtype", _ALL)
+@pytest.mark.parametrize("pattern", [T.Pattern.NORMAL, T.Pattern.CANCEL])
+@pytest.mark.parametrize("world_size", [2, 3, 8])
+def test_sum_bound_holds_for_fp32_accumulation(
+    dtype: torch.dtype, pattern: T.Pattern, world_size: int
+) -> None:
+    inputs = T.make_inputs(pattern, world_size, 50_000, dtype)
+    ref = T.reference(inputs)
+    bound = T.sum_error_bound(inputs, torch.float32, dtype)
+    stats = T.error_stats(_fp32_accumulate(inputs, dtype), ref, bound)
+    assert stats.bound_violations == 0, stats
+    assert stats.nonfinite_mismatches == 0, stats
+
+
+@pytest.mark.parametrize("dtype", _LOW)
+def test_sum_bound_rejects_rounding_after_each_step(dtype: torch.dtype) -> None:
+    inputs = T.make_inputs(T.Pattern.CANCEL, 8, 50_000, dtype)
+    bound = T.sum_error_bound(inputs, torch.float32, dtype)
+    stats = T.error_stats(_rounded_each_step(inputs, dtype), T.reference(inputs), bound)
+    assert stats.bound_violations > 0, stats
+
+
+def test_error_stats_counts_each_kind_of_error() -> None:
+    inputs = T.make_inputs(T.Pattern.NORMAL, 4, 1000, torch.bfloat16)
+    ref = T.reference(inputs)
+    bound = T.sum_error_bound(inputs, torch.float32, torch.bfloat16)
+    out = _fp32_accumulate(inputs, torch.bfloat16)
+    clean = T.error_stats(out, ref, bound)
+    assert clean.bound_violations == 0
+    assert clean.correctly_rounded > 0.99
+
+    bad = out.clone()
+    bad[10] = bad[10].double() + 4 * T.ulp(bad[10:11], torch.bfloat16)[0]
+    bad[20] = float("nan")
+    stats = T.error_stats(bad, ref, bound)
+    assert stats.bound_violations == 1
+    assert stats.nonfinite_mismatches == 1
+    assert T.first_bitwise_mismatch(bad, out) is not None
+    assert T.first_bitwise_mismatch(out, out.clone()) is None
+
+
+@pytest.mark.parametrize("dtype", _ALL)
+@pytest.mark.parametrize("world_size", [2, 5, 8])
+def test_exact_pattern_sums_exactly_in_any_order(
+    dtype: torch.dtype, world_size: int
+) -> None:
+    inputs = T.make_inputs(T.Pattern.EXACT, world_size, 4096, dtype)
+    want = T.round_to(T.reference(inputs), dtype)
+    orders = list(itertools.permutations(range(world_size)))
+    for order in random.Random(0).sample(orders, min(len(orders), 20)):
+        got = _rounded_each_step([inputs[r] for r in order], dtype)
+        assert T.first_bitwise_mismatch(got, want) is None, order
+
+
+def test_neg_zero_reference_keeps_the_sign() -> None:
+    inputs = T.make_inputs(T.Pattern.NEG_ZERO, 4, 16, torch.bfloat16)
+    assert torch.signbit(T.round_to(T.reference(inputs), torch.bfloat16)).all()
+
+
+def test_special_pattern_reference_has_each_special_value() -> None:
+    inputs = T.make_inputs(T.Pattern.SPECIAL, 4, 10_000, torch.bfloat16)
+    expected = T.round_to(T.reference(inputs), torch.bfloat16)
+    assert torch.isnan(expected).any()
+    assert (expected == float("inf")).any()
+    assert torch.signbit(expected[expected == 0]).any()
+
+
+@pytest.mark.parametrize("pattern", list(T.Pattern))
+def test_make_input_is_deterministic(pattern: T.Pattern) -> None:
+    a = T.make_input(pattern, 1, 4, 512, torch.bfloat16, seed=3)
+    b = T.make_input(pattern, 1, 4, 512, torch.bfloat16, seed=3)
+    assert T.first_bitwise_mismatch(a, b) is None
+    if pattern is not T.Pattern.NEG_ZERO:
+        c = T.make_input(pattern, 2, 4, 512, torch.bfloat16, seed=3)
+        assert T.first_bitwise_mismatch(a, c) is not None
