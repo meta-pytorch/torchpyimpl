@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -128,13 +129,17 @@ class NCCLBackend(BackendBase):
                 store, rank, size, device, options.config, options._timeout
             )
         self._comm = comm
+        self._comm_lock = threading.RLock()
+        self._free_lock = threading.Lock()
         self._blocking = options.config is None or options.config.blocking is not False
         self._stream = torch.cuda.Stream(
             device=device, priority=-1 if options.is_high_priority_stream else 0
         )
         self._barrier_buf = torch.zeros(1, device=device)
-        self._failure = Failure(self.abort)
-        self._watch = OpWatch(self._failure, self._describe, device.index)
+        self._failure = Failure(self._abort_comm)
+        self._watch = OpWatch(
+            self._failure, self._describe, device.index, self._async_error
+        )
         self._seq = 0
         self._batch: _Batch | None = None
 
@@ -164,12 +169,40 @@ class NCCLBackend(BackendBase):
         return self._comm.ptr
 
     def shutdown(self) -> None:
-        destroy_communicator(self._comm, self._device, self._options._timeout)
+        with self._comm_lock, self._free_lock:
+            destroy_communicator(self._comm, self._device, self._options._timeout)
 
     def abort(self) -> None:
-        if self._comm.is_valid:
-            with torch.cuda.device(self._device):
-                self._comm.abort()
+        self._failure.mark(
+            ErrorType.COMM_ERROR, f"pynccl: the communicator of {self} was aborted"
+        )
+        self._abort_comm()
+
+    def _abort_comm(self) -> None:
+        with self._free_lock:
+            if self._comm.is_valid:
+                with torch.cuda.device(self._device):
+                    self._comm.abort()
+
+    def _async_error(self) -> tuple[ErrorType, str] | None:
+        if not self._comm_lock.acquire(blocking=False):
+            return None
+        try:
+            with self._free_lock:
+                if not self._comm.is_valid:
+                    return None
+                state = self._comm.get_async_error()
+                if state in (Result.Success, Result.InProgress):
+                    return None
+                reason = self._comm.get_last_error()
+        finally:
+            self._comm_lock.release()
+        kind = (
+            ErrorType.REMOTE_ERROR
+            if state == Result.RemoteError
+            else ErrorType.COMM_ERROR
+        )
+        return kind, f"pynccl: NCCL reported {state} on {self}: {reason}"
 
     def get_error(self) -> ErrorType:
         return self._failure.kind
@@ -253,7 +286,7 @@ class NCCLBackend(BackendBase):
             )
         seq = self._next_seq()
         stream = self._op_stream(async_op)
-        with self._launching(op, seq, stream, reduce_ops):
+        with self._comm_lock, self._launching(op, seq, stream, reduce_ops):
             enqueue(stream.cuda_stream)
             self._wait_ready()
             for e in epilogues:
@@ -270,6 +303,7 @@ class NCCLBackend(BackendBase):
         self._failure.check()
         if self._batch is not None:
             raise RuntimeError("pynccl: start_coalescing called twice")
+        self._comm_lock.acquire()
         self._batch = _Batch()
         nccl.group_start()
 
@@ -281,14 +315,17 @@ class NCCLBackend(BackendBase):
         seq = self._next_seq()
         op = f"coalesced[{', '.join(batch.ops)}]"
         stream = self._stream
-        with self._launching(op, seq, stream, batch.reduce_ops):
-            nccl.group_end()
-            self._wait_ready()
-            for s, e in batch.epilogues:
-                with torch.cuda.stream(s):
-                    e()
-            for s in batch.streams:
-                stream.wait_stream(s)
+        try:
+            with self._launching(op, seq, stream, batch.reduce_ops):
+                nccl.group_end()
+                self._wait_ready()
+                for s, e in batch.epilogues:
+                    with torch.cuda.stream(s):
+                        e()
+                for s in batch.streams:
+                    stream.wait_stream(s)
+        finally:
+            self._comm_lock.release()
         work = self._complete(
             op,
             seq,
@@ -322,6 +359,7 @@ class NCCLBackend(BackendBase):
             self._batch = None
             with contextlib.suppress(NCCLError):
                 nccl.group_end()
+            self._comm_lock.release()
             for r in (*batch.reduce_ops, *reduce_ops):
                 r.close()
             msg = f"pynccl {op} failed in a coalescing batch: {e}"
@@ -981,7 +1019,7 @@ class NCCLBackend(BackendBase):
         ranks = list(ranks)
         options = self._derive_options(ranks, opts)
         member = self.rank() in ranks
-        with torch.cuda.device(self._device):
+        with self._comm_lock, torch.cuda.device(self._device):
             comm = self._comm.split(
                 color=min(ranks) if member else None,
                 key=ranks.index(self.rank()) if member else 0,
@@ -1001,7 +1039,7 @@ class NCCLBackend(BackendBase):
 
     def perform_nocolor_split(self, device: torch.device) -> None:
         self._failure.check()
-        with torch.cuda.device(self._device):
+        with self._comm_lock, torch.cuda.device(self._device):
             self._comm.split(color=None)
 
     @property
@@ -1023,7 +1061,7 @@ class NCCLBackend(BackendBase):
         remaining = [r for r in range(self.size()) if r not in excluded]
         options = self._derive_options(remaining, opts_override)
         flag = nccl.CommShrinkFlag.ABORT if abort else nccl.CommShrinkFlag.DEFAULT
-        with torch.cuda.device(self._device):
+        with self._comm_lock, torch.cuda.device(self._device):
             comm = self._comm.shrink(excluded, config=options.config, flag=flag)
             wait_ready(comm, options._timeout)
         if abort:
@@ -1038,11 +1076,11 @@ class NCCLBackend(BackendBase):
         )
 
     def suspend(self) -> None:
-        with torch.cuda.device(self._device):
+        with self._comm_lock, torch.cuda.device(self._device):
             self._comm.suspend(nccl.CommSuspendFlag.MEM)
 
     def resume(self) -> None:
-        with torch.cuda.device(self._device):
+        with self._comm_lock, torch.cuda.device(self._device):
             self._comm.resume()
 
 

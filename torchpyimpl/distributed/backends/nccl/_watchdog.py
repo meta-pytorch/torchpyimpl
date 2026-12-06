@@ -28,6 +28,13 @@ if TYPE_CHECKING:
 logger: logging.Logger = logging.getLogger(__name__)
 
 
+_NO_HANDLING, _TEAR_DOWN, _CLEAN_UP_ONLY, _SKIP_CLEAN_UP = range(4)
+
+
+def _error_handling() -> int:
+    return int(os.environ.get("TORCH_NCCL_ASYNC_ERROR_HANDLING", _SKIP_CLEAN_UP))
+
+
 class Failure:
     def __init__(self, abort: Callable[[], None]) -> None:
         self._abort = abort
@@ -35,13 +42,37 @@ class Failure:
         self.kind: ErrorType = ErrorType.SUCCESS
         self.message = ""
 
-    def fail(self, kind: ErrorType, message: str) -> None:
+    def _record(self, kind: ErrorType, message: str) -> bool:
         with self._lock:
             if self.kind != ErrorType.SUCCESS:
-                return
+                return False
             self.kind, self.message = kind, message
-        logger.error("%s; aborting the communicator", message)
-        self._abort()
+            return True
+
+    def fail(self, kind: ErrorType, message: str) -> None:
+        if self._record(kind, message):
+            logger.error("%s; aborting the communicator", message)
+            self._abort()
+
+    def mark(self, kind: ErrorType, message: str) -> None:
+        self._record(kind, message)
+
+    def detected(self, kind: ErrorType, message: str) -> None:
+        if not self._record(kind, message):
+            return
+        mode = _error_handling()
+        if mode in (_TEAR_DOWN, _CLEAN_UP_ONLY):
+            logger.error("%s; aborting the communicator", message)
+            self._abort()
+        if mode in (_TEAR_DOWN, _SKIP_CLEAN_UP):
+            logger.critical(
+                "%s; tearing down the process (TORCH_NCCL_ASYNC_ERROR_HANDLING=%d)",
+                message,
+                mode,
+            )
+            os.abort()
+        if mode == _NO_HANDLING:
+            logger.error("%s", message)
 
     def check(self) -> None:
         if self.kind != ErrorType.SUCCESS:
@@ -52,10 +83,15 @@ class OpWatch:
     _TRIM_EVERY = 32
 
     def __init__(
-        self, failure: Failure, describe: Callable[[str, int], str], device: int
+        self,
+        failure: Failure,
+        describe: Callable[[str, int], str],
+        device: int,
+        async_error: Callable[[], tuple[ErrorType, str] | None] | None = None,
     ) -> None:
         self._failure = failure
         self._describe = describe
+        self._async_error = async_error
         self._lock = threading.Lock()
         self._streams: dict[int, list[_Op]] = {}
         _Poller.get(device).register(self)
@@ -76,6 +112,9 @@ class OpWatch:
                 del ops[: _completed_prefix(ops)]
 
     def poll(self, now: float) -> None:
+        if self._async_error is not None and (error := self._async_error()):
+            self._failure.detected(*error)
+            return
         with self._lock:
             streams = {s: ops[:] for s, ops in self._streams.items()}
         done = {s: _completed_prefix(ops) for s, ops in streams.items()}
@@ -85,7 +124,7 @@ class OpWatch:
                     message = (
                         f"{self._describe(op, seq)} did not complete within {timeout}"
                     )
-                    self._failure.fail(ErrorType.TIMEOUT, message)
+                    self._failure.detected(ErrorType.TIMEOUT, message)
                     return
         with self._lock:
             for s, ops in self._streams.items():

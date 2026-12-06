@@ -71,12 +71,31 @@ Behavior follows ProcessGroupNCCL unless noted.
   the host, except for `barrier` or when given a timeout. In a CUDA graph
   capture, `barrier` does not block the host. `get_future()` is CUDA-aware:
   it completes at once, and consumers are stream-ordered after the op.
-- **Timeouts.** Every op is watched: one thread per process polls the
-  communicators' in-flight ops every `TORCH_WATCHDOG_POLL_INTERVAL_SECS`
-  (default 1 s), skipping ops captured into CUDA graphs. An op that misses
-  its timeout (per-op, else the group's) aborts the communicator; that
-  op's work and every later op raise `DistBackendError`, and `get_error()`
-  reports `TIMEOUT`. The process keeps running.
+  After a failure, `is_completed()` is true and `wait()` raises
+  `DistBackendError`.
+- **Failures.** One watchdog thread per process polls the communicators
+  every `TORCH_WATCHDOG_POLL_INTERVAL_SECS` (default 1 s). It finds two
+  types of failure: an op that misses its timeout (per op, else the
+  group's), and an error that NCCL reports through
+  `ncclCommGetAsyncError`. The watchdog does not watch ops in CUDA graphs.
+  `get_error()` then reports `TIMEOUT`, `COMM_ERROR` or `REMOTE_ERROR`, and
+  the work of the failed op and all later ops raise `DistBackendError`.
+- **Error handling.** `TORCH_NCCL_ASYNC_ERROR_HANDLING` sets the response to
+  a failure that the watchdog finds, as in ProcessGroupNCCL:
+
+  | Value | Response |
+  |---|---|
+  | 0 | Record the failure only. |
+  | 1 | Abort the communicator, then stop the process with `SIGABRT`. |
+  | 2 | Abort the communicator. The process continues. |
+  | 3 (default) | Stop the process with `SIGABRT` and do not abort. |
+
+  An aborted NCCL kernel stops before it completes. Work that comes after it
+  on the same stream then reads incomplete data. The default stops the
+  process for this reason. Use 2 when the program recovers from failures,
+  for example with `shrink_group`.
+- **Abort.** `abort()` aborts the communicator and records the failure. The
+  works of pending ops then complete with an error.
 - **Coalescing.** `start_coalescing`/`end_coalescing` (and
   `batch_isend_irecv`, `_coalescing_manager`, `*_coalesced`) launch their ops
   as one NCCL group. Ops in a batch use the same streams as outside one;
@@ -100,7 +119,8 @@ Behavior follows ProcessGroupNCCL unless noted.
 - c10d calls the work's `is_completed()` and `result()` overrides only with
   PyTorch #200849 (the 2026-10-24 nightly has it). c10d does not forward
   `Work.is_success()`, `Work.exception()`, `Work.get_future_result()` and
-  `Work.timeout` to Python backends. Use `wait()` to find failures.
+  `Work.timeout` to Python backends. Use `wait()` and `is_completed()` to
+  find failures.
 - `ProcessGroup.barrier()` without `BarrierOptions.device` fails with "No
   backend type associated with device type cpu". c10d uses a CUDA tensor
   for this call only for its own NCCL backend. `dist.barrier()` gives the
@@ -109,8 +129,8 @@ Behavior follows ProcessGroupNCCL unless noted.
   only with PyTorch #202176; otherwise the child inherits the parent's.
 - Differences from the upstream nccl4py backend
   (`torch.distributed._nccl4py`): `comm_ptr`, CUDA-aware futures (upstream
-  futures resolve at the watchdog's next poll), timeouts that abort the
-  communicator rather than the process and stay armed after `wait()`,
+  futures resolve at the watchdog's next poll), timeouts that stay armed
+  after `wait()`,
   NCCL config passthrough with non-blocking communicators, grouped
   point-to-point gather/scatter without staging buffers, uneven list
   all-gather and reduce-scatter, coalesced collectives, shrink, and

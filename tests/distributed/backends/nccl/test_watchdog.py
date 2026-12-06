@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
 import sys
 import time
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -22,6 +24,10 @@ from tests.distributed.backends.nccl._world import BACKEND, world_size
 from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends.nccl._watchdog import _Poller, Failure, OpWatch
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def test_failure_records_first_error_and_aborts_once() -> None:
@@ -43,11 +49,59 @@ class _Event:
         return self.done
 
 
-def _op_watch() -> tuple[OpWatch, list[tuple[ErrorType, str]]]:
+def _op_watch(
+    async_error: Callable[[], tuple[ErrorType, str] | None] | None = None,
+) -> tuple[OpWatch, list[tuple[ErrorType, str]]]:
     failures: list[tuple[ErrorType, str]] = []
     failure = Failure(lambda: None)
-    failure.fail = lambda kind, msg: failures.append((kind, msg))  # type: ignore[method-assign]
-    return OpWatch(failure, lambda op, seq: f"{op} #{seq}", 0), failures
+    failure.detected = lambda kind, msg: failures.append((kind, msg))  # type: ignore[method-assign]
+    watch = OpWatch(failure, lambda op, seq: f"{op} #{seq}", 0, async_error)
+    return watch, failures
+
+
+@pytest.mark.parametrize(
+    ("mode", "aborted", "torn_down"),
+    [("0", False, False), ("1", True, True), ("2", True, False), ("3", False, True)],
+)
+def test_detected_failure_follows_async_error_handling(
+    monkeypatch: pytest.MonkeyPatch, mode: str, aborted: bool, torn_down: bool
+) -> None:
+    events: list[str] = []
+    monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", mode)
+    monkeypatch.setattr(os, "abort", lambda: events.append("teardown"))
+    failure = Failure(lambda: events.append("abort"))
+    failure.detected(ErrorType.TIMEOUT, "late")
+    failure.detected(ErrorType.COMM_ERROR, "again")
+    assert events == ["abort"] * aborted + ["teardown"] * torn_down
+    with pytest.raises(dist.DistBackendError, match="late"):
+        failure.check()
+
+
+def test_default_async_error_handling_tears_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.delenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", raising=False)
+    monkeypatch.setattr(os, "abort", lambda: events.append("teardown"))
+    Failure(lambda: events.append("abort")).detected(ErrorType.TIMEOUT, "late")
+    assert events == ["teardown"]
+
+
+def test_mark_records_without_aborting() -> None:
+    aborts: list[int] = []
+    failure = Failure(lambda: aborts.append(1))
+    failure.mark(ErrorType.COMM_ERROR, "aborted by the user")
+    assert failure.kind == ErrorType.COMM_ERROR and aborts == []
+
+
+def test_op_watch_reports_async_errors() -> None:
+    errors: list[tuple[ErrorType, str]] = []
+    watch, failures = _op_watch(lambda: errors[0] if errors else None)
+    watch.poll(time.monotonic())
+    assert failures == []
+    errors.append((ErrorType.REMOTE_ERROR, "peer went away"))
+    watch.poll(time.monotonic())
+    assert failures == [(ErrorType.REMOTE_ERROR, "peer went away")]
 
 
 def test_op_watch_fails_on_overdue_op() -> None:
@@ -189,10 +243,36 @@ def _per_op_timeout_overrides_group(rank: int, ws: int) -> None:
     dist.destroy_process_group(pg)
 
 
+_PR_SET_DUMPABLE = 4
+
+
+@dist_worker(backend=BACKEND)
+def _hung_collective_tears_down(rank: int, ws: int) -> None:
+    ctypes.CDLL(None).prctl(_PR_SET_DUMPABLE, 0)
+    pg = dist.new_group(backend="pynccl", timeout=timedelta(seconds=2))
+    t = torch.ones(1024, device="cuda")
+    dist.all_reduce(t, group=pg)
+    torch.cuda.synchronize()
+    if rank == 0:
+        dist.all_reduce(t, group=pg, async_op=True)
+    time.sleep(60)
+
+
 @pytest.mark.multi_gpu
-def test_hung_collective_aborts_and_raises() -> None:
+def test_hung_collective_aborts_and_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "2")
     ws = world_size()
     mp.spawn(_hung_collective, args=(ws, free_port()), nprocs=ws)
+
+
+@pytest.mark.multi_gpu
+def test_hung_collective_tears_down_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", raising=False)
+    ws = world_size()
+    with pytest.raises(
+        mp.ProcessExitedException, match="process 0 terminated with signal SIGABRT"
+    ):
+        mp.spawn(_hung_collective_tears_down, args=(ws, free_port()), nprocs=ws)
 
 
 @pytest.mark.multi_gpu

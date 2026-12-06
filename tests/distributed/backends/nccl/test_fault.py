@@ -14,7 +14,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, free_port
-from tests.distributed.backends.nccl._world import BACKEND, nccl_calls, world_size
+from tests.distributed.backends.nccl._world import (
+    BACKEND,
+    nccl_calls,
+    py_work_overrides,
+    world_size,
+)
 
 from torchpyimpl.distributed import NCCLBackend
 
@@ -67,6 +72,25 @@ def _shrink_abort_drops_failed_rank(rank: int, ws: int) -> None:
 
 
 @dist_worker(backend=BACKEND)
+def _abort_fails_pending_work(rank: int, ws: int) -> None:
+    pg = dist.new_group(backend="pynccl")
+    backend = dist.get_backend_impl(pg)
+    t = torch.ones(4, device="cuda")
+    dist.all_reduce(t, group=pg)
+    torch.cuda.synchronize()
+    if rank == 0:
+        work = dist.all_reduce(t, group=pg, async_op=True)
+        backend.abort()
+        assert work.is_completed()
+        with pytest.raises(dist.DistBackendError, match="was aborted"):
+            work.wait()
+        with pytest.raises(dist.DistBackendError, match="was aborted"):
+            dist.all_reduce(t, group=pg)
+    else:
+        backend.abort()
+
+
+@dist_worker(backend=BACKEND)
 def _suspend_resume(rank: int, ws: int) -> None:
     pg = dist.new_group(backend="pynccl")
     backend = dist.get_backend_impl(pg)
@@ -112,6 +136,12 @@ def test_shrink() -> None:
 def test_shrink_abort_drops_failed_rank() -> None:
     ws = world_size()
     mp.spawn(_shrink_abort_drops_failed_rank, args=(ws, free_port()), nprocs=ws)
+
+
+@pytest.mark.skipif(not py_work_overrides(), reason="needs PyTorch #200849")
+def test_abort_fails_pending_work() -> None:
+    ws = world_size()
+    mp.spawn(_abort_fails_pending_work, args=(ws, free_port()), nprocs=ws)
 
 
 def test_suspend_resume() -> None:

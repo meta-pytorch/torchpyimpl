@@ -67,6 +67,10 @@ class NCCLWork(dist.Work):
         self.wait()
 
     def is_completed(self) -> bool:
+        try:
+            self._check()
+        except dist.DistBackendError:
+            return True
         return self._event is not None and self._event.query()
 
     def result(self) -> list[torch.Tensor]:
