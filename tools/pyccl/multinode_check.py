@@ -1,0 +1,147 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sys
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+import torch
+import torch.distributed as dist
+
+from torchpyimpl.distributed.comms.pyccl import testing as T
+from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
+from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
+
+
+DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float32, torch.int32)
+OPS: tuple[ReduceOp, ...] = (
+    ReduceOp.SUM,
+    ReduceOp.AVG,
+    ReduceOp.MAX,
+    ReduceOp.PRODUCT,
+)
+SIZES: tuple[int, ...] = (1, 3, 1000, 4096, 65537, 1 << 20, 9 << 20, 33 << 20)
+GATHER_SIZES: tuple[int, ...] = (1, 1000, 65537, 1 << 20)
+
+
+def make(rank: int, n: int, dtype: torch.dtype, op: ReduceOp) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(7919 * rank + 31 * n + int(op))
+    if op is ReduceOp.PRODUCT:
+        return (1 + torch.rand(n, generator=gen) / 8).to(dtype)
+    if dtype.is_floating_point:
+        return torch.randn(n, generator=gen).to(dtype)
+    return torch.randint(-1000, 1000, (n,), generator=gen).to(dtype)
+
+
+def reductions() -> Iterator[tuple[torch.dtype, ReduceOp]]:
+    for dtype in DTYPES:
+        for op in OPS:
+            if not (op is ReduceOp.PRODUCT and not dtype.is_floating_point):
+                yield dtype, op
+
+
+class Checker:
+    def __init__(self, comm: MultiNodeCommunicator, store: dist.Store) -> None:
+        self.comm = comm
+        self.store = store
+        self.cases = 0
+        self.failures = 0
+
+    def check(self, name: str, out: torch.Tensor, expect: torch.Tensor) -> None:
+        torch.cuda.synchronize()
+        out = out.cpu()
+        mismatch = T.first_bitwise_mismatch(out, expect)
+        digest = hashlib.sha256(T.bits(out).numpy().tobytes()).hexdigest()
+        self.store.set(f"check/{name}/{self.comm.rank}", digest)
+        self.cases += 1
+        if mismatch is not None:
+            self.failures += 1
+            print(f"rank {self.comm.rank}: {name}: mismatch {mismatch}", flush=True)
+
+    def same_on_ranks(self, name: str) -> bool:
+        digests = {
+            self.store.get(f"check/{name}/{r}").decode()
+            for r in range(self.comm.world_size)
+        }
+        return len(digests) == 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sizes", type=int, nargs="*", default=list(SIZES))
+    args = parser.parse_args()
+    rank = int(os.environ["RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    store = dist.TCPStore(
+        os.environ["MASTER_ADDR"],
+        int(os.environ["MASTER_PORT"]) + 1,
+        world_size,
+        is_master=rank == 0,
+        timeout=timedelta(seconds=300),
+    )
+    comm = MultiNodeCommunicator(
+        store, rank, world_size, local_rank, timeout=timedelta(seconds=60)
+    )
+    groups = comm.topology.nodes
+    if rank == 0:
+        print(f"{comm}; nodes {groups}", flush=True)
+    c = Checker(comm, store)
+    w = world_size
+    for dtype, op in reductions():
+        for n in args.sizes:
+            inputs = [make(r, n, dtype, op) for r in range(w)]
+            x = inputs[rank].cuda()
+            comm.all_reduce(x, op)
+            name = f"all_reduce/{dtype}/{op.name}/{n}"
+            c.check(
+                name, x, T.contract_levels([[inputs[r] for r in g] for g in groups], op)
+            )
+            if not c.same_on_ranks(name):
+                c.failures += 1
+                print(f"rank {rank}: {name}: ranks differ", flush=True)
+        for n in GATHER_SIZES:
+            inputs = [make(r, w * n, dtype, op) for r in range(w)]
+            out = torch.empty(n, dtype=dtype, device=comm.device)
+            comm.reduce_scatter(out, inputs[rank].cuda(), op)
+            slots = [[inputs[q].view(w, n)[rank] for q in g] for g in groups]
+            c.check(
+                f"reduce_scatter/{dtype}/{op.name}/{n}",
+                out,
+                T.contract_levels(slots, op),
+            )
+    for dtype in DTYPES:
+        for n in GATHER_SIZES:
+            inputs = [make(r, n, dtype, ReduceOp.SUM) for r in range(w)]
+            out = torch.empty(w * n, dtype=dtype, device=comm.device)
+            comm.all_gather(out, inputs[rank].cuda())
+            c.check(f"all_gather/{dtype}/{n}", out, torch.cat(inputs))
+            for root in range(w):
+                x = inputs[rank].cuda()
+                comm.broadcast(x, root)
+                c.check(f"broadcast/{dtype}/{n}/{root}", x, inputs[root])
+    comm.barrier()
+    torch.cuda.synchronize()
+    store.set(f"failures/{rank}", str(c.failures))
+    total = sum(int(store.get(f"failures/{r}")) for r in range(w))
+    if rank == 0:
+        print(f"{c.cases} cases per rank, {total} failures on all ranks", flush=True)
+    comm.close()
+    return 1 if total else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

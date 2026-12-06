@@ -1,0 +1,132 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+from __future__ import annotations
+
+import argparse
+import os
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+import torch
+import torch.distributed as dist
+
+from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
+
+
+_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
+
+def _eager_us(op: Callable[[], None], iters: int, warmup: int) -> float:
+    for _ in range(warmup):
+        op()
+    torch.cuda.synchronize()
+    dist.barrier()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(iters):
+        op()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) * 1000 / iters
+
+
+def _graph_us(op: Callable[[], None], iters: int) -> float:
+    op()
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        for _ in range(iters):
+            op()
+    graph.replay()
+    torch.cuda.synchronize()
+    dist.barrier()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    graph.replay()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) * 1000 / iters
+
+
+def _busbw(nbytes: int, us: float, size: int) -> float:
+    return nbytes / us / 1e3 * 2 * (size - 1) / size
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="pyccl multi-node all_reduce against NCCL (run with torchrun)"
+    )
+    parser.add_argument("--dtype", choices=list(_DTYPES), default="bf16")
+    parser.add_argument("--min-bytes", type=int, default=4 << 10)
+    parser.add_argument("--max-bytes", type=int, default=256 << 20)
+    parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--gpu-nodes", action="store_true")
+    args = parser.parse_args()
+    rank = int(os.environ["RANK"])
+    size = int(os.environ["WORLD_SIZE"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+    dist.init_process_group("nccl", device_id=device)
+    store = dist.TCPStore(
+        os.environ["MASTER_ADDR"],
+        int(os.environ["MASTER_PORT"]) + 1,
+        size,
+        is_master=rank == 0,
+        timeout=timedelta(seconds=300),
+    )
+    comm = MultiNodeCommunicator(
+        store,
+        rank,
+        size,
+        local_rank,
+        node=f"gpu{rank}" if args.gpu_nodes else None,
+        timeout=timedelta(seconds=60),
+    )
+    dtype = _DTYPES[args.dtype]
+    if rank == 0:
+        head = f"{'bytes':>11} {'pyccl us':>10} {'nccl us':>10} {'pyccl GB/s':>10} {'nccl GB/s':>10}"
+        if args.graph:
+            head += f" {'pyccl graph':>11} {'nccl graph':>10}"
+        print(f"{comm}\n{head}", flush=True)
+    nbytes = args.min_bytes
+    while nbytes <= args.max_bytes:
+        x = torch.randn(nbytes // dtype.itemsize, device=device).to(dtype)
+        y = x.clone()
+
+        def ours(t: torch.Tensor = x) -> None:
+            comm.all_reduce(t)
+
+        def nccl(t: torch.Tensor = y) -> None:
+            dist.all_reduce(t)
+
+        a = _eager_us(ours, args.iters, args.warmup)
+        b = _eager_us(nccl, args.iters, args.warmup)
+        row = f"{nbytes:>11} {a:>10.1f} {b:>10.1f} {_busbw(nbytes, a, size):>10.1f} {_busbw(nbytes, b, size):>10.1f}"
+        if args.graph:
+            ga = _graph_us(ours, args.iters)
+            gb = _graph_us(nccl, args.iters)
+            row += f" {ga:>11.1f} {gb:>10.1f}"
+        if rank == 0:
+            print(row, flush=True)
+        nbytes *= 4
+    comm.close()
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

@@ -13,6 +13,7 @@ from torchpyimpl.distributed.comms.pyccl.testing.inputs import (
 from torchpyimpl.distributed.comms.pyccl.testing.numerics import (
     bits,
     contract,
+    contract_levels,
     error_bound,
     error_stats,
     ErrorStats,
@@ -31,6 +32,7 @@ __all__ = [
     "Pattern",
     "bits",
     "contract",
+    "contract_levels",
     "error_bound",
     "error_stats",
     "exact_magnitude",
