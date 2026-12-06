@@ -40,6 +40,7 @@ def _check_addresses(backend: nvls.NVLSBackend, n: int) -> None:
     assert type(_symm_mem.allocator_for(ws.pad)).__name__ == _OWNERS[backend.provider]
     assert ws.pad and ws.mc_pad and ws.data and ws.mc_data
     assert ws.data - ws.pad == ws.mc_data - ws.mc_pad
+    assert ws.ll == ws.data + ws.nbytes and ws.mc_ll == ws.mc_data + ws.nbytes
     assert (ws.data - ws.pad) % 4096 == 0
     pad = torch.ones(PAD_ROWS * n, dtype=torch.int32, device="cuda")
     _copy(pad.data_ptr(), ws.pad, pad.numel() * 4)

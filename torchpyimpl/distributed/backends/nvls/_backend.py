@@ -25,6 +25,7 @@ from torchpyimpl.distributed.backends.nvls._buffers import create_workspace, Wor
 from torchpyimpl.distributed.backends.nvls._options import check_provider, NVLSOptions
 from torchpyimpl.distributed.backends.nvls.kernels._ptx import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.nvls.kernels.allreduce import one_shot_all_reduce
+from torchpyimpl.distributed.backends.nvls.kernels.ht import two_shot_all_reduce
 from torchpyimpl.distributed.backends.nvls.kernels.ll import (
     ll_all_reduce,
     ll_slot_bytes,
@@ -49,7 +50,8 @@ logger: logging.Logger = logging.getLogger(__name__)
 BACKEND_NAME = "nvls"
 
 _WORKSPACE_BYTES = 4 << 20
-ALLREDUCE_MAX_BYTES = 128 << 10
+ALLREDUCE_MAX_BYTES = _WORKSPACE_BYTES
+ONE_SHOT_MAX_BYTES = 128 << 10
 
 _RedOpType = dist.ReduceOp.RedOpType
 
@@ -134,8 +136,12 @@ class NVLSBackend(NCCLBackend):
         if ws is None:
             return super().allreduce(tensors, opts)
         timeout_ns = self._trap_after_ns(opts.timeout)
-        fits = nbytes <= ll_slot_bytes(ws, self.size())
-        all_reduce = ll_all_reduce if fits else one_shot_all_reduce
+        if nbytes <= ll_slot_bytes(ws, self.size()):
+            all_reduce = ll_all_reduce
+        elif nbytes <= ONE_SHOT_MAX_BYTES:
+            all_reduce = one_shot_all_reduce
+        else:
+            all_reduce = two_shot_all_reduce
 
         def kernel(stream: int) -> None:
             aligned = tensor.data_ptr() % VEC_BYTES == 0
