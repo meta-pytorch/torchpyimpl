@@ -21,6 +21,11 @@ ALGORITHMS: dict[str, tuple[str, ...]] = {
     "reduce_scatter": ("staged", "symmetric", "nccl"),
 }
 
+IN_PLACE: dict[str, str] = {
+    "allreduce": "two_shot_symmetric",
+    "reduce_scatter": "symmetric",
+}
+
 _K, _M = 1 << 10, 1 << 20
 
 

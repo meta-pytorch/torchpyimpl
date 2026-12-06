@@ -6,7 +6,8 @@
 
 
 from torchpyimpl.distributed.backends.nvls._backend import NVLSBackend, register
+from torchpyimpl.distributed.backends.nvls._calibrate import calibrate
 from torchpyimpl.distributed.backends.nvls._options import NVLSOptions
 
 
-__all__ = ["NVLSBackend", "NVLSOptions", "register"]
+__all__ = ["NVLSBackend", "NVLSOptions", "calibrate", "register"]
