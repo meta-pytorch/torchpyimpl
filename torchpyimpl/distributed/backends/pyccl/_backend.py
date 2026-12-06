@@ -27,6 +27,7 @@ from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Wo
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
+from torchpyimpl.distributed.backends.pyccl.kernels.ht import two_shot_all_reduce
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_all_reduce,
     ll_slot_bytes,
@@ -68,7 +69,7 @@ if TYPE_CHECKING:
 _SHRINK_ABORT = 0x01
 
 _WORKSPACE_BYTES = 4 << 20
-ALLREDUCE_MAX_BYTES = 128 << 10
+ONE_SHOT_MAX_BYTES = 128 << 10
 
 _RedOpType = dist.ReduceOp.RedOpType
 
@@ -608,17 +609,16 @@ class PyCCLBackend(BackendBase):
             return self._nvls_empty("allreduce", opts, tensor)
         op = opts.reduceOp
         op = op if isinstance(op, _RedOpType) else op.op
-        if (
-            op != dist.ReduceOp.SUM
-            or tensor.dtype not in DTYPES
-            or nbytes > ALLREDUCE_MAX_BYTES
-            or nbytes % VEC_BYTES
-        ):
+        if op != dist.ReduceOp.SUM or tensor.dtype not in DTYPES or nbytes % VEC_BYTES:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
         ws = self._ws()
         timeout_ns = self._trap_after_ns(opts.timeout)
-        fits = nbytes <= ll_slot_bytes(ws, self.size())
-        all_reduce = ll_all_reduce if fits else one_shot_all_reduce
+        if nbytes <= ll_slot_bytes(ws, self.size()):
+            all_reduce = ll_all_reduce
+        elif nbytes <= ONE_SHOT_MAX_BYTES:
+            all_reduce = one_shot_all_reduce
+        else:
+            all_reduce = two_shot_all_reduce
 
         def kernel(stream: int) -> None:
             # The kernel needs 16-byte aligned addresses. Only a view at an

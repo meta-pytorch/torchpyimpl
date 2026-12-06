@@ -1,0 +1,210 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+
+from __future__ import annotations
+
+import functools
+from typing import TYPE_CHECKING
+
+import cutlass
+import cutlass.cute as cute
+from cuda.bindings import driver as cuda_driver  # noqa: TC002
+from cutlass import Int32, Int64
+
+from torchpyimpl.distributed.backends.pyccl._buffers import MAX_BLOCKS, Workspace
+from torchpyimpl.distributed.backends.pyccl.kernels._launch import Launcher
+from torchpyimpl.distributed.backends.pyccl.kernels._ops import (
+    DTYPES,
+    ld_v4,
+    mc_ld_reduce_v4,
+    mc_st_v4,
+    st_v4,
+    VEC_BYTES,
+)
+from torchpyimpl.distributed.backends.pyccl.kernels._sync import (
+    block_barrier,
+    deadline_after,
+)
+
+
+if TYPE_CHECKING:
+    import torch
+
+
+_THREADS = 512
+
+
+@cute.jit
+def _copy(dst: Int64, src: Int64, start: Int32, end: Int32) -> None:
+    """Copy the vectors ``[start, end)`` from ``src`` to ``dst``, with all threads."""
+    tidx, _, _ = cute.arch.thread_idx()
+    i = start + tidx
+    while i < end:
+        offset = Int64(i) * Int64(VEC_BYTES)
+        st_v4(dst + offset, ld_v4(src + offset))
+        i = i + Int32(_THREADS)
+
+
+@cute.jit
+def _part(
+    s: Int32, per_rank: Int32, per_block: Int32, n_vec: Int32
+) -> tuple[Int32, Int32]:
+    """Return the vector range of this block in the part of rank ``s``."""
+    bidx, _, _ = cute.arch.block_idx()
+    start = s * per_rank + bidx * per_block
+    end = start + per_block
+    if end > (s + Int32(1)) * per_rank:
+        end = (s + Int32(1)) * per_rank
+    if end > n_vec:
+        end = n_vec
+    return start, end
+
+
+@cute.kernel
+def _two_shot_kernel(
+    inp: Int64,
+    out: Int64,
+    data: Int64,
+    mc_data: Int64,
+    counters: Int64,
+    mc_pad: Int64,
+    pad: Int64,
+    abort_flag: Int64,
+    rank: Int32,
+    n_vec: Int32,
+    per_rank: Int32,
+    per_block: Int32,
+    timeout_ns: Int64,
+    world_size: cutlass.Constexpr[int],
+    kind: cutlass.Constexpr[int],
+) -> None:
+    """Two-shot (HT) all-reduce: each rank reduces 1/world_size of the data.
+
+    Algorithm:
+        1. Each block copies its vectors of all rank parts of ``inp`` to the
+           staging buffer of this rank (``data``).
+        2. block_barrier: the buffers of all ranks have the data.
+        3. Rank ``r`` owns part ``r``. For each vector of its part, a thread
+           reads the sum over all ranks with multimem.ld_reduce and writes it
+           to every rank with multimem.st.
+        4. block_barrier. Then each block copies its vectors of all rank
+           parts from ``data`` to ``out``.
+        After an abort, the kernel does not do the next steps.
+
+    Tiling:
+        The data is ``n_vec`` vectors of 16 bytes, in ``world_size`` parts of
+        ``per_rank`` vectors. The grid has up to MAX_BLOCKS blocks of 512
+        threads. In each part, block ``b`` owns the vectors ``[b * per_block,
+        (b + 1) * per_block)``. Each thread takes every 512th vector of its
+        range. All ranks use the same grid, because block_barrier pairs block
+        ``b`` of each rank.
+
+    Args:
+        inp, out: addresses of the input and the output, 16-byte aligned.
+        data, mc_data: local and multicast addresses of the buffer that the
+            ranks reduce.
+        counters, mc_pad, pad, abort_flag, rank: see block_barrier.
+        n_vec: number of 16-byte vectors.
+        per_rank: number of vectors in the part of each rank.
+        per_block: number of vectors of each block in each part.
+        timeout_ns: time in ns after which the kernel traps, or 0.
+        world_size: number of ranks in the group.
+        kind: data type: 0 float32, 1 bfloat16, 2 float16.
+
+    Topology:
+        All GPUs of the group are in one NVLink domain with multicast
+        (NVLS), for example H100 or GB200 with NVSwitch.
+
+    Sizes:
+        Messages above the one-shot limit, of any size: the host splits a
+        large tensor into chunks of the staging buffer.
+    """
+    deadline = deadline_after(timeout_ns)
+    for s in cutlass.range_constexpr(world_size):
+        start, end = _part(Int32(s), per_rank, per_block, n_vec)
+        _copy(data, inp, start, end)
+    aborted = block_barrier(
+        counters, mc_pad, pad, abort_flag, rank, deadline, world_size
+    )
+    if aborted == Int32(0):
+        start, end = _part(rank, per_rank, per_block, n_vec)
+        i = start + cute.arch.thread_idx()[0]
+        while i < end:
+            offset = Int64(i) * Int64(VEC_BYTES)
+            mc_st_v4(mc_data + offset, mc_ld_reduce_v4(mc_data + offset, kind))
+            i = i + Int32(_THREADS)
+        aborted = block_barrier(
+            counters, mc_pad, pad, abort_flag, rank, deadline, world_size
+        )
+        if aborted == Int32(0):
+            for s in cutlass.range_constexpr(world_size):
+                start, end = _part(Int32(s), per_rank, per_block, n_vec)
+                _copy(out, data, start, end)
+
+
+@cute.jit
+def _launch_two_shot(
+    inp: Int64,
+    out: Int64,
+    data: Int64,
+    mc_data: Int64,
+    counters: Int64,
+    mc_pad: Int64,
+    pad: Int64,
+    abort_flag: Int64,
+    rank: Int32,
+    n_vec: Int32,
+    per_rank: Int32,
+    per_block: Int32,
+    timeout_ns: Int64,
+    blocks: Int32,
+    world_size: cutlass.Constexpr[int],
+    kind: cutlass.Constexpr[int],
+    stream: cuda_driver.CUstream,
+) -> None:
+    _two_shot_kernel(
+        inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
+        per_rank, per_block, timeout_ns, world_size, kind,
+    ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
+
+
+@functools.cache
+def _two_shot(world_size: int, kind: int, device: int) -> Launcher:
+    types = (Int64,) * 8 + (Int32, Int32, Int32, Int32, Int64, Int32)
+    return Launcher(_launch_two_shot, types, world_size, kind)
+
+
+def two_shot_all_reduce(
+    inp: int,
+    out: int,
+    nbytes: int,
+    dtype: torch.dtype,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Launch the two-shot kernel through the staging buffer, in chunks.
+
+    ``nbytes`` must be a multiple of 16. All ranks must call it with the same
+    ``nbytes``.
+    """
+    launch = _two_shot(world_size, DTYPES[dtype], device)
+    chunk = ws.nbytes // VEC_BYTES * VEC_BYTES
+    for offset in range(0, nbytes, chunk):
+        n_vec = min(chunk, nbytes - offset) // VEC_BYTES
+        per_rank = -(-n_vec // world_size)
+        blocks = min(MAX_BLOCKS, -(-per_rank // _THREADS))
+        per_block = -(-per_rank // blocks)
+        launch(
+            stream, inp + offset, out + offset, ws.data, ws.mc_data,
+            ws.counters.data_ptr(), ws.mc_pad, ws.pad, ws.abort_flag.data_ptr(),
+            rank, n_vec, per_rank, per_block, timeout_ns, blocks,
+        )  # fmt: skip
