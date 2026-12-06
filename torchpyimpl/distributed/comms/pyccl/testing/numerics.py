@@ -107,6 +107,13 @@ def reference(inputs: list[torch.Tensor], op: str = "sum") -> torch.Tensor:
     return acc
 
 
+def fp32_accumulated_sum(inputs: list[torch.Tensor]) -> torch.Tensor:
+    acc = inputs[0].to(torch.float32)
+    for x in inputs[1:]:
+        acc = acc + x.to(torch.float32)
+    return acc.to(inputs[0].dtype)
+
+
 def sum_error_bound(
     inputs: list[torch.Tensor], acc_dtype: torch.dtype, out_dtype: torch.dtype
 ) -> torch.Tensor:
