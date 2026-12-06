@@ -27,9 +27,9 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
 from torchpyimpl.distributed.comms.pyccl.device.sync import flag_slots
 
 
-DEFAULT_SCRATCH_BYTES: int = 32 << 20
+DEFAULT_SCRATCH_BYTES: int = 64 << 20
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
-ONE_SHOT_MAX_BYTES: int = 256 << 10
+ONE_SHOT_MAX_BYTES: int = 64 << 10
 ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot")
 _ALIGN: int = 128
 
