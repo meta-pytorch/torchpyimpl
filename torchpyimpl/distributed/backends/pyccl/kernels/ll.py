@@ -61,10 +61,12 @@ def _ll_kernel(
     n_vec: Int32,
     per_block: Int32,
     timeout_ns: Int64,
+    out_stride: Int64,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    gather: cutlass.Constexpr[bool],
 ) -> None:
-    """LL all-reduce: one flag round, with two buffers.
+    """LL all-reduce or all-gather: one flag round, with two buffers.
 
     Algorithm:
         1. Thread 0 increments the LL epoch of the block. The parity of the
@@ -77,9 +79,11 @@ def _ll_kernel(
         3. Thread 0 writes the epoch to the flag row of the block on every
            rank (release) and waits for the flags of all peers (wait_row).
         4. Each thread reads its vectors from the slots of all ranks in the
-           local buffer, adds them in float32 in rank order, and stores the
-           sum to ``out``. All ranks add in the same order, so all ranks get
-           the same result.
+           local buffer. For an all-reduce (``gather`` false), it adds them
+           in float32 in rank order and stores the sum to ``out``. All ranks
+           add in the same order, so all ranks get the same result. For an
+           all-gather (``gather`` true), it copies the vector from the slot
+           of rank ``r`` to the same offset in ``out + r * out_stride``.
         The kernel has no second barrier. The next op uses the other buffer,
         and a rank can start the op after the next only when all peers have
         ended this op. After an abort, the kernel does not do step 4. The
@@ -105,8 +109,11 @@ def _ll_kernel(
         n_vec: number of 16-byte vectors of each rank.
         per_block: number of vectors of each block.
         timeout_ns: time in ns after which the kernel traps, or 0.
+        out_stride: bytes between the parts of the ranks in ``out``, for an
+            all-gather. 0 for an all-reduce.
         world_size: number of ranks in the group.
         kind: data type: 0 float32, 1 bfloat16, 2 float16.
+        gather: true for an all-gather, false for an all-reduce.
 
     Topology:
         All GPUs of the group are in one NVLink domain with multicast
@@ -156,11 +163,16 @@ def _ll_kernel(
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
             slot = bufs + buf + offset
-            acc = unpack_v4(ld_v4(slot), kind)
-            for peer in cutlass.range_constexpr(1, world_size):
-                peer_slot = slot + Int64(peer) * slot_bytes
-                acc = add_v4(acc, ld_v4(peer_slot), kind)
-            st_v4(out + offset, pack_v4(acc, kind))
+            if cutlass.const_expr(gather):
+                for peer in cutlass.range_constexpr(world_size):
+                    peer_out = out + Int64(peer) * out_stride + offset
+                    st_v4(peer_out, ld_v4(slot + Int64(peer) * slot_bytes))
+            else:
+                acc = unpack_v4(ld_v4(slot), kind)
+                for peer in cutlass.range_constexpr(1, world_size):
+                    peer_slot = slot + Int64(peer) * slot_bytes
+                    acc = add_v4(acc, ld_v4(peer_slot), kind)
+                st_v4(out + offset, pack_v4(acc, kind))
             i = i + Int32(_THREADS)
 
 
@@ -179,21 +191,46 @@ def _launch_ll(
     n_vec: Int32,
     per_block: Int32,
     timeout_ns: Int64,
+    out_stride: Int64,
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    gather: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _ll_kernel(
         inp, out, bufs, mc_bufs, slot_bytes, pad, mc_pad, counters, abort_flag,
-        rank, n_vec, per_block, timeout_ns, world_size, kind,
+        rank, n_vec, per_block, timeout_ns, out_stride, world_size, kind, gather,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _ll(world_size: int, kind: int, device: int) -> Launcher:
-    types = (Int64,) * 9 + (Int32, Int32, Int32, Int64, Int32)
-    return Launcher(_launch_ll, types, world_size, kind)
+def _ll(world_size: int, kind: int, gather: bool, device: int) -> Launcher:
+    types = (Int64,) * 9 + (Int32, Int32, Int32, Int64, Int64, Int32)
+    return Launcher(_launch_ll, types, world_size, kind, gather)
+
+
+def _launch(
+    launch: Launcher,
+    inp: int,
+    out: int,
+    nbytes: int,
+    out_stride: int,
+    ws: Workspace,
+    rank: int,
+    world_size: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Compute the tiling, then launch one LL kernel on ``nbytes`` of each rank."""
+    n_vec = nbytes // VEC_BYTES
+    blocks = min(MAX_BLOCKS, -(-n_vec // _THREADS))
+    per_block = -(-n_vec // blocks)
+    launch(
+        stream, inp, out, ws.ll, ws.mc_ll, ll_slot_bytes(ws, world_size),
+        ws.pad, ws.mc_pad, ws.counters.data_ptr(), ws.abort_flag.data_ptr(), rank,
+        n_vec, per_block, timeout_ns, out_stride, blocks,
+    )  # fmt: skip
 
 
 def ll_slot_bytes(ws: Workspace, world_size: int) -> int:
@@ -219,11 +256,26 @@ def ll_all_reduce(
     ``nbytes`` must be a multiple of 16 and at most ll_slot_bytes. All ranks of
     the group must call it with the same ``nbytes``.
     """
-    n_vec = nbytes // VEC_BYTES
-    blocks = min(MAX_BLOCKS, -(-n_vec // _THREADS))
-    per_block = -(-n_vec // blocks)
-    _ll(world_size, DTYPES[dtype], device)(
-        stream, inp, out, ws.ll, ws.mc_ll, ll_slot_bytes(ws, world_size),
-        ws.pad, ws.mc_pad, ws.counters.data_ptr(), ws.abort_flag.data_ptr(), rank,
-        n_vec, per_block, timeout_ns, blocks,
-    )  # fmt: skip
+    launch = _ll(world_size, DTYPES[dtype], False, device)
+    _launch(launch, inp, out, nbytes, 0, ws, rank, world_size, stream, timeout_ns)
+
+
+def ll_all_gather(
+    inp: int,
+    out: int,
+    nbytes: int,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Launch the LL kernel for an all-gather of ``nbytes`` from each rank.
+
+    ``out`` gets the part of rank ``r`` at ``out + r * nbytes``. ``nbytes`` must
+    be a multiple of 16 and at most ll_slot_bytes.
+    """
+    launch = _ll(world_size, 0, True, device)
+    _launch(launch, inp, out, nbytes, nbytes, ws, rank, world_size, stream, timeout_ns)
