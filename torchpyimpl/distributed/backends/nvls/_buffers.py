@@ -21,6 +21,8 @@ from torchpyimpl.distributed.symmetric_memory.backends._cuda_ipc import (
 
 
 MAX_BLOCKS = 32
+BARRIER_ROWS = MAX_BLOCKS
+PAD_ROWS = BARRIER_ROWS + MAX_BLOCKS
 _ALIGN = 4096
 
 
@@ -28,7 +30,7 @@ class Workspace:
     def __init__(
         self, group_size: int, device: torch.device, nbytes: int, provider: str
     ) -> None:
-        pad_bytes = -(-MAX_BLOCKS * group_size * 4 // _ALIGN) * _ALIGN
+        pad_bytes = -(-PAD_ROWS * group_size * 4 // _ALIGN) * _ALIGN
         allocator = _symm_mem.get_allocator(PROVIDERS[provider])
         with torch.cuda.use_mem_pool(
             _mempool.get_mem_pool(device, allocator), device=device
@@ -39,7 +41,7 @@ class Workspace:
         with torch.cuda.device(device):
             self._tensor[:pad_bytes].zero_()
             self.counters = torch.zeros(
-                2 * MAX_BLOCKS, dtype=torch.int32, device=device
+                3 * MAX_BLOCKS, dtype=torch.int32, device=device
             )
             torch.cuda.current_stream().synchronize()
         self.abort_flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)

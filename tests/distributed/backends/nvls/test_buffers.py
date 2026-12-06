@@ -17,7 +17,7 @@ from tests.distributed.backends.nccl._world import world_size
 
 from torchpyimpl.distributed import NVLSOptions
 from torchpyimpl.distributed.backends.nvls import _backend as nvls, _buffers
-from torchpyimpl.distributed.backends.nvls._buffers import MAX_BLOCKS
+from torchpyimpl.distributed.backends.nvls._buffers import PAD_ROWS
 from torchpyimpl.distributed.symmetric_memory import _symm_mem
 
 
@@ -41,7 +41,7 @@ def _check_addresses(backend: nvls.NVLSBackend, n: int) -> None:
     assert ws.pad and ws.mc_pad and ws.data and ws.mc_data
     assert ws.data - ws.pad == ws.mc_data - ws.mc_pad
     assert (ws.data - ws.pad) % 4096 == 0
-    pad = torch.ones(MAX_BLOCKS * n, dtype=torch.int32, device="cuda")
+    pad = torch.ones(PAD_ROWS * n, dtype=torch.int32, device="cuda")
     _copy(pad.data_ptr(), ws.pad, pad.numel() * 4)
     assert torch.all(pad == 0)
     peers = [ws.peer_data(r) for r in range(n)]

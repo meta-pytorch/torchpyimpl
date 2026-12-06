@@ -24,28 +24,34 @@ from torchpyimpl.distributed.backends.nvls import _backend as nvls
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
 
 _DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 _TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2, torch.float16: 1e-3}
+_KERNELS = ("ll_all_reduce", "one_shot_all_reduce")
 
 
 @contextlib.contextmanager
-def _kernel_calls(group: dist.ProcessGroup | None = None) -> Iterator[list[int]]:
+def _kernel_calls(group: dist.ProcessGroup | None = None) -> Iterator[list[str]]:
     assert dist.get_backend_impl(group).workspace() is not None
-    calls: list[int] = []
-    real = nvls.one_shot_all_reduce
+    calls: list[str] = []
+    real = {name: getattr(nvls, name) for name in _KERNELS}
 
-    def counting(*args: object, **kwargs: object) -> None:
-        calls.append(1)
-        real(*args, **kwargs)  # pyrefly: ignore [bad-argument-type]
+    def counting(name: str) -> Callable[..., None]:
+        def run(*args: object, **kwargs: object) -> None:
+            calls.append(name)
+            real[name](*args, **kwargs)
 
-    nvls.one_shot_all_reduce = counting
+        return run
+
+    for name in _KERNELS:
+        setattr(nvls, name, counting(name))
     yield calls
-    nvls.one_shot_all_reduce = real
+    for name, fn in real.items():
+        setattr(nvls, name, fn)
 
 
 def _input(rank: int, numel: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -68,7 +74,7 @@ def _check(t: torch.Tensor, ws: int, seed: int) -> None:
 def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     elems_per_vec = 16 // dtype.itemsize
     sizes = [elems_per_vec, 1024, 16384 + elems_per_vec]
-    sizes.append(nvls.ONE_SHOT_MAX_BYTES // dtype.itemsize)
+    sizes.append(nvls.ALLREDUCE_MAX_BYTES // dtype.itemsize)
     with _kernel_calls() as calls:
         for seed, numel in enumerate(sizes):
             t = _input(rank, numel, dtype, seed).cuda()
@@ -76,12 +82,12 @@ def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> Non
             if work is not None:
                 work.wait()
             _check(t, ws, seed)
-    assert len(calls) == len(sizes)
+    assert calls == ["ll_all_reduce"] * len(sizes)
 
 
 @dist_worker(backend="nvls")
 def _falls_back(rank: int, ws: int) -> None:
-    max_elems = nvls.ONE_SHOT_MAX_BYTES // 4
+    max_elems = nvls.ALLREDUCE_MAX_BYTES // 4
     with _kernel_calls() as calls:
         for seed, (numel, dtype, op) in enumerate(
             [
@@ -153,7 +159,7 @@ def _captured(rank: int, ws: int) -> None:
 
 @dist_worker(backend="nvls")
 def _slow_reader(rank: int, ws: int) -> None:
-    numel = nvls.ONE_SHOT_MAX_BYTES // 4
+    numel = nvls.ALLREDUCE_MAX_BYTES // 4
     side = torch.cuda.Stream()
     a = torch.randn(4096, 4096, device="cuda")
     with _kernel_calls():
@@ -182,7 +188,7 @@ def _hung_kernel(rank: int, ws: int) -> None:
     if rank == 0:
         with _kernel_calls(pg) as calls:
             work = dist.all_reduce(t, group=pg, async_op=True)
-        assert calls == [1]
+        assert calls == ["ll_all_reduce"]
         deadline = time.monotonic() + 30
         while backend.comm_ptr != 0:
             assert time.monotonic() < deadline, "watchdog did not abort"
@@ -194,6 +200,17 @@ def _hung_kernel(rank: int, ws: int) -> None:
         backend.abort()
     dist.barrier()
     dist.destroy_process_group(pg)
+
+
+@dist_worker(backend="nvls")
+def _one_shot_without_ll_room(rank: int, ws: int) -> None:
+    nvls.ll_slot_bytes = lambda *_: 4096
+    with _kernel_calls() as calls:
+        for seed, numel in enumerate([1024, 1028]):
+            t = _input(rank, numel, torch.float32, seed).cuda()
+            dist.all_reduce(t)
+            _check(t, ws, seed)
+    assert calls == ["ll_all_reduce", "one_shot_all_reduce"]
 
 
 @pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
@@ -211,6 +228,11 @@ def test_falls_back_to_nccl() -> None:
 def test_alignment_differs_across_ranks() -> None:
     ws = world_size()
     mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
+
+
+def test_one_shot_without_ll_room() -> None:
+    ws = world_size()
+    mp.spawn(_one_shot_without_ll_room, args=(ws, store_path()), nprocs=ws)
 
 
 def test_back_to_back() -> None:

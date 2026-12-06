@@ -45,3 +45,46 @@ def ld_v4(addr: Int64) -> list[Int32]:
 
 def st_v4(addr: Int64, v: list[Int32]) -> None:
     _asm("st.global.v4.b32 [$0], {$1, $2, $3, $4};", "l,r,r,r,r", 0, _ptr(addr), *v)
+
+
+def mc_st_v4(addr: Int64, v: list[Int32]) -> None:
+    ptx = "multimem.st.relaxed.sys.global.v4.f32 [$0], {$1, $2, $3, $4};"
+    _asm(ptx, "l,r,r,r,r", 0, _ptr(addr), *v)
+
+
+def _add_f32(a: Int32, b: Int32) -> Int32:
+    return _asm("add.f32 $0, $1, $2;", "=r,r,r", 1, a, b)[0]
+
+
+def _unpack(v: Int32, kind: int) -> list[Int32]:
+    if kind == 0:
+        return [v]
+    if kind == 1:
+        return [Int32(v << Int32(16)), Int32(v & Int32(-65536))]
+    ptx = (
+        "{ .reg .f16 l, h; mov.b32 {l, h}, $2; cvt.f32.f16 $0, l; cvt.f32.f16 $1, h; }"
+    )
+    return _asm(ptx, "=r,=r,r", 2, v)
+
+
+def _pack(f: list[Int32], kind: int) -> Int32:
+    if kind == 0:
+        return f[0]
+    cvt = "bf16x2" if kind == 1 else "f16x2"
+    return _asm(f"cvt.rn.{cvt}.f32 $0, $1, $2;", "=r,r,r", 1, f[1], f[0])[0]
+
+
+def unpack_v4(v: list[Int32], kind: int) -> list[Int32]:
+    out = []
+    for r in v:
+        out += _unpack(r, kind)
+    return out
+
+
+def add_v4(acc: list[Int32], v: list[Int32], kind: int) -> list[Int32]:
+    return [_add_f32(a, b) for a, b in zip(acc, unpack_v4(v, kind))]
+
+
+def pack_v4(acc: list[Int32], kind: int) -> list[Int32]:
+    per = 1 if kind == 0 else 2
+    return [_pack(acc[i * per : (i + 1) * per], kind) for i in range(4)]
