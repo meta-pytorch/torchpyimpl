@@ -72,6 +72,29 @@ def run(
     return results
 
 
+GUARD = 256
+CANARY = 0x5A
+
+
+def guarded(
+    x: torch.Tensor, device: torch.device | str, offset: int = 0
+) -> torch.Tensor:
+    buf = torch.empty(x.numel() + offset + 2 * GUARD, dtype=x.dtype, device=device)
+    buf.view(torch.uint8).fill_(CANARY)
+    view = buf[GUARD + offset : GUARD + offset + x.numel()]
+    view.copy_(x)
+    return view
+
+
+def guards_intact(view: torch.Tensor) -> bool:
+    base = view.untyped_storage()
+    whole = torch.empty(0, dtype=torch.uint8, device=view.device).set_(base)
+    start = view.storage_offset() * view.element_size()
+    end = start + view.numel() * view.element_size()
+    outside = torch.cat([whole[:start], whole[end:]])
+    return bool((outside == CANARY).all())
+
+
 def digest(t: torch.Tensor) -> str:
     return hashlib.sha256(T.bits(t.detach().cpu()).numpy().tobytes()).hexdigest()
 
