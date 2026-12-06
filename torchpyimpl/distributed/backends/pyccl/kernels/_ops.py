@@ -19,7 +19,7 @@ from typing import Any, TYPE_CHECKING
 
 import cutlass.cute as cute
 import torch
-from cutlass import AddressSpace, Int32, Int64, Vector
+from cutlass import AddressSpace, BFloat16, Float16, Float32, Int32, Int64, Vector
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import nvvm
 from cutlass.cutlass_dsl import T
@@ -66,6 +66,20 @@ def st_v4(addr: Int64, v: Sequence[Int32]) -> None:
     cute.arch.store(gptr(addr), vec(v, Int32))
 
 
+def mc_st_v4(addr: Int64, v: Sequence[Int32]) -> None:
+    """Store 16 bytes to the multicast address ``addr``, relaxed order.
+
+    One multimem.st writes the four words at the same offset on every rank.
+    """
+    nvvm.multimem_st(
+        vec(v, Float32).ir_value(),
+        gptr(addr).llvm_ptr,
+        attr("#nvvm.mem_order<relaxed>"),
+        attr("#nvvm.mem_scope<sys>"),
+        T.f32(),
+    )
+
+
 def mc_st_release(addr: Int64, value: Int32) -> None:
     """Store a 32-bit value to the multicast address ``addr``.
 
@@ -80,3 +94,38 @@ def mc_st_release(addr: Int64, value: Int32) -> None:
         attr("#nvvm.mem_scope<sys>"),
         T.i32(),
     )
+
+
+_TYPES = (Float32, BFloat16, Float16)
+
+
+def unpack_v4(v: Sequence[Int32], kind: int) -> list[Int32]:
+    """Convert one 16-byte vector of type ``kind`` to float32 words.
+
+    The result has 4 words for float32 and 8 words for bfloat16 or float16.
+    """
+    if kind == 0:
+        return list(v)
+    return words(vec(v, _TYPES[kind]).to(Float32))
+
+
+def add_v4(acc: Sequence[Int32], v: Sequence[Int32], kind: int) -> list[Int32]:
+    """Add the vector ``v`` of type ``kind`` to the float32 words ``acc``.
+
+    Each add rounds to the nearest value and does not fuse with a multiply.
+    """
+    lhs = vec(acc, Float32).to_elements()
+    rhs = vec(unpack_v4(v, kind), Float32).to_elements()
+    rnd = nvvm.FPRoundingMode.RN
+    out = [
+        Float32(nvvm.addf(a.ir_value(), b.ir_value(), rnd=rnd))
+        for a, b in zip(lhs, rhs, strict=True)
+    ]
+    return words(Vector.from_elements(tuple(out), Float32))
+
+
+def pack_v4(acc: Sequence[Int32], kind: int) -> list[Int32]:
+    """Convert float32 words back to one 16-byte vector of type ``kind``."""
+    if kind == 0:
+        return list(acc)
+    return words(vec(acc, Float32).to(_TYPES[kind]))
