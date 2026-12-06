@@ -26,6 +26,9 @@ dev = [
     "lintrunner",
 ]
 
+[project.entry-points."torch.distributed.backends"]
+pyccl = "torchpyimpl.distributed.backends.pyccl:register"
+
 [project.urls]
 Repository = "https://github.com/meta-pytorch/torchpyimpl"
 
