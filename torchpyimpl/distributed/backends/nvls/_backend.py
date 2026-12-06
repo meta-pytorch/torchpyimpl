@@ -25,11 +25,15 @@ from torchpyimpl.distributed.backends.nvls._buffers import create_workspace, Wor
 from torchpyimpl.distributed.backends.nvls._options import check_provider, NVLSOptions
 from torchpyimpl.distributed.backends.nvls.kernels._ptx import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.nvls.kernels.allreduce import one_shot_all_reduce
-from torchpyimpl.distributed.backends.nvls.kernels.ht import two_shot_all_reduce
+from torchpyimpl.distributed.backends.nvls.kernels.ht import (
+    two_shot_all_reduce,
+    two_shot_all_reduce_symmetric,
+)
 from torchpyimpl.distributed.backends.nvls.kernels.ll import (
     ll_all_reduce,
     ll_slot_bytes,
 )
+from torchpyimpl.distributed.symmetric_memory._api import find_rendezvous
 
 
 if TYPE_CHECKING:
@@ -51,6 +55,7 @@ BACKEND_NAME = "nvls"
 
 _WORKSPACE_BYTES = 4 << 20
 ALLREDUCE_MAX_BYTES = _WORKSPACE_BYTES
+_MAX_VECS = 1 << 30
 ONE_SHOT_MAX_BYTES = 128 << 10
 
 _RedOpType = dist.ReduceOp.RedOpType
@@ -76,9 +81,9 @@ class NVLSBackend(NCCLBackend):
         super().__init__(store, rank, size, options, device, comm=comm)
         self._workspace: Workspace | None = None
         self._workspace_state = "unset"
-        self._group: weakref.ref[dist.ProcessGroup] | None = None
         self._nvls_stream: torch.cuda.Stream | None = None
         self._nvls_done = torch.cuda.Event()
+        self._group: weakref.ref[dist.ProcessGroup] | None = None
 
     def getBackendName(self) -> str:
         return BACKEND_NAME
@@ -129,13 +134,35 @@ class NVLSBackend(NCCLBackend):
             self._batch is None
             and op == dist.ReduceOp.SUM
             and tensor.dtype in DTYPES
-            and 0 < nbytes <= ALLREDUCE_MAX_BYTES
+            and nbytes > 0
             and nbytes % VEC_BYTES == 0
         ):
             ws = self.workspace()
         if ws is None:
             return super().allreduce(tensors, opts)
+        mc_ptr = 0
+        if nbytes > ll_slot_bytes(ws, self.size()):
+            mc_ptr = self._multicast_address(tensor)
+        if mc_ptr == 0 and nbytes > ALLREDUCE_MAX_BYTES:
+            return super().allreduce(tensors, opts)
         timeout_ns = self._trap_after_ns(opts.timeout)
+        if mc_ptr:
+
+            def in_place(stream: int) -> None:
+                two_shot_all_reduce_symmetric(
+                    tensor.data_ptr(),
+                    mc_ptr,
+                    nbytes,
+                    tensor.dtype,
+                    ws,
+                    rank=self.rank(),
+                    world_size=self.size(),
+                    device=self.device.index,
+                    stream=stream,
+                    timeout_ns=timeout_ns,
+                )
+
+            return self._nvls_launch("allreduce", opts, in_place, tensor)
         if nbytes <= ll_slot_bytes(ws, self.size()):
             all_reduce = ll_all_reduce
         elif nbytes <= ONE_SHOT_MAX_BYTES:
@@ -215,6 +242,13 @@ class NVLSBackend(NCCLBackend):
         if shrink_flags & _SHRINK_ABORT:
             self._release_kernels()
         return super().shrink(ranks_to_exclude, shrink_flags, opts_override)
+
+    def _multicast_address(self, tensor: torch.Tensor) -> int:
+        nbytes = tensor.numel() * tensor.element_size()
+        if tensor.data_ptr() % VEC_BYTES or nbytes // VEC_BYTES > _MAX_VECS:
+            return 0
+        handle = find_rendezvous(tensor, self._process_group())
+        return 0 if handle is None else handle.multicast_ptr
 
     def _process_group(self) -> dist.ProcessGroup:
         group = self._group() if self._group is not None else None
