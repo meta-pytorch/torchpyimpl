@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING
 
-import _world
+import _backend_world as _world
 import pytest
 import torch
 import torch.distributed as dist

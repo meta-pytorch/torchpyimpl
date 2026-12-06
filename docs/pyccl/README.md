@@ -42,8 +42,8 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 
 | Part | Size | Use |
 |---|---|---|
-| flags | `4 * 128 * world_size` int32, rounded up to 128 bytes | barriers and point-to-point flags |
-| scratch | `scratch_bytes` (default 64 MiB) | data of the algorithms |
+| flags | `4 * 512 * world_size` int32, rounded up to 128 bytes | barriers and point-to-point flags |
+| scratch | `scratch_bytes` (default 256 MiB) | data of the algorithms |
 
 | Method | Semantics |
 |---|---|
@@ -197,7 +197,7 @@ before it, so the batch does not deadlock if the sends and receives match.
 ### Barriers
 
 The flag of block `b`, phase `p`, from rank `s` is at index
-`(p * 128 + b) * world_size + s` in the flag area. Phases 0 and 1 are the
+`(p * 512 + b) * world_size + s` in the flag area. Phases 0 and 1 are the
 barriers. Phases 2 and 3 are `READY` and `DONE` of point-to-point. A rank sets a flag of a peer
 from 0 to 1 (CAS with release, system scope). The peer sets it back to 0 (CAS
 with acquire). Each flag has one writer for each value. A rank cannot set a flag
@@ -215,21 +215,44 @@ trap, and CUDA reports an error on the next synchronization.
 ## Performance
 
 Two GB200 GPUs on NVLink, NCCL 2.32.6, bf16, time for each call in us
-(`bench_all_reduce.py --graph`). The bandwidth is the bus bandwidth.
+(`bench_all_reduce.py --graph`, default scratch of 256 MiB). The bandwidth is
+the bus bandwidth.
 
 | Size | pyccl eager | NCCL eager | pyccl graph | NCCL graph | pyccl GB/s | NCCL GB/s |
 |---|---|---|---|---|---|---|
-| 4 KiB | 15.1 | 71.6 | 12.2 | 17.9 | 0.3 | 0.2 |
-| 64 KiB | 18.3 | 67.4 | 16.6 | 19.8 | 4.0 | 3.3 |
-| 1 MiB | 26.1 | 85.5 | 20.9 | 22.4 | 50 | 47 |
-| 8 MiB | 34.1 | 67.5 | 31.1 | 44.7 | 270 | 188 |
-| 32 MiB | 76.3 | 79.4 | 73.0 | 86.9 | 460 | 423 |
-| 256 MiB | 664 | 515 | 638 | 521 | 421 | 521 |
+| 4 KiB | 16.0 | 65.2 | 12.2 | 18.0 | 0.3 | 0.2 |
+| 64 KiB | 18.3 | 68.7 | 16.7 | 19.2 | 3.9 | 3.4 |
+| 1 MiB | 24.4 | 64.7 | 20.9 | 22.0 | 50 | 48 |
+| 8 MiB | 34.1 | 65.3 | 31.4 | 44.4 | 268 | 189 |
+| 32 MiB | 76.9 | 79.8 | 73.4 | 87.0 | 457 | 421 |
+| 64 MiB | 139 | 154 | 135 | 150 | 497 | 448 |
+| 128 MiB | 256 | 276 | 252 | 282 | 532 | 487 |
+| 256 MiB | 511 | 514 | 504 | 521 | 532 | 522 |
 
-The selection uses one-shot up to 64 KiB. Above it, two-shot is as fast or
-faster. From 64 MiB, NCCL is faster: the phases of two-shot do not overlap, and
-NCCL pipelines its steps. A larger scratch buffer does not close the gap
-(128 MiB gives 440 GB/s at 256 MiB).
+The selection uses one-shot up to 64 KiB, and two-shot above it.
+
+### Two-shot block count
+
+The number of blocks of a two-shot launch depends on its size:
+
+| Launch size | Blocks | Reason |
+|---|---|---|
+| less than 64 MiB | at most 128 | Each block does its own barriers. More blocks make the barriers slower than the copies. |
+| 64 MiB or more | at most 512 | More blocks give more memory requests in flight on NVLink. |
+
+A launch moves at most `scratch_bytes / 2` bytes. Thus the 512-block launches
+need a scratch buffer of 128 MiB or more. With a scratch buffer of 64 MiB, two-shot
+gives about 420 GB/s from 64 MiB, and NCCL is faster.
+
+### What did not work
+
+A pipelined two-shot, in which each block pushes sub-chunk `c + 1` while it
+waits for the data of sub-chunk `c`, was slower: 280 GB/s at 256 MiB, and
+slower for each sub-chunk that we added. The same threads do the push, the
+reduce and the copy, so the steps of one block do not overlap. Each sub-chunk
+adds two barriers, and the system-scope fence in each barrier waits for all
+NVLink writes of the block. An overlap needs different warps (or the copy
+engines) for the different steps at the same time.
 
 ## Host path
 
@@ -289,7 +312,8 @@ parameters are equal bit for bit.
 
 - All-to-all with parts of different sizes.
 - RDMA between nodes.
-- A pipelined two-shot for large messages.
+- A two-shot with warp specialization, so that the push, the reduce and the copy
+  overlap.
 - Backend: options (`pg_options`), `split_group`, a receive from any source,
   and an abort of a communicator. A kernel that passes its deadline stops with
   a trap, and the process must restart.

@@ -32,14 +32,10 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     vec_tensor,
     WARMUP,
 )
-from torchpyimpl.distributed.comms.pyccl.device.sync import (
-    block_barrier,
-    FLAG_BLOCKS,
-    peer_base,
-)
+from torchpyimpl.distributed.comms.pyccl.device.sync import block_barrier, peer_base
 
 
-MAX_BLOCKS: int = FLAG_BLOCKS
+MAX_BLOCKS: int = 128
 
 
 @cute.kernel

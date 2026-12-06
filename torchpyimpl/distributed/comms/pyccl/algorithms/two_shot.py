@@ -40,6 +40,8 @@ from torchpyimpl.distributed.comms.pyccl.device.sync import (
 
 
 MAX_BLOCKS: int = FLAG_BLOCKS
+SMALL_LAUNCH_BLOCKS: int = 128
+LARGE_LAUNCH_VECTORS: int = (64 << 20) // 16
 
 
 @cute.jit
@@ -166,8 +168,10 @@ def segment(n_vec: int, world_size: int) -> int:
     return -(-n_vec // world_size)
 
 
-def blocks(n_vec: int, world_size: int) -> int:
-    return max(1, min(MAX_BLOCKS, -(-segment(n_vec, world_size) // THREADS)))
+def blocks(n_vec: int, world_size: int, cap: int | None = None) -> int:
+    if cap is None:
+        cap = MAX_BLOCKS if n_vec >= LARGE_LAUNCH_VECTORS else SMALL_LAUNCH_BLOCKS
+    return max(1, min(cap, -(-segment(n_vec, world_size) // THREADS)))
 
 
 @cache

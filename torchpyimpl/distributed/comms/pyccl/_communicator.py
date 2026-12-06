@@ -37,7 +37,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms.exchange import Pattern
 from torchpyimpl.distributed.comms.pyccl.device.sync import flag_slots
 
 
-DEFAULT_SCRATCH_BYTES: int = 64 << 20
+DEFAULT_SCRATCH_BYTES: int = 256 << 20
 MAX_SCRATCH_BYTES: int = 1 << 30
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
@@ -168,6 +168,7 @@ class Communicator:
         self._slot_bytes = _slot_bytes(scratch_bytes, world_size)
         self._debug_delay = NO_DELAY
         self._algorithm: str | None = None
+        self._two_shot_blocks: int | None = None
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self._order = StreamOrder(index)
         flag_bytes = flag_area_bytes(world_size)
@@ -414,7 +415,7 @@ class Communicator:
                 scale,
                 self._timeout_ns,
                 *self._debug_delay,
-                two_shot.blocks(n, w),
+                two_shot.blocks(n, w, self._two_shot_blocks),
                 stream,
             )
 
