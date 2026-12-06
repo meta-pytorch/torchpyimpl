@@ -8,15 +8,12 @@
 from __future__ import annotations
 
 import functools
+from typing import TYPE_CHECKING
 
 import cutlass
 import cutlass.cute as cute
-import torch
 from cuda.bindings import driver as cuda_driver  # noqa: TC002
 from cutlass import Int32, Int64
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T
 from cutlass.utils.distributed import (
     multimem_ld_reduce_4xf32,
     multimem_ld_reduce_8xbf16,
@@ -25,46 +22,24 @@ from cutlass.utils.distributed import (
 
 from torchpyimpl.distributed.backends.nvls._buffers import MAX_BLOCKS, Workspace
 from torchpyimpl.distributed.backends.nvls.kernels._launch import Launcher
+from torchpyimpl.distributed.backends.nvls.kernels._ptx import (
+    DTYPES,
+    ld_v4,
+    st_v4,
+    VEC_BYTES,
+)
 from torchpyimpl.distributed.backends.nvls.kernels._sync import (
     block_barrier,
     deadline_after,
 )
 
 
+if TYPE_CHECKING:
+    import torch
+
+
 _GMEM = cute.AddressSpace.gmem
 _THREADS = 512
-VEC_BYTES = 16
-
-DTYPES: dict[torch.dtype, int] = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
-
-
-@cute.jit
-def _ld_v4(addr: Int64) -> tuple[Int32, Int32, Int32, Int32]:
-    ptr = cute.make_ptr(Int32, addr, _GMEM)
-    regs = llvm.inline_asm(
-        # pyrefly: ignore [missing-attribute]
-        ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
-        [ptr.toint().ir_value()],
-        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=True,
-        asm_dialect=0,
-    )
-    a, b, c, d = (Int32(llvm.extractvalue(T.i32(), regs, [i])) for i in range(4))
-    return a, b, c, d
-
-
-@cute.jit
-def _st_v4(addr: Int64, a: Int32, b: Int32, c: Int32, d: Int32) -> None:
-    ptr = cute.make_ptr(Int32, addr, _GMEM)
-    llvm.inline_asm(
-        None,
-        [ptr.toint().ir_value()] + [x.ir_value() for x in (a, b, c, d)],
-        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
-        has_side_effects=True,
-        asm_dialect=0,
-    )
 
 
 @cute.jit
@@ -108,8 +83,7 @@ def _one_shot_kernel(
     i = start + tidx
     while i < end:
         offset = Int64(i) * Int64(VEC_BYTES)
-        a, b, c, d = _ld_v4(inp + offset)
-        _st_v4(data + offset, a, b, c, d)
+        st_v4(data + offset, ld_v4(inp + offset))
         i = i + Int32(_THREADS)
     aborted = block_barrier(
         counters, mc_pad, pad, abort_flag, rank, deadline, world_size
@@ -118,8 +92,7 @@ def _one_shot_kernel(
         i = start + tidx
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
-            a, b, c, d = _ld_reduce_v4(mc_data + offset, kind)
-            _st_v4(out + offset, a, b, c, d)
+            st_v4(out + offset, list(_ld_reduce_v4(mc_data + offset, kind)))
             i = i + Int32(_THREADS)
         block_barrier(counters, mc_pad, pad, abort_flag, rank, deadline, world_size)
 

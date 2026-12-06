@@ -23,11 +23,8 @@ from torchpyimpl.distributed.backends.nccl._backend import (
 )
 from torchpyimpl.distributed.backends.nvls._buffers import create_workspace, Workspace
 from torchpyimpl.distributed.backends.nvls._options import check_provider, NVLSOptions
-from torchpyimpl.distributed.backends.nvls.kernels.allreduce import (
-    DTYPES,
-    one_shot_all_reduce,
-    VEC_BYTES,
-)
+from torchpyimpl.distributed.backends.nvls.kernels._ptx import DTYPES, VEC_BYTES
+from torchpyimpl.distributed.backends.nvls.kernels.allreduce import one_shot_all_reduce
 
 
 if TYPE_CHECKING:

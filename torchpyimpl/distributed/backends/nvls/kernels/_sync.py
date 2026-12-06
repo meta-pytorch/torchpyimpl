@@ -25,7 +25,7 @@ _MC_ST_RELEASE = "multimem.st.release.sys.global.f32 [$0], $1;"
 
 
 @cute.jit
-def _mc_st_release(addr: Int64, value: Int32) -> None:
+def mc_st_release(addr: Int64, value: Int32) -> None:
     ptr = cute.make_ptr(Int32, addr, _GMEM)
     llvm.inline_asm(
         None,
@@ -56,25 +56,38 @@ def block_barrier(
         epoch = cute.arch.load(counter.llvm_ptr, Int32) + Int32(1)
         cute.arch.store(counter.llvm_ptr, epoch)
         row = block * Int32(world_size)
-        _mc_st_release(mc_pad + Int64(row + rank) * Int64(4), epoch)
-        flag = cute.make_ptr(Int32, abort_flag, _GMEM)
-        aborted = Int32(0)
-        for peer in cutlass.range_constexpr(world_size):
-            slot = cute.make_ptr(Int32, pad, _GMEM) + (row + Int32(peer))
-            seen = cute.arch.load(slot.llvm_ptr, Int32, sem="acquire", scope="sys")
-            spins = Int32(0)
-            while (seen - epoch < Int32(0)) & (aborted == Int32(0)):
-                spins = spins + Int32(1)
-                if spins & Int32(255) == Int32(0):
-                    aborted = cute.arch.load(
-                        flag.llvm_ptr, Int32, sem="relaxed", scope="sys"
-                    )
-                    if deadline > Int64(0) and cute.arch.globaltimer() > deadline:
-                        llvm.intr_trap()
-                seen = cute.arch.load(slot.llvm_ptr, Int32, sem="acquire", scope="sys")
+        mc_st_release(mc_pad + Int64(row + rank) * Int64(4), epoch)
+        row_addr = pad + Int64(row) * Int64(4)
+        aborted = wait_row(row_addr, epoch, abort_flag, deadline, world_size)
         cute.arch.store(status.llvm_ptr, aborted)
     cute.arch.sync_threads()
     return cute.arch.load(status.llvm_ptr, Int32)
+
+
+@cute.jit
+def wait_row(
+    row: Int64,
+    epoch: Int32,
+    abort_flag: Int64,
+    deadline: Int64,
+    world_size: cutlass.Constexpr[int],
+) -> Int32:
+    flag = cute.make_ptr(Int32, abort_flag, _GMEM)
+    aborted = Int32(0)
+    for peer in cutlass.range_constexpr(world_size):
+        slot = cute.make_ptr(Int32, row, _GMEM) + Int32(peer)
+        seen = cute.arch.load(slot.llvm_ptr, Int32, sem="acquire", scope="sys")
+        spins = Int32(0)
+        while (seen - epoch < Int32(0)) & (aborted == Int32(0)):
+            spins = spins + Int32(1)
+            if spins & Int32(255) == Int32(0):
+                aborted = cute.arch.load(
+                    flag.llvm_ptr, Int32, sem="relaxed", scope="sys"
+                )
+                if deadline > Int64(0) and cute.arch.globaltimer() > deadline:
+                    llvm.intr_trap()
+            seen = cute.arch.load(slot.llvm_ptr, Int32, sem="acquire", scope="sys")
+    return aborted
 
 
 @cute.jit
