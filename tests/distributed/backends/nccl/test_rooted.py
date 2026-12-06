@@ -12,19 +12,19 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
-from tests.distributed.backends.nccl._world import BACKEND, nccl_calls, world_size
+from tests.distributed.backends.nccl._world import (
+    BACKEND,
+    FLOAT8,
+    nccl_calls,
+    wait,
+    world_size,
+)
 
 
 pytestmark = pytest.mark.multi_gpu
 
 _DTYPES = [torch.float32, torch.bfloat16, torch.int64, torch.bool, torch.complex64]
 _N = 257
-_FLOAT8 = [
-    torch.float8_e4m3fn,
-    torch.float8_e5m2,
-    torch.float8_e4m3fnuz,
-    torch.float8_e5m2fnuz,
-]
 
 
 def _value(rank: int, dtype: torch.dtype) -> torch.Tensor:
@@ -36,16 +36,11 @@ def _value(rank: int, dtype: torch.dtype) -> torch.Tensor:
     return base.to(dtype)
 
 
-def _wait(work: dist.Work | None) -> None:
-    if work is not None:
-        work.wait()
-
-
 @dist_worker(backend=BACKEND)
 def _broadcast(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     for root in range(ws):
         t = _value(rank, dtype).cuda()
-        _wait(dist.broadcast(t, src=root, async_op=async_op))
+        wait(dist.broadcast(t, src=root, async_op=async_op))
         assert torch.equal(t.cpu(), _value(root, dtype))
 
 
@@ -57,9 +52,7 @@ def _reduce(rank: int, ws: int, op: str, async_op: bool) -> None:
     ]
     for root in range(ws):
         t = _value(rank, torch.float32).cuda()
-        _wait(
-            dist.reduce(t, dst=root, op=getattr(dist.ReduceOp, op), async_op=async_op)
-        )
+        wait(dist.reduce(t, dst=root, op=getattr(dist.ReduceOp, op), async_op=async_op))
         torch.testing.assert_close(
             t.cpu(), expected if rank == root else _value(rank, torch.float32)
         )
@@ -70,7 +63,7 @@ def _gather(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     for root in range(ws):
         inp = _value(rank, dtype).cuda()
         outs = [torch.empty_like(inp) for _ in range(ws)] if rank == root else None
-        _wait(dist.gather(inp, gather_list=outs, dst=root, async_op=async_op))
+        wait(dist.gather(inp, gather_list=outs, dst=root, async_op=async_op))
         if outs is not None:
             for r, out in enumerate(outs):
                 assert torch.equal(out.cpu(), _value(r, dtype))
@@ -81,7 +74,7 @@ def _gather_single(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> No
     for root in range(ws):
         inp = _value(rank, dtype).cuda()
         out = torch.empty(ws, _N, dtype=dtype, device="cuda") if rank == root else None
-        _wait(dist.gather_single(inp, out, dst=root, async_op=async_op))
+        wait(dist.gather_single(inp, out, dst=root, async_op=async_op))
         if out is not None:
             expected = torch.stack([_value(r, dtype) for r in range(ws)])
             assert torch.equal(out.cpu(), expected)
@@ -92,7 +85,7 @@ def _scatter(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     for root in range(ws):
         out = torch.empty(_N, dtype=dtype, device="cuda")
         ins = [_value(r, dtype).cuda() for r in range(ws)] if rank == root else None
-        _wait(dist.scatter(out, ins, src=root, async_op=async_op))
+        wait(dist.scatter(out, ins, src=root, async_op=async_op))
         assert torch.equal(out.cpu(), _value(rank, dtype))
 
 
@@ -215,7 +208,7 @@ def test_scatter(dtype: torch.dtype, async_op: bool) -> None:
     mp.spawn(_scatter, args=(ws, store_path(), dtype, async_op), nprocs=ws)
 
 
-@pytest.mark.parametrize("dtype", _FLOAT8, ids=str)
+@pytest.mark.parametrize("dtype", FLOAT8, ids=str)
 def test_float8(dtype: torch.dtype) -> None:
     ws = world_size()
     mp.spawn(_float8, args=(ws, store_path(), dtype), nprocs=ws)

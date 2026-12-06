@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
-from tests.distributed.backends.nccl._world import BACKEND, nccl_calls, world_size
+from tests.distributed.backends.nccl._world import BACKEND, nccl_calls, wait, world_size
 from torch._C import _distributed_c10d as c10d
 
 
@@ -33,15 +33,10 @@ def _value(rank: int, dtype: torch.dtype, n: int = _N) -> torch.Tensor:
     return base.to(dtype)
 
 
-def _wait(work: dist.Work | None) -> None:
-    if work is not None:
-        work.wait()
-
-
 @dist_worker(backend=BACKEND)
 def _all_gather_single(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     out = torch.empty(ws, _N, dtype=dtype, device="cuda")
-    _wait(
+    wait(
         dist.all_gather_into_tensor(out, _value(rank, dtype).cuda(), async_op=async_op)
     )
     assert torch.equal(out.cpu(), torch.stack([_value(r, dtype) for r in range(ws)]))
@@ -50,7 +45,7 @@ def _all_gather_single(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -
 @dist_worker(backend=BACKEND)
 def _allgather(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     outs = [torch.empty(_N, dtype=dtype, device="cuda") for _ in range(ws)]
-    _wait(dist.all_gather(outs, _value(rank, dtype).cuda(), async_op=async_op))
+    wait(dist.all_gather(outs, _value(rank, dtype).cuda(), async_op=async_op))
     for r, out in enumerate(outs):
         assert torch.equal(out.cpu(), _value(r, dtype))
 
@@ -72,7 +67,7 @@ def _allgather_channels_last(rank: int, ws: int) -> None:
 def _allgather_uneven(rank: int, ws: int, async_op: bool) -> None:
     outs = [torch.empty(r + 1, device="cuda") for r in range(ws)]
     inp = _value(rank, torch.float32, rank + 1).cuda()
-    _wait(dist.all_gather(outs, inp, async_op=async_op))
+    wait(dist.all_gather(outs, inp, async_op=async_op))
     for r, out in enumerate(outs):
         assert torch.equal(out.cpu(), _value(r, torch.float32, r + 1))
 
@@ -110,12 +105,12 @@ def _allgather_peer_device_stream_order(rank: int, ws: int, async_op: bool) -> N
         with torch.cuda.device(other):
             torch.cuda._sleep(_SLEEP_CYCLES)
             out.fill_(-1.0)
-        _wait(dist.all_gather([*outs, out], inp, async_op=async_op))
+        wait(dist.all_gather([*outs, out], inp, async_op=async_op))
         torch.cuda.synchronize(other)
         assert torch.equal(out.cpu(), expected)
         out = torch.zeros(_N, device=other)
         torch.cuda._sleep(_SLEEP_CYCLES)
-        _wait(dist.all_gather([*outs, out], inp, async_op=async_op))
+        wait(dist.all_gather([*outs, out], inp, async_op=async_op))
         with torch.cuda.device(other):
             got = out.clone()
         torch.cuda.synchronize(other)
@@ -154,7 +149,7 @@ def _reduce_scatter_single(rank: int, ws: int, dtype: torch.dtype, op: str) -> N
 def _reduce_scatter(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     full = _value(rank, dtype, ws * _N).cuda()
     out = torch.empty(_N, dtype=dtype, device="cuda")
-    _wait(dist.reduce_scatter(out, list(full.chunk(ws)), async_op=async_op))
+    wait(dist.reduce_scatter(out, list(full.chunk(ws)), async_op=async_op))
     expected = _reduced(ws, dtype, "SUM", ws * _N)[rank * _N : (rank + 1) * _N]
     torch.testing.assert_close(out.cpu(), expected)
 

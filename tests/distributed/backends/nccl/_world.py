@@ -15,9 +15,21 @@ import torch.distributed as dist
 
 BACKEND: str = "pynccl"
 
+FLOAT8: tuple[torch.dtype, ...] = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float8_e4m3fnuz,
+    torch.float8_e5m2fnuz,
+)
+
 
 def world_size() -> int:
     return torch.cuda.device_count()
+
+
+def wait(work: dist.Work | None) -> None:
+    if work is not None:
+        work.wait()
 
 
 def held_elsewhere(lock: Any) -> bool:
