@@ -6,7 +6,7 @@
 
 """Distributed subsystems."""
 
-_BACKEND_EXPORTS = frozenset({"NCCLBackend", "NCCLOptions"})
+_BACKEND_EXPORTS = frozenset({"NCCLBackend", "NCCLOptions", "NVLSBackend"})
 
 
 def __getattr__(name: str) -> object:
@@ -17,4 +17,4 @@ def __getattr__(name: str) -> object:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = ["NCCLBackend", "NCCLOptions"]
+__all__ = ["NCCLBackend", "NCCLOptions", "NVLSBackend"]

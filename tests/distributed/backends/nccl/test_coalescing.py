@@ -287,6 +287,8 @@ def _failed_end_fails_pending_futures(rank: int, ws: int) -> None:
 def _per_op_timeout_reaches_the_wait(rank: int, ws: int) -> None:
     pg = dist.new_group(backend=BACKEND)
     backend = dist.get_backend_impl(pg)
+    t = torch.ones(4, device="cuda")
+    backend.allreduce([t], c10d.AllreduceOptions()).wait()
     wait = backend._wait_ready
     timeouts: list[timedelta] = []
 
@@ -295,7 +297,6 @@ def _per_op_timeout_reaches_the_wait(rank: int, ws: int) -> None:
         wait(timeout)
 
     backend._wait_ready = record  # pyrefly: ignore [missing-attribute]
-    t = torch.ones(4, device="cuda")
     opts = c10d.AllreduceOptions()
     opts.timeout = timedelta(seconds=7)
     backend.allreduce([t], opts).wait()
