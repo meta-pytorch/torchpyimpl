@@ -23,6 +23,7 @@ torchpyimpl/distributed/comms/pyccl/
     two_shot.py        two-shot all-reduce kernel
     reduce_scatter.py  reduce-scatter and reduce kernel
     exchange.py        all-gather, all-to-all, broadcast, gather, scatter
+    copy_engine.py     stage and barrier kernels for the copy engine exchanges
     p2p.py             send and receive kernel
     net_p2p.py         send and receive kernel between nodes
     net.py             network kernels: barrier, flush, pipelined and LL all-reduce
@@ -237,6 +238,66 @@ L1 cache. Gather writes only to the root, so its loop has one target.
 The copy unit is 16, 8, 4, 2 or 1 bytes, from the size of a part. A part that is
 not 16-byte aligned on one rank goes through a staging buffer, so that all
 ranks use the same unit.
+
+### Exchange collectives on the copy engine
+
+From 192 MiB (`COPY_ENGINE_MIN_BYTES`, the part size times `world_size`),
+the exchange collectives move the data with the copy engine of the GPU. Each
+rank reads the data from the scratch of its peers (a pull):
+
+1. A stage kernel copies the part of the rank to its own scratch, and then
+   does a barrier. The scratch has two halves, and chunk `c` uses half
+   `c % 2`. A chunk is at most one half (one half divided by `world_size` for
+   all-to-all and scatter).
+2. On a side stream, `cuMemcpyDtoDAsync` copies the chunk of each peer from
+   the scratch of the peer to the output.
+3. On a third stream, a barrier kernel tells the peers that the rank has
+   all of the chunk. The stage of chunk `c + 2` waits for this barrier,
+   because it writes the same half.
+4. A copy kernel with 128 blocks copies the own part to the output at the
+   same time as the copies of the copy engine. With 512 blocks, the kernel
+   took memory bandwidth from the copy engine, and a 256 MiB all-gather took
+   279 us in place of 260 us.
+
+Only kernels write to memory that a peer reads, because a copy of the copy
+engine cannot read the status of the communicator. After a rank stops, its
+stage kernel exits at the start and does not change the scratch. The copies
+of the copy engine write only to the output of the rank. A pull from a peer
+starts only after the stage barrier, and the peer writes the half again only
+after the barrier of step 3. The current stream waits for the two other
+streams at the end, so CUDA graphs and the stream order stay correct.
+
+Smaller chunks made the collective slower. A barrier signal across NVLink
+waited until the copy engine finished its transfer, so the stage of the next
+chunk did not start earlier. A copy of 32 MiB is also less efficient than a
+copy of 128 MiB (669 GB/s and 721 GB/s).
+
+Two GB200 GPUs, bf16, CUDA graphs, time in us. The bytes are the larger
+tensor. NCCL is 2.32.6.
+
+| Op         | Bytes   | SM kernel | Copy engine | NCCL |
+|------------|---------|-----------|-------------|------|
+| all_gather | 16 MiB  | 31        | 42          | 43   |
+| all_gather | 64 MiB  | 89        | 85          | 99   |
+| all_gather | 128 MiB | 149       | 148         | 174  |
+| all_gather | 192 MiB | 236       | 204         | 249  |
+| all_gather | 256 MiB | 298       | 260         | 321  |
+| all_gather | 512 MiB | 592       | 467         | 608  |
+| all_to_all | 64 MiB  | 94        | 103         | 128  |
+| all_to_all | 192 MiB | 258       | 236         | 319  |
+| all_to_all | 256 MiB | 326       | 288         | 416  |
+| gather     | 192 MiB | 221       | 186         | 207  |
+| gather     | 256 MiB | 280       | 235         | 273  |
+| scatter    | 64 MiB  | 85        | 95          | 77   |
+| scatter    | 192 MiB | 242       | 205         | 212  |
+| scatter    | 256 MiB | 306       | 244         | 278  |
+| broadcast  | 128 MiB | 278       | 236         | 216  |
+| broadcast  | 256 MiB | 554       | 404         | 409  |
+
+At 128 MiB, the two ways take almost the same time. From 192 MiB, the copy
+engine is faster for all five collectives. The copy engine has a larger fixed
+cost (about 10 us more at 16 MiB), but it moves the data faster over NVLink.
+The threshold comes from two GPUs. It is not measured with more GPUs.
 
 ### Send and receive
 
@@ -717,6 +778,8 @@ different from NCCL, and the parameters differ by at most 5e-7.
   `all_to_all` on many nodes needs a smaller `p2p_chunk_bytes`.
 - A two-shot with warp specialization, so that the push, the reduce and the copy
   overlap.
+- A copy engine exchange with no stage copy, for tensors in symmetric memory.
+  The peers could then read the input directly.
 - Backend: options (`pg_options`), `split_group` and a receive from any source.
 - A host-side timeout for the setup of a point-to-point link. The setup uses
   the store, and waits until the store timeout if the peer is not there.

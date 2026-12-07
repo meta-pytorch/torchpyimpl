@@ -32,18 +32,26 @@ pytestmark = [pytest.mark.gpu]
 
 _SCRATCH = 256 << 10
 _SAME_ON_ALL_RANKS = ("all_reduce", "all_gather", "broadcast")
+_ENGINES = pytest.mark.parametrize(
+    "copy_engine", [False, True], ids=["sm", "copy_engine"]
+)
 
 
-def _comm(rank: int, size: int, store: dist.Store) -> Communicator:
-    return Communicator(
+def _comm(
+    rank: int, size: int, store: dist.Store, copy_engine: bool = False
+) -> Communicator:
+    comm = Communicator(
         store, rank, size, rank, scratch_bytes=_SCRATCH, timeout=timedelta(seconds=60)
     )
+    if copy_engine:
+        comm._copy_engine_bytes = 0
+    return comm
 
 
 def _family_worker(
-    rank: int, size: int, store: dist.Store, family: str
+    rank: int, size: int, store: dist.Store, family: str, copy_engine: bool = False
 ) -> list[dict[str, Any]]:
-    comm = _comm(rank, size, store)
+    comm = _comm(rank, size, store, copy_engine)
     results = []
     for case in _cases.cases(family, size):
         xs = _cases.inputs(case, size)
@@ -54,9 +62,17 @@ def _family_worker(
     return results
 
 
-@pytest.mark.parametrize("family", list(_cases.FAMILIES))
-def test_matches_the_contract_bit_for_bit(family: str, tmp_path: pathlib.Path) -> None:
-    per_rank = _world.run(_family_worker, _world.world_size(), tmp_path, family)
+@pytest.mark.parametrize(
+    ("family", "copy_engine"),
+    [*((f, False) for f in _cases.FAMILIES), ("exchange", True)],
+    ids=[*_cases.FAMILIES, "exchange-copy_engine"],
+)
+def test_matches_the_contract_bit_for_bit(
+    family: str, copy_engine: bool, tmp_path: pathlib.Path
+) -> None:
+    per_rank = _world.run(
+        _family_worker, _world.world_size(), tmp_path, family, copy_engine
+    )
     for results in zip(*per_rank):
         name = results[0]["case"]
         for rank, r in enumerate(results):
@@ -65,8 +81,10 @@ def test_matches_the_contract_bit_for_bit(family: str, tmp_path: pathlib.Path) -
             assert len({r["digest"] for r in results}) == 1, name
 
 
-def _stress_worker(rank: int, size: int, store: dist.Store, count: int) -> list[Any]:
-    comm = _comm(rank, size, store)
+def _stress_worker(
+    rank: int, size: int, store: dist.Store, count: int, copy_engine: bool
+) -> list[Any]:
+    comm = _comm(rank, size, store, copy_engine)
     rng = random.Random(rank)
     plan = []
     for case in _cases.random_cases(size, count, seed=size):
@@ -81,17 +99,22 @@ def _stress_worker(rank: int, size: int, store: dist.Store, count: int) -> list[
     return [_cases.check(case, rank, size, xs, b)["mismatch"] for case, xs, b in plan]
 
 
+@_ENGINES
 def test_mixed_collectives_back_to_back_with_injected_delays(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, copy_engine: bool
 ) -> None:
-    per_rank = _world.run(_stress_worker, _world.world_size(), tmp_path, 300)
+    per_rank = _world.run(
+        _stress_worker, _world.world_size(), tmp_path, 300, copy_engine
+    )
     for rank, mismatches in enumerate(per_rank):
         bad = [(i, m) for i, m in enumerate(mismatches) if m is not None]
         assert not bad, (rank, bad[:3])
 
 
-def _graph_worker(rank: int, size: int, store: dist.Store, replays: int) -> list[Any]:
-    comm = _comm(rank, size, store)
+def _graph_worker(
+    rank: int, size: int, store: dist.Store, replays: int, copy_engine: bool
+) -> list[Any]:
+    comm = _comm(rank, size, store, copy_engine)
     root = size - 1
     plan = [
         _cases.Case("all_reduce", torch.bfloat16, 70_001, ReduceOp.MAX),
@@ -99,6 +122,8 @@ def _graph_worker(rank: int, size: int, store: dist.Store, replays: int) -> list
         _cases.Case("reduce", torch.float32, 3000, ReduceOp.PREMUL_SUM, root=root),
         _cases.Case("reduce_scatter", torch.float16, 9000, ReduceOp.AVG, offset=1),
         _cases.Case("all_gather", torch.bfloat16, 37),
+        _cases.Case("all_gather", torch.float32, 200_003),
+        _cases.Case("all_gather", torch.bfloat16, 150_001, offset=1),
         _cases.Case("all_to_all", torch.int8, 40_000),
         _cases.Case("broadcast", torch.float32, 5000, root=root),
         _cases.Case("gather", torch.int64, 300, root=root),
@@ -135,8 +160,11 @@ def _graph_worker(rank: int, size: int, store: dist.Store, replays: int) -> list
     return results
 
 
-def test_cuda_graph_capture_and_replay(tmp_path: pathlib.Path) -> None:
-    per_rank = _world.run(_graph_worker, _world.world_size(), tmp_path, 12)
+@_ENGINES
+def test_cuda_graph_capture_and_replay(
+    tmp_path: pathlib.Path, copy_engine: bool
+) -> None:
+    per_rank = _world.run(_graph_worker, _world.world_size(), tmp_path, 12, copy_engine)
     for rank, mismatches in enumerate(per_rank):
         bad = [(i, m) for i, m in enumerate(mismatches) if m is not None]
         assert not bad, (rank, bad[:3])

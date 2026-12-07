@@ -32,6 +32,7 @@ from torchpyimpl.distributed.comms.pyccl.testing.virtual import virtual_world
 SHORT = timedelta(seconds=2)
 LONG = timedelta(seconds=60)
 SCRATCH = 1 << 20
+MANY_LAUNCHES = 1 << 19
 ABORT_AFTER_S = 0.5
 
 
@@ -45,6 +46,9 @@ def _fault(comm: Any, kind: str, n: int) -> None:
         comm.all_reduce(x)
     elif kind == "reduce_scatter":
         comm.reduce_scatter(torch.empty(n // 2, device=comm.device), x)
+    elif kind == "all_gather_copy_engine":
+        comm._copy_engine_bytes = 0
+        comm.all_gather(torch.empty(2 * n, device=comm.device), x)
     else:
         comm.recv(x, 1)
 
@@ -123,6 +127,7 @@ def _missing_peer_worker(
         ("all_reduce", 1024),
         ("all_reduce", 1 << 21),
         ("reduce_scatter", 1 << 16),
+        ("all_gather_copy_engine", 1 << 19),
         ("recv", 4096),
     ],
 )
@@ -247,8 +252,18 @@ def test_abort_stops_a_waiting_network_kernel(tmp_path: pathlib.Path) -> None:
     assert first["healthy"] == 16.0
 
 
+def _collective(comm: Communicator, x: torch.Tensor, kind: str) -> torch.Tensor:
+    if kind == "all_reduce":
+        comm.all_reduce(x)
+        return x
+    comm._copy_engine_bytes = 0
+    out = torch.empty(2 * x.numel(), device=comm.device)
+    comm.all_gather(out, x)
+    return out
+
+
 def _late_peer_worker(
-    rank: int, size: int, store: dist.Store, n: int, delay: bool
+    rank: int, size: int, store: dist.Store, n: int, delay: int, kind: str
 ) -> dict[str, Any]:
     signals = dist.PrefixStore("late", store)
     timeout = SHORT if rank == 0 else timedelta(seconds=8)
@@ -259,38 +274,46 @@ def _late_peer_worker(
     if rank == 0:
         if not delay:
             signals.wait(["ready"], LONG)
-        comm.all_reduce(x)
-        comm.all_reduce(torch.full_like(x, 100.0))
+        _collective(comm, x, kind)
+        _collective(comm, torch.full_like(x, 100.0), kind)
         torch.cuda.synchronize()
         failed = comm.error() is not None
         signals.set("failed", "1")
         signals.wait(["done"], LONG)
         return {"failed": failed}
     if delay:
-        comm._debug_delay = (1, int(3e9))
+        comm._debug_delay = (delay, int(3e9))
     else:
         signals.set("ready", "1")
         signals.wait(["failed"], LONG)
-    comm.all_reduce(x)
+    result = _collective(comm, x, kind)
     torch.cuda.synchronize()
     error = comm.error()
     signals.set("done", "1")
-    return {"error": "" if error is None else str(error), "value": x.tolist()}
+    return {"error": "" if error is None else str(error), "value": result.tolist()}
 
 
 @pytest.mark.multi_gpu
-@pytest.mark.parametrize("n", [1024, 1 << 16])
-@pytest.mark.parametrize("delay", [False, True])
+@pytest.mark.parametrize("n", [1024, 1 << 16, MANY_LAUNCHES])
+@pytest.mark.parametrize(
+    ("kind", "delay"),
+    [
+        ("all_reduce", 0),
+        ("all_reduce", 1),
+        ("all_gather_copy_engine", 0),
+        ("all_gather_copy_engine", 1),
+        ("all_gather_copy_engine", 2),
+    ],
+)
 def test_a_healthy_peer_never_gets_wrong_data_after_an_abort(
-    tmp_path: pathlib.Path, n: int, delay: bool
+    tmp_path: pathlib.Path, n: int, delay: int, kind: str
 ) -> None:
-    first, second = _world.run(_late_peer_worker, 2, tmp_path, n, delay)
+    first, second = _world.run(_late_peer_worker, 2, tmp_path, n, delay, kind)
+    want = [3.0] * n if kind == "all_reduce" else [1.0] * n + [2.0] * n
     assert first["failed"]
-    if delay:
+    if delay and n < MANY_LAUNCHES:
         assert second["error"] == "", second["error"]
-    assert second["error"] or all(v == 3.0 for v in second["value"]), second["value"][
-        :8
-    ]
+    assert second["error"] or second["value"] == want, second["value"][:8]
 
 
 def _net_late_peer_worker(
