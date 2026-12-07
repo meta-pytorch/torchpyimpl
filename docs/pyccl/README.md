@@ -24,7 +24,8 @@ torchpyimpl/distributed/comms/pyccl/
     reduce_scatter.py  reduce-scatter and reduce kernel
     exchange.py        all-gather, all-to-all, broadcast, gather, scatter
     p2p.py             send and receive kernel
-    net.py             network kernels: exchange, reduce, pipelined and LL all-reduce
+    net.py             network kernels: barrier, pipelined and LL all-reduce
+    net_pipeline.py    pipelined network reduce-scatter and all-gather
   device/
     sync.py            flags, block barrier, point-to-point flags, deadlines
     mlx5.py            mlx5 work requests, doorbells and completions from the GPU
@@ -344,8 +345,13 @@ The setting `net_lag` (L) lets the reduce of a window start L windows after its
 reduce-scatter. Each area has 2L + 2 slots. The receive completions on a queue
 pair come in the order of the peer's writes. Thus a completion tells a rank
 that the peer is done with an earlier slot, and the kernel needs no other
-signals. The defaults are 4 MiB windows and a lag of 2. The test host pair has
+signals. The defaults are 4 MiB windows and a lag of 4. The test host pair has
 a one-way latency of about 30 us, and these values keep the two NICs busy.
+With 2 nodes, the buffer of each rail is 143 MiB (87 MiB with a lag of 2).
+
+The copy and reduce loops load 4 vectors before they store. Each CTA does the
+memory work of one queue pair, and with one load in flight a CTA moved only
+about 30 GB/s.
 
 Each level rounds one time: a node reduces in local rank order, then the nodes
 reduce in node order. `testing.contract_levels` is the oracle for this rule.
@@ -353,13 +359,27 @@ The results are the same on all ranks.
 
 ### Other collectives between nodes
 
-- `all_gather`, `reduce_scatter`, `broadcast` and `barrier` use the exchange
-  kernel on the rail and the `Communicator` inside the node.
+- `all_gather`, `reduce_scatter` and `broadcast` use the pipelined kernels in
+  `algorithms/net_pipeline.py` on the rail, and the `Communicator` inside the
+  node. `barrier` sends one zero-length write with immediate on each queue pair.
 - `reduce` is an `all_reduce`. A rank that is not the root uses a copy, so its
   tensor does not change.
 - `gather` is an `all_gather`, and `scatter` is a `broadcast` of all the parts.
   These send more data than necessary.
 - `all_to_all` and `batch_p2p` between nodes raise `NotImplementedError`.
+
+The pipelined reduce-scatter and all-gather have the same windows, lag and
+slots as the all-reduce, but no second phase. Thus they send a credit (a
+zero-length write with immediate) after they use a window, and a rank writes a
+slot again only after the credit for its last use. Both kernels end only after
+they receive the last credits. Thus the next kernel cannot write into a slot
+that a peer still reads. They use the send and receive areas of the
+reduce-scatter phase, not the all-gather area, because a peer can still copy
+from its all-gather area after the all-reduce kernel of this rank ends.
+
+The exchange kernel that these collectives used before had no credits. A rank
+could write the next chunk into a peer area while the peer still reduced the
+previous chunk. A full test run found this race one time.
 
 ### Settings
 
@@ -384,21 +404,35 @@ pyccl reads the NCCL names from the environment and then from
   all ranks have the same result.
 - `tools/pyccl/multinode_training.py` trains a model with DDP and with FSDP2 on
   pyccl and on NCCL, with torchrun on more than one host.
-- `benchmarks/comms/pyccl/bench_multinode.py` compares the all-reduce time with
-  NCCL.
+- `benchmarks/comms/pyccl/bench_multinode.py` compares the time of
+  `all_reduce`, `reduce_scatter` and `all_gather` (`--op`) with NCCL.
 
 Measured between 2 hosts with GB200 (bf16, CUDA graphs, time in us):
 
+All-reduce:
+
 | Bytes | 1x1 pyccl | 1x1 NCCL | 2x2 pyccl | 2x2 NCCL |
 |---|---|---|---|---|
-| 4 KiB | 44 | 98 | 67 | 137 |
-| 1 MiB | 117 | 285 | 152 | 190 |
-| 16 MiB | 279 | 317 | 247 | 300 |
-| 64 MiB | 803 | 1113 | 677 | 718 |
-| 256 MiB | 2870 | 3450 | 2397 | 2261 |
+| 4 KiB | 45 | 100 | 68 | 137 |
+| 1 MiB | 117 | 288 | 152 | 189 |
+| 16 MiB | 236 | 327 | 246 | 299 |
+| 64 MiB | 757 | 980 | 655 | 701 |
+| 256 MiB | 2825 | 3401 | 2425 | 2228 |
+
+Reduce-scatter and all-gather (the bytes are the larger tensor):
+
+| Bytes | RS 1x1 pyccl | NCCL | RS 2x2 pyccl | NCCL | AG 1x1 pyccl | NCCL | AG 2x2 pyccl | NCCL |
+|---|---|---|---|---|---|---|---|---|
+| 4 KiB | 75 | 65 | 92 | 96 | 75 | 66 | 92 | 99 |
+| 1 MiB | 93 | 162 | 115 | 134 | 94 | 164 | 114 | 135 |
+| 16 MiB | 179 | 195 | 191 | 249 | 192 | 269 | 184 | 248 |
+| 64 MiB | 447 | 610 | 504 | 419 | 472 | 831 | 417 | 414 |
+| 256 MiB | 1560 | 2112 | 1792 | 1207 | 1629 | 3056 | 1464 | 1309 |
 
 With 2 GPUs on each host, the local steps and the network step do not overlap
-yet.
+yet, so large 2x2 calls are slower than NCCL. The final credits cost about
+30 us, so a small reduce-scatter or all-gather is slower than with the old
+exchange kernel (44 us at 4 KiB).
 
 ## The c10d backend
 

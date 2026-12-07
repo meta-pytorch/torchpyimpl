@@ -20,6 +20,7 @@ import torch.distributed as dist
 
 from torchpyimpl.distributed.comms.pyccl._multinode import (
     DEFAULT_NET_CHUNK_BYTES,
+    DEFAULT_NET_LAG,
     MultiNodeCommunicator,
 )
 
@@ -63,13 +64,48 @@ def _graph_us(op: Callable[[], None], iters: int) -> float:
     return start.elapsed_time(end) * 1000 / iters
 
 
-def _busbw(nbytes: int, us: float, size: int) -> float:
-    return nbytes / us / 1e3 * 2 * (size - 1) / size
+def _busbw(op: str, nbytes: int, us: float, size: int) -> float:
+    share = (size - 1) / size
+    factor = {
+        "all_reduce": 2 * share,
+        "reduce_scatter": share,
+        "all_gather": share * size,
+    }
+    return nbytes / us / 1e3 * factor.get(op, 1.0)
+
+
+def _ops(
+    op: str, comm: MultiNodeCommunicator, nbytes: int, dtype: torch.dtype
+) -> tuple[Callable[[], None], Callable[[], None]]:
+    size = comm.world_size
+    n = nbytes // dtype.itemsize
+    x = torch.randn(n, device=comm.device).to(dtype)
+    y = x.clone()
+    if op == "all_reduce":
+        return lambda: comm.all_reduce(x), lambda: dist.all_reduce(y)
+    if op == "reduce_scatter":
+        shard = torch.empty(n // size, dtype=dtype, device=comm.device)
+        ref_shard = torch.empty_like(shard)
+        return (
+            lambda: comm.reduce_scatter(shard, x),
+            lambda: dist.reduce_scatter_tensor(ref_shard, y),
+        )
+    part = x[: n // size]
+    out = torch.empty_like(x)
+    return (
+        lambda: comm.all_gather(out, part),
+        lambda: dist.all_gather_into_tensor(out, part),
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="pyccl multi-node all_reduce against NCCL (run with torchrun)"
+        description="pyccl multi-node collectives against NCCL (run with torchrun)"
+    )
+    parser.add_argument(
+        "--op",
+        choices=["all_reduce", "reduce_scatter", "all_gather"],
+        default="all_reduce",
     )
     parser.add_argument("--dtype", choices=list(_DTYPES), default="bf16")
     parser.add_argument("--min-bytes", type=int, default=4 << 10)
@@ -79,6 +115,7 @@ def main() -> None:
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--gpu-nodes", action="store_true")
     parser.add_argument("--net-chunk-bytes", type=int, default=DEFAULT_NET_CHUNK_BYTES)
+    parser.add_argument("--net-lag", type=int, default=DEFAULT_NET_LAG)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     size = int(os.environ["WORLD_SIZE"])
@@ -100,6 +137,7 @@ def main() -> None:
         local_rank,
         node=f"gpu{rank}" if args.gpu_nodes else None,
         net_chunk_bytes=args.net_chunk_bytes,
+        net_lag=args.net_lag,
         timeout=timedelta(seconds=60),
     )
     dtype = _DTYPES[args.dtype]
@@ -110,18 +148,11 @@ def main() -> None:
         print(f"{comm}\n{head}", flush=True)
     nbytes = args.min_bytes
     while nbytes <= args.max_bytes:
-        x = torch.randn(nbytes // dtype.itemsize, device=device).to(dtype)
-        y = x.clone()
-
-        def ours(t: torch.Tensor = x) -> None:
-            comm.all_reduce(t)
-
-        def nccl(t: torch.Tensor = y) -> None:
-            dist.all_reduce(t)
-
+        ours, nccl = _ops(args.op, comm, nbytes, dtype)
         a = _eager_us(ours, args.iters, args.warmup)
         b = _eager_us(nccl, args.iters, args.warmup)
-        row = f"{nbytes:>11} {a:>10.1f} {b:>10.1f} {_busbw(nbytes, a, size):>10.1f} {_busbw(nbytes, b, size):>10.1f}"
+        bw_a, bw_b = (_busbw(args.op, nbytes, t, size) for t in (a, b))
+        row = f"{nbytes:>11} {a:>10.1f} {b:>10.1f} {bw_a:>10.1f} {bw_b:>10.1f}"
         if args.graph:
             ga = _graph_us(ours, args.iters)
             gb = _graph_us(nccl, args.iters)

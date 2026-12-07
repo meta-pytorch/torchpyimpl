@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import importlib.util
+import random
 import struct
 from datetime import timedelta
 from typing import Any, TYPE_CHECKING
@@ -396,3 +397,64 @@ def test_net_reduce_scatter_matches_contract(tmp_path: pathlib.Path) -> None:
     ranks = _world.run(_reduce_scatter_cases, 2, tmp_path)
     for case in zip(*ranks):
         assert all(c["equal"] and c["guards"] for c in case), case
+
+
+def _mixed_cases(rank: int, size: int, store: dist.Store, lag: int) -> list[str]:
+    comm = _comm(rank, size, store, lag)
+    gen = random.Random(lag)
+    plan = []
+    for i in range(30):
+        kind = gen.choice(
+            [
+                "all_reduce",
+                "all_gather",
+                "reduce_scatter",
+                "broadcast",
+                "barrier",
+            ]
+        )
+        n = gen.choice([1, 4097, 300_001, 3 << 20])
+        plan.append((kind, n, i))
+    checks = []
+    for kind, n, i in plan:
+        if kind == "barrier":
+            comm.barrier()
+            continue
+        dtype = torch.float32
+        if kind == "reduce_scatter":
+            inputs = [_input(r + i, size * n, dtype, ReduceOp.SUM) for r in range(size)]
+            out = torch.zeros(n, device=comm.device)
+            comm.reduce_scatter(out, inputs[rank].to(comm.device))
+            parts = [x.view(size, n)[rank] for x in inputs]
+            want = T.contract(parts)
+        elif kind == "all_gather":
+            inputs = [_input(r + i, n, dtype, ReduceOp.SUM) for r in range(size)]
+            out = torch.zeros(size * n, device=comm.device)
+            comm.all_gather(out, inputs[rank].to(comm.device))
+            want = torch.cat(inputs)
+        elif kind == "broadcast":
+            inputs = [_input(r + i, n, dtype, ReduceOp.SUM) for r in range(size)]
+            out = inputs[rank].to(comm.device)
+            comm.broadcast(out, i % size)
+            want = inputs[i % size]
+        else:
+            inputs = [_input(r + i, n, dtype, ReduceOp.SUM) for r in range(size)]
+            out = inputs[rank].to(comm.device)
+            comm.all_reduce(out)
+            want = T.contract(inputs)
+        checks.append((f"{kind} n={n} step={i}", out, want))
+    torch.cuda.synchronize()
+    bad = [
+        name
+        for name, out, want in checks
+        if T.first_bitwise_mismatch(out.cpu(), want) is not None
+    ]
+    comm.close()
+    return bad
+
+
+@needs_net
+@pytest.mark.parametrize("lag", [0, DEFAULT_NET_LAG])
+def test_net_mixed_collectives_back_to_back(tmp_path: pathlib.Path, lag: int) -> None:
+    ranks = _world.run(_mixed_cases, 2, tmp_path, lag)
+    assert ranks == [[], []], ranks
