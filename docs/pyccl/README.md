@@ -13,6 +13,7 @@ This page is for maintainers. It gives the design and the reasons for it.
 torchpyimpl/distributed/comms/pyccl/
   __init__.py          Communicator
   _communicator.py     setup, kernel loading, chunks, host launch path
+  _multinode.py        MultiNodeCommunicator: node groups, levels, network calls
   _ops.py              ReduceOp and the accumulation dtypes
   _streams.py          the order of calls across streams
   _jit.py              compile a kernel with TVM-FFI and load it
@@ -23,8 +24,16 @@ torchpyimpl/distributed/comms/pyccl/
     reduce_scatter.py  reduce-scatter and reduce kernel
     exchange.py        all-gather, all-to-all, broadcast, gather, scatter
     p2p.py             send and receive kernel
+    net.py             network kernels: exchange, reduce, pipelined and LL all-reduce
   device/
     sync.py            flags, block barrier, point-to-point flags, deadlines
+    mlx5.py            mlx5 work requests, doorbells and completions from the GPU
+  net/
+    _nic.py            settings, RDMA device selection, GIDs
+    _memory.py         the registered device buffer, host maps, doorbell pages
+    _queues.py         queue validation and the GPU view of the queues
+    _transport.py      queue pairs to the peer nodes on one rail
+    _fields.py         the field indices of the GPU queue table
   testing/             the numerics oracle, the input patterns, virtual ranks
 ```
 
@@ -269,6 +278,128 @@ A call costs about 5 us of host time. These decisions keep it low:
   when the stream changes, on the previous stream. A capture has its own state.
 - The launch uses pointers, not tensor views.
 
+## Between nodes
+
+`MultiNodeCommunicator` (`_multinode.py`) has the same methods as
+`Communicator`. On one node, it sends each call to a `Communicator`. On more
+than one node, it uses two levels:
+
+- Inside a node, it uses a `Communicator` on NVLink.
+- Between nodes, it uses one RDMA transport for each rail. A rail is the set of
+  ranks with the same local index.
+
+The ranks find their node from the host name. The variable `PYCCL_NODE` sets a
+different node name. The tests use it to make each GPU a node on one host. The
+nodes are in the order of their smallest rank, and all nodes must have the same
+number of ranks.
+
+### The transport
+
+`net/_transport.py` opens the RDMA devices near the GPU and creates RC queue
+pairs to each peer node with the rdma4py verbs bindings. Setup is on the host.
+After setup, only the GPU uses the queues:
+
+- The mlx5 send, receive and completion queues are in host memory. They are
+  mapped into the GPU with `cuMemHostRegister`.
+- The doorbell register is mapped into the GPU with `cuMemHostRegister` and
+  `CU_MEMHOSTREGISTER_IOMEMORY`. The GPU rings the doorbell. No CPU thread
+  is in the data path.
+- One device buffer holds all the network areas. It comes from the CUDA VMM
+  API and is registered with dma-buf, so the allocator settings have no
+  effect on it.
+
+The kernels in `algorithms/net.py` write the work requests, ring the doorbell
+and poll the completions (`device/mlx5.py`). A zero-length write has no data
+segment, because mlx5 reads a byte count of 0 as 2 GiB.
+
+Two rules come from the hardware:
+
+- Do not use the order of RDMA writes. The network can put a write in memory
+  before an earlier write, so a flag write after the data is not a signal.
+  pyccl uses two safe signals. An LL word holds 4 bytes of data and a 4-byte
+  call number in one 8-byte write. An RDMA write with immediate makes a
+  receive completion after all the data of the write is in memory.
+- Register the buffer with `IBV_ACCESS_RELAXED_ORDERING`. Without it, on GB200
+  the NIC writes into GPU memory wait for each other. The RoCE receive buffer
+  is small and has no flow control, so it overflows and drops packets. A lost
+  last packet causes a retransmit timeout of some milliseconds. The counter
+  `rx_prio0_buf_discard` (`ethtool -S`) shows the drops.
+
+### All-reduce between nodes
+
+An all-reduce on more than one node has three steps:
+
+1. A reduce-scatter inside the node. The local op is `SUM` for `AVG` and
+   `PREMUL_SUM`.
+2. An all-reduce on the rail, between the nodes.
+3. An all-gather inside the node.
+
+The rail all-reduce uses an LL kernel for 256 KiB or less. Above that, it uses
+one pipelined kernel. Each CTA owns one queue pair to each peer node. For its
+part of each window, the CTA copies the data into the send area, does the
+reduce-scatter, reduces, and does the all-gather. Each transfer ends with an
+RDMA write with immediate.
+
+The setting `net_lag` (L) lets the reduce of a window start L windows after its
+reduce-scatter. Each area has 2L + 2 slots. The receive completions on a queue
+pair come in the order of the peer's writes. Thus a completion tells a rank
+that the peer is done with an earlier slot, and the kernel needs no other
+signals. The defaults are 4 MiB windows and a lag of 2. The test host pair has
+a one-way latency of about 30 us, and these values keep the two NICs busy.
+
+Each level rounds one time: a node reduces in local rank order, then the nodes
+reduce in node order. `testing.contract_levels` is the oracle for this rule.
+The results are the same on all ranks.
+
+### Other collectives between nodes
+
+- `all_gather`, `reduce_scatter`, `broadcast` and `barrier` use the exchange
+  kernel on the rail and the `Communicator` inside the node.
+- `reduce` is an `all_reduce`. A rank that is not the root uses a copy, so its
+  tensor does not change.
+- `gather` is an `all_gather`, and `scatter` is a `broadcast` of all the parts.
+  These send more data than necessary.
+- `all_to_all` and `batch_p2p` between nodes raise `NotImplementedError`.
+
+### Settings
+
+| Setting | Use |
+|---|---|
+| `PYCCL_NODE` | The node name. The default is the host name. |
+| `PYCCL_NET_DEVICES`, then `NCCL_IB_HCA` | The RDMA devices to use or not use. |
+| `PYCCL_NET_TC`, then `NCCL_IB_TC` | The traffic class of the queue pairs. |
+| `PYCCL_NET_GID_INDEX`, then `NCCL_IB_GID_INDEX` | The GID index. The default is the RoCE v2 GID that is not link-local. |
+| `PYCCL_NET_QPS_PER_NIC` | The queue pairs for each NIC and peer node. |
+| `net_chunk_bytes`, `net_lag`, `ll_bytes` | Arguments of `MultiNodeCommunicator`. |
+
+pyccl reads the NCCL names from the environment and then from
+`/etc/nccl.conf`.
+
+### Tests between nodes
+
+- `test_multinode.py` runs the network path on one host, with each GPU as a
+  node.
+- `tools/pyccl/multinode_check.py` runs with torchrun on more than one host.
+  It compares each collective with `testing.contract_levels` and checks that
+  all ranks have the same result.
+- `tools/pyccl/multinode_training.py` trains a model with DDP and with FSDP2 on
+  pyccl and on NCCL, with torchrun on more than one host.
+- `benchmarks/comms/pyccl/bench_multinode.py` compares the all-reduce time with
+  NCCL.
+
+Measured between 2 hosts with GB200 (bf16, CUDA graphs, time in us):
+
+| Bytes | 1x1 pyccl | 1x1 NCCL | 2x2 pyccl | 2x2 NCCL |
+|---|---|---|---|---|
+| 4 KiB | 44 | 98 | 67 | 137 |
+| 1 MiB | 117 | 285 | 152 | 190 |
+| 16 MiB | 279 | 317 | 247 | 300 |
+| 64 MiB | 803 | 1113 | 677 | 718 |
+| 256 MiB | 2870 | 3450 | 2397 | 2261 |
+
+With 2 GPUs on each host, the local steps and the network step do not overlap
+yet.
+
 ## The c10d backend
 
 `torchpyimpl/distributed/backends/pyccl` is a c10d backend with the name
@@ -280,8 +411,8 @@ torch.cuda.set_device(local_rank)
 dist.init_process_group("pyccl", device_id=torch.device("cuda", local_rank))
 ```
 
-Each process group gets its own `Communicator`. The backend maps the c10d
-calls to the communicator:
+Each process group gets its own `MultiNodeCommunicator`. On one node, it is a
+`Communicator`. The backend maps the c10d calls to the communicator:
 
 | c10d call | pyccl |
 |---|---|
@@ -305,13 +436,17 @@ calls to the communicator:
   the older names.
 
 The tests compare each c10d call with the numerics contract, and train a small
-model with DDP and with FSDP2 on pyccl and on NCCL. After eight AdamW steps, the
-parameters are equal bit for bit.
+model with DDP and with FSDP2 on pyccl and on NCCL. They run on one node and on
+two nodes (each GPU as a node). After eight AdamW steps, the parameters are
+equal bit for bit. Between 2 hosts with 2 GPUs each, the order of the sums is
+different from NCCL, and the parameters differ by at most 5e-7.
 
 ## Not yet in pyccl
 
 - All-to-all with parts of different sizes.
-- RDMA between nodes.
+- Between nodes: `all_to_all`, `batch_p2p`, a `gather` and a `scatter` that
+  send only the necessary data, and an overlap of the local steps with the
+  network step.
 - A two-shot with warp specialization, so that the push, the reduce and the copy
   overlap.
 - Backend: options (`pg_options`), `split_group`, a receive from any source,

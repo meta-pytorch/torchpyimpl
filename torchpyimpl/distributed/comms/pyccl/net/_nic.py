@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -115,6 +116,14 @@ def list_nics(ib: Any) -> list[Nic]:
             )
         )
     return nics
+
+
+def available() -> bool:
+    try:
+        ib = importlib.import_module("ibverbs")
+    except ImportError:
+        return False
+    return bool(list_nics(ib))
 
 
 def select_nics(nics: list[Nic], device: int, config: NetConfig) -> list[Nic]:

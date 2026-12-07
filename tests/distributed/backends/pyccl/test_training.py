@@ -83,8 +83,9 @@ def _ddp_worker(rank: int, size: int) -> None:
     )
 
 
-def test_ddp_training_matches_nccl_bit_for_bit() -> None:
-    _world.spawn(_ddp_worker)
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_ddp_training_matches_nccl_bit_for_bit(nodes: int) -> None:
+    _world.spawn(_ddp_worker, nodes=nodes)
 
 
 @_world.pyccl_worker
@@ -104,5 +105,6 @@ def _fsdp_worker(rank: int, size: int) -> None:
     _assert_trained_and_equal(base, ours.named_parameters(), ref.parameters())
 
 
-def test_fsdp2_training_matches_nccl_bit_for_bit() -> None:
-    _world.spawn(_fsdp_worker)
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_fsdp2_training_matches_nccl_bit_for_bit(nodes: int) -> None:
+    _world.spawn(_fsdp_worker, nodes=nodes)

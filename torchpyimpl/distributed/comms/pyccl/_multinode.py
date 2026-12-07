@@ -6,13 +6,14 @@
 
 from __future__ import annotations
 
+import os
 import socket
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from datetime import timedelta
 
 import torch
@@ -116,7 +117,11 @@ class MultiNodeCommunicator:
         self.device = torch.device("cuda", index)
         self._index = index
         self.topology = discover(
-            store, f"{name}/topology", rank, world_size, node or socket.gethostname()
+            store,
+            f"{name}/topology",
+            rank,
+            world_size,
+            node or os.environ.get("PYCCL_NODE") or socket.gethostname(),
         )
         topo = self.topology
         self.nodes = len(topo.nodes)
@@ -127,7 +132,7 @@ class MultiNodeCommunicator:
         self._order = StreamOrder(index)
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self.local: Communicator | None = None
-        if self.local_size > 1:
+        if self.local_size > 1 or self.nodes == 1:
             self.local = Communicator(
                 dist.PrefixStore(f"{name}/local{topo.node}", store),
                 topo.local_rank,
@@ -223,10 +228,7 @@ class MultiNodeCommunicator:
 
     def broadcast(self, tensor: torch.Tensor, root: int) -> None:
         self._check("broadcast", tensor)
-        if not 0 <= root < self.world_size:
-            raise ValueError(
-                f"broadcast: rank {root} is not in a world of {self.world_size}"
-            )
+        self._check_root("broadcast", root)
         if not tensor.numel():
             return
         topo = self.topology
@@ -238,12 +240,85 @@ class MultiNodeCommunicator:
             if self.local is not None:
                 self.local.broadcast(tensor, root_local)
 
+    def reduce(
+        self,
+        tensor: torch.Tensor,
+        root: int,
+        op: ReduceOp = ReduceOp.SUM,
+        *,
+        factor: float | None = None,
+    ) -> None:
+        if self.nodes == 1:
+            self._local().reduce(tensor, root, op, factor=factor)
+            return
+        self._check_root("reduce", root)
+        work = tensor if self.rank == root else tensor.clone()
+        self.all_reduce(work, op, factor=factor)
+
+    def gather(
+        self, output: torch.Tensor | None, input: torch.Tensor, root: int
+    ) -> None:
+        if self.nodes == 1:
+            self._local().gather(output, input, root)
+            return
+        self._check_root("gather", root)
+        if self.rank != root:
+            output = None
+        elif output is None:
+            raise ValueError("gather: the root needs an output tensor")
+        if output is None:
+            output = torch.empty(
+                self.world_size * input.numel(), dtype=input.dtype, device=self.device
+            )
+        self.all_gather(output, input)
+
+    def scatter(
+        self, output: torch.Tensor, input: torch.Tensor | None, root: int
+    ) -> None:
+        if self.nodes == 1:
+            self._local().scatter(output, input, root)
+            return
+        self._check_root("scatter", root)
+        n = output.numel()
+        if self.rank != root:
+            input = None
+        elif input is None:
+            raise ValueError("scatter: the root needs an input tensor")
+        if input is None:
+            input = torch.empty(
+                self.world_size * n, dtype=output.dtype, device=self.device
+            )
+        else:
+            self._check("scatter", input)
+            self._check_sizes("scatter", input, output)
+            input = input.clone()
+        self.broadcast(input, root)
+        output.view(-1).copy_(input.view(-1)[self.rank * n : (self.rank + 1) * n])
+
+    def all_to_all(self, output: torch.Tensor, input: torch.Tensor) -> None:
+        self._one_node("all_to_all").all_to_all(output, input)
+
+    def send(self, tensor: torch.Tensor, peer: int) -> None:
+        self.batch_p2p([(tensor, peer)], [])
+
+    def recv(self, tensor: torch.Tensor, peer: int) -> None:
+        self.batch_p2p([], [(tensor, peer)])
+
+    def batch_p2p(
+        self,
+        sends: Sequence[tuple[torch.Tensor, int]],
+        recvs: Sequence[tuple[torch.Tensor, int]],
+    ) -> None:
+        self._one_node("batch_p2p").batch_p2p(sends, recvs)
+
     def barrier(self) -> None:
+        if self.nodes == 1:
+            self._local().barrier()
+            return
         if self.local is not None:
             self.local.barrier()
-        if self.nodes > 1:
-            with torch.cuda.device(self._index):
-                self._exchange(net.Phase.ALL_GATHER, 0, self._stream())
+        with torch.cuda.device(self._index):
+            self._exchange(net.Phase.ALL_GATHER, 0, self._stream())
         if self.local is not None:
             self.local.barrier()
 
@@ -439,6 +514,20 @@ class MultiNodeCommunicator:
             kernel = fn(*key, self._index)
             self._loaded[(fn, *key)] = kernel
         return kernel
+
+    def _one_node(self, name: str) -> Communicator:
+        if self.nodes > 1:
+            raise NotImplementedError(
+                f"pyccl: {name} between nodes is not available. Use NCCL for this "
+                f"operation."
+            )
+        return self._local()
+
+    def _check_root(self, name: str, root: int) -> None:
+        if not 0 <= root < self.world_size:
+            raise ValueError(
+                f"{name}: rank {root} is not in a world of {self.world_size}"
+            )
 
     def _local(self) -> Communicator:
         if self.local is None:
