@@ -7,6 +7,10 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
+import os
+import sys
+import threading
 from typing import TYPE_CHECKING
 
 import torch
@@ -39,6 +43,41 @@ if TYPE_CHECKING:
 
 
 BACKEND_NAME: str = "pyccl"
+ERROR_HANDLING_ENV: str = "PYCCL_ASYNC_ERROR_HANDLING"
+WATCHDOG_INTERVAL_S: float = 0.1
+logger: logging.Logger = logging.getLogger(__name__)
+
+
+class _Watchdog:
+    def __init__(self, comm: MultiNodeCommunicator, *, teardown: bool) -> None:
+        self._comm = comm
+        self._teardown = teardown
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="pyccl-watchdog", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not threading.current_thread():
+            self._thread.join()
+
+    def _run(self) -> None:
+        while not self._stop.wait(WATCHDOG_INTERVAL_S):
+            error = self._comm.error()
+            if error is None or not error.code:
+                continue
+            logger.error("%s", error)
+            if self._teardown:
+                logger.error(
+                    "pyccl: the watchdog stops the process. Set %s=0 to keep the "
+                    "process and get the error from the next call",
+                    ERROR_HANDLING_ENV,
+                )
+                sys.stderr.flush()
+                os.abort()
+            return
 
 
 @dataclasses.dataclass
@@ -60,6 +99,7 @@ class PycclBackend(BackendBase):
         timeout: timedelta,
         name: str = BACKEND_NAME,
         scratch_bytes: int = DEFAULT_SCRATCH_BYTES,
+        teardown: bool = True,
     ) -> None:
         super().__init__(rank, size)
         self._device = device
@@ -74,6 +114,7 @@ class PycclBackend(BackendBase):
         )
         self._stream = torch.cuda.Stream(device=device)
         self._window: _Window | None = None
+        self._watchdog = _Watchdog(self._comm, teardown=teardown)
 
     def __repr__(self) -> str:
         return f"PycclBackend(rank={self.rank()}, size={self.size()}, device={self._device})"
@@ -82,7 +123,12 @@ class PycclBackend(BackendBase):
         return BACKEND_NAME
 
     def shutdown(self) -> None:
+        self._watchdog.stop()
         self._comm.close()
+
+    def abort(self) -> None:
+        self._watchdog.stop()
+        self._comm.abort()
 
     @property
     def device(self) -> torch.device:
@@ -519,6 +565,7 @@ def _create_backend(
         resolve_device(dist_opts),
         timeout=dist_opts.timeout,
         name=f"pyccl/{dist_opts.group_id}",
+        teardown=os.environ.get(ERROR_HANDLING_ENV, "1") != "0",
     )
 
 

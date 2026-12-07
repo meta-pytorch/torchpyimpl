@@ -14,6 +14,7 @@ from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op, T
 
+from torchpyimpl.distributed.comms.pyccl.device import status as S
 from torchpyimpl.distributed.comms.pyccl.device.sync import GMEM
 from torchpyimpl.distributed.comms.pyccl.net import _fields as F
 
@@ -162,19 +163,6 @@ def field(table: Int64, row: Any, name: cutlass.Constexpr[int]) -> Int64:
 
 
 @cute.jit
-def fail(
-    err: Int64, code: cutlass.Constexpr[int], row: Any, a: Int64, b: Int64
-) -> None:
-    st_relaxed_sys_u64(err + Int64(8 * F.ERR_ROW), Int64(row))
-    st_relaxed_sys_u64(err + Int64(8 * F.ERR_A), a)
-    st_relaxed_sys_u64(err + Int64(8 * F.ERR_B), b)
-    cute.arch.fence_acq_rel_sys()
-    st_relaxed_sys_u64(err + Int64(8 * F.ERR_CODE), Int64(code))
-    cute.arch.fence_acq_rel_sys()
-    llvm.intr_trap()
-
-
-@cute.jit
 def _ctrl(
     wqe: Int64,
     index: Int64,
@@ -233,27 +221,35 @@ def poll(
     cq_log: Int64,
     cq_dbrec: Int64,
     ci: Int64,
-    row: Any,
     deadline: Int64,
-    err: Int64,
+    status: Int64,
     bounded: cutlass.Constexpr[bool],
 ) -> Int64:
     cqe = cq + ((ci & cq_mask) << Int64(6))
     owner = (ci >> cq_log) & Int64(1)
     tail = ld_relaxed_sys_u64(cqe + Int64(56))
     op_own = (tail >> Int64(56)) & Int64(0xFF)
+    spins = Int32(0)
     while ((op_own >> Int64(4)) == Int64(CQE_INVALID)) or (
         (op_own & Int64(1)) != owner
     ):
-        if cutlass.const_expr(bounded):
-            if cute.arch.globaltimer() > deadline:
-                fail(err, F.ERR_CQ_TIMEOUT, row, ci, tail)
         tail = ld_relaxed_sys_u64(cqe + Int64(56))
         op_own = (tail >> Int64(56)) & Int64(0xFF)
-    opcode = op_own >> Int64(4)
-    if opcode == Int64(CQE_REQ_ERR) or opcode == Int64(CQE_RESP_ERR):
-        fail(err, F.ERR_CQE, row, opcode, ld_relaxed_sys_u64(cqe + Int64(48)))
-    st_relaxed_sys_u32(cq_dbrec, bswap32(Int32((ci + Int64(1)) & Int64(0xFFFFFF))))
+        spins = spins + Int32(1)
+        if S.check(
+            status, spins, deadline, S.CQ_TIMEOUT, cq, ci, tail, bounded
+        ) != Int64(0):
+            tail = Int64(S.STOPPED)
+            op_own = owner
+    if tail != Int64(S.STOPPED):
+        opcode = op_own >> Int64(4)
+        if opcode == Int64(CQE_REQ_ERR) or opcode == Int64(CQE_RESP_ERR):
+            S.fail(status, S.CQE_ERROR, cq, opcode, ld_relaxed_sys_u64(cqe + Int64(48)))
+            tail = Int64(S.STOPPED)
+        else:
+            st_relaxed_sys_u32(
+                cq_dbrec, bswap32(Int32((ci + Int64(1)) & Int64(0xFFFFFF)))
+            )
     return tail
 
 

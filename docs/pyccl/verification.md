@@ -159,9 +159,31 @@ before the capture. A test checks that pyccl gives a clear error in that case.
 
 ## Failures
 
-Each spin has a deadline. If a peer does not arrive before the timeout, the
-kernel stops with a trap and CUDA reports an error. The test leaves out one
-rank and checks that the other rank gets the error.
+Each spin has a deadline. `test_failures.py` leaves out one rank and checks
+these items on the other rank:
+
+- The kernel stops, and `comm.error()` names the missing rank and the cause.
+- The next call raises the same `PycclError`.
+- A CUDA kernel after the failure gives a correct result.
+- All ranks make a new communicator in the same process and get a correct
+  all-reduce.
+
+The tests do this for a one-shot and a two-shot all-reduce, a reduce-scatter
+and a receive. They also do it on virtual ranks, so that one GPU is
+sufficient. Between nodes, the tests do it for an LL all-reduce, a large
+all-reduce and a receive. Then `close()` must return before the deadline.
+
+Other tests make rank 0 fail and then check that rank 1, which is healthy,
+gets correct data or an error, and never wrong data with no error. In one
+test rank 1 arrives after the failure. In the other, rank 1 is slow between
+two barriers (an injected delay), so rank 0 fails at its last barrier and
+rank 1 must get the exact result.
+
+Other tests call `abort()` from a second thread while a kernel waits for a
+missing rank. The kernel must stop before half of the timeout. The backend
+tests check `_abort_process_group`, the watchdog that stops the process
+(`SIGABRT` and the log message), and the next call that raises when
+`PYCCL_ASYNC_ERROR_HANDLING=0`.
 
 ## Mutation checks
 
@@ -195,6 +217,13 @@ python tools/pyccl/mutation_check.py -k p2p
 | `PREMUL_SUM`: ignore the factor | the contract tests |
 | Barrier: the wait does not wait | the tests with injected delays |
 | Communicator: drop the elements after the last full vector | the contract tests |
+| Status: ignore the abort word | the abort test on virtual ranks |
+| Status: no record of the failure | the missing-peer test on virtual ranks |
+| Communicator: no status check before a call | the failure tests on virtual ranks |
+| Network poll: do not stop after an abort | `test_abort_stops_a_waiting_network_kernel` (hang) |
+| Kernel start: ignore the `DEAD` word | the healthy-peer test with a slow peer |
+| Barrier: go on after a stopped spin | the healthy-peer test with a late peer |
+| Network post: post after a stop | the network healthy-peer test |
 | Network p2p: the receiver reads the next slot | `test_net_p2p_*` |
 | Network p2p: the sender uses a slot one credit early | `test_net_p2p_*` |
 | Network p2p: the receiver sends no credit | `test_net_p2p_delivers_bytes` (deadline) |

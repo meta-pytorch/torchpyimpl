@@ -36,6 +36,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
 )
 from torchpyimpl.distributed.comms.pyccl.device.sync import (
     block_barrier,
+    enter,
     FLAG_BLOCKS,
     peer_base,
 )
@@ -76,6 +77,7 @@ def _pyccl_two_shot_all_reduce_kernel(
         bdim, _, _ = cute.arch.block_dim()
         gdim, _, _ = cute.arch.grid_dim()
         deadline = cute.arch.globaltimer() + timeout_ns
+        enter(flag_table, world_size)
         start = bidx * bdim + tidx
         stride = gdim * bdim
         peers = [peer_base(scratch_table, r) for r in range(world_size)]

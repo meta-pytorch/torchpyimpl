@@ -11,7 +11,8 @@ from typing import Any
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64
-from cutlass._mlir.dialects import llvm
+
+from torchpyimpl.distributed.comms.pyccl.device import status as S
 
 
 GMEM = cute.AddressSpace.gmem
@@ -29,45 +30,76 @@ def peer_base(table_addr: Int64, rank: Any) -> Int64:
 
 @cute.jit
 def _spin_cas(
-    flag: cute.Pointer,
+    addr: Int64,
     expect: cutlass.Constexpr[int],
     swap: cutlass.Constexpr[int],
     sem: cutlass.Constexpr[str],
     deadline: Int64,
+    flag_table: Int64,
+    world_size: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
-) -> None:
+) -> Int32:
+    flag = cute.make_ptr(Int32, addr, GMEM)
     seen = Int32(swap)
+    spins = Int32(0)
+    stop = Int32(0)
     while seen != Int32(expect):
         seen = cute.arch.atomic_cas(
             ptr=flag.llvm_ptr, cmp=Int32(expect), val=Int32(swap), sem=sem, scope="sys"
         )
-        if cutlass.const_expr(bounded):
-            if seen != Int32(expect) and cute.arch.globaltimer() > deadline:
-                llvm.intr_trap()
+        if seen != Int32(expect):
+            spins = spins + Int32(1)
+            if spins % Int32(S.CHECK_EVERY) == Int32(0):
+                control = peer_base(flag_table, world_size)
+                if S.check_flag(control, deadline, addr, bounded):
+                    seen = Int32(expect)
+                    stop = Int32(1)
+    return stop
 
 
 @cute.jit
 def signal(
-    flag: cute.Pointer, deadline: Int64, bounded: cutlass.Constexpr[bool]
-) -> None:
-    _spin_cas(flag, 0, 1, "release", deadline, bounded)
+    addr: Int64,
+    deadline: Int64,
+    flag_table: Int64,
+    world_size: cutlass.Constexpr[int],
+    bounded: cutlass.Constexpr[bool],
+) -> Int32:
+    return _spin_cas(addr, 0, 1, "release", deadline, flag_table, world_size, bounded)
 
 
 @cute.jit
-def wait(flag: cute.Pointer, deadline: Int64, bounded: cutlass.Constexpr[bool]) -> None:
-    _spin_cas(flag, 1, 0, "acquire", deadline, bounded)
+def wait(
+    addr: Int64,
+    deadline: Int64,
+    flag_table: Int64,
+    world_size: cutlass.Constexpr[int],
+    bounded: cutlass.Constexpr[bool],
+) -> Int32:
+    return _spin_cas(addr, 1, 0, "acquire", deadline, flag_table, world_size, bounded)
 
 
 @cute.jit
-def flag_ptr(
+def flag_addr(
     base: Int64,
     phase: cutlass.Constexpr[int],
     block: Any,
     src: Any,
     world_size: cutlass.Constexpr[int],
-) -> cute.Pointer:
-    flags = cute.make_ptr(Int32, base, GMEM)
-    return flags + ((phase * FLAG_BLOCKS + block) * world_size + src)
+) -> Int64:
+    return base + Int64(4) * Int64((phase * FLAG_BLOCKS + block) * world_size + src)
+
+
+@cute.jit
+def _leave_if(stop: Int32) -> None:
+    if S.block_any(stop) != Int32(0):
+        S.exit_block()
+
+
+@cute.jit
+def enter(flag_table: Int64, world_size: cutlass.Constexpr[int]) -> None:
+    control = peer_base(flag_table, world_size)
+    _leave_if(Int32(S.dead(control) != Int64(0)))
 
 
 @cute.jit
@@ -82,13 +114,27 @@ def block_barrier(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     cute.arch.sync_threads()
+    stop = Int32(0)
     if tidx < world_size and tidx != rank:
         cute.arch.fence_acq_rel_sys()
         peer = peer_base(flag_table, tidx)
-        signal(flag_ptr(peer, phase, bidx, rank, world_size), deadline, bounded)
-        mine = peer_base(flag_table, rank)
-        wait(flag_ptr(mine, phase, bidx, tidx, world_size), deadline, bounded)
-    cute.arch.sync_threads()
+        stop = signal(
+            flag_addr(peer, phase, bidx, rank, world_size),
+            deadline,
+            flag_table,
+            world_size,
+            bounded,
+        )
+        if stop == Int32(0):
+            mine = peer_base(flag_table, rank)
+            stop = wait(
+                flag_addr(mine, phase, bidx, tidx, world_size),
+                deadline,
+                flag_table,
+                world_size,
+                bounded,
+            )
+    _leave_if(stop)
 
 
 @cute.jit
@@ -104,10 +150,18 @@ def block_notify(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     cute.arch.sync_threads()
+    stop = Int32(0)
     if tidx == 0:
         cute.arch.fence_acq_rel_sys()
         flags = peer_base(flag_table, peer)
-        signal(flag_ptr(flags, phase, bidx, src, world_size), deadline, bounded)
+        stop = signal(
+            flag_addr(flags, phase, bidx, src, world_size),
+            deadline,
+            flag_table,
+            world_size,
+            bounded,
+        )
+    _leave_if(stop)
 
 
 @cute.jit
@@ -122,10 +176,17 @@ def block_wait(
 ) -> None:
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
+    stop = Int32(0)
     if tidx == 0:
         flags = peer_base(flag_table, rank)
-        wait(flag_ptr(flags, phase, bidx, src, world_size), deadline, bounded)
-    cute.arch.sync_threads()
+        stop = wait(
+            flag_addr(flags, phase, bidx, src, world_size),
+            deadline,
+            flag_table,
+            world_size,
+            bounded,
+        )
+    _leave_if(stop)
 
 
 @cute.jit

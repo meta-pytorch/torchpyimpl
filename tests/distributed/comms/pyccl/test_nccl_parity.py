@@ -204,6 +204,7 @@ def _parity_worker(rank: int, size: int, store: dist.Store) -> list[dict[str, An
     return results
 
 
+@pytest.mark.timeout(300)
 def test_results_match_nccl_or_are_more_accurate(tmp_path: pathlib.Path) -> None:
     per_rank = _world.run(_parity_worker, _world.world_size(), tmp_path)
     lines = [f"{'case':<44}{'ulp max/mean pyccl':>22}{'ulp max/mean nccl':>22}"]

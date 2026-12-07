@@ -235,6 +235,9 @@ def main() -> int:
     if rank == 0:
         print(f"{c.cases} cases per rank, {total} failures on all ranks", flush=True)
     comm.close()
+    store.set(f"exit/{rank}", "1")
+    if rank == 0:
+        store.wait([f"exit/{r}" for r in range(w)])
     return 1 if total else 0
 
 

@@ -32,6 +32,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
 from torchpyimpl.distributed.comms.pyccl.device.sync import (
     block_notify,
     block_wait,
+    enter,
     P2P_DONE,
     P2P_READY,
     peer_base,
@@ -72,6 +73,7 @@ def _pyccl_p2p_kernel(
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         deadline = cute.arch.globaltimer() + timeout_ns
+        enter(flag_table, world_size)
         sends = (send_peer >= Int32(0)) & (bidx < send_blocks)
         receives = (recv_peer >= Int32(0)) & (bidx < recv_blocks)
 

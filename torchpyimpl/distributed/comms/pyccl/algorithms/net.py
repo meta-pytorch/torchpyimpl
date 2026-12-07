@@ -32,12 +32,13 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     VEC_BYTES,
     vec_tensor,
 )
-from torchpyimpl.distributed.comms.pyccl.device import mlx5 as M
+from torchpyimpl.distributed.comms.pyccl.device import mlx5 as M, status as S
 from torchpyimpl.distributed.comms.pyccl.net import _fields as F
 
 
 LL_THREADS: int = 1024
 POST_THREADS: int = 1024
+BLOCKS_PER_SM: int = 1
 WARP: int = 32
 ROW_ALIGN: int = 64
 SKIP: int = -1
@@ -108,9 +109,9 @@ def _drain(
     need: Int64,
     keep: cutlass.Constexpr[int],
     deadline: Int64,
-    err: Int64,
+    status: Int64,
     bounded: cutlass.Constexpr[bool],
-) -> None:
+) -> Int64:
     s = row * Int64(F.STATE)
     cq = M.field(table, row, F.CQ)
     cq_mask = M.field(table, row, F.CQ_MASK)
@@ -122,16 +123,21 @@ def _drain(
     sq_done = M.load_i64(state, s + F.SQ_DONE)
     cq_pi = M.load_i64(state, s + F.CQ_PI)
     cq_ci = M.load_i64(state, s + F.CQ_CI)
-    while (
+    live = Int64(1)
+    while live != Int64(0) and (
         (pi + need - sq_done > sq_num)
         or (cq_pi + Int64(1) - cq_ci > cq_num)
         or (cq_pi - cq_ci > Int64(keep))
     ):
-        tail = M.poll(cq, cq_mask, cq_log, cq_dbrec, cq_ci, row, deadline, err, bounded)
-        sq_done = M.completed(tail, sq_done)
-        cq_ci = cq_ci + Int64(1)
+        tail = M.poll(cq, cq_mask, cq_log, cq_dbrec, cq_ci, deadline, status, bounded)
+        if tail == Int64(S.STOPPED):
+            live = Int64(0)
+        else:
+            sq_done = M.completed(tail, sq_done)
+            cq_ci = cq_ci + Int64(1)
     M.store_i64(state, s + F.SQ_DONE, sq_done)
     M.store_i64(state, s + F.CQ_CI, cq_ci)
+    return live
 
 
 @cute.jit
@@ -145,72 +151,75 @@ def _post(
     imm: cutlass.Constexpr[bool],
     keep: cutlass.Constexpr[int],
     deadline: Int64,
-    err: Int64,
+    status: Int64,
     bounded: cutlass.Constexpr[bool],
 ) -> None:
     count = cutlass.max(
         (nbytes + Int64(M.MAX_WQE_BYTES - 1)) // Int64(M.MAX_WQE_BYTES), Int64(1)
     )
-    _drain(table, state, row, count, keep, deadline, err, bounded)
-    s = row * Int64(F.STATE)
-    sq = M.field(table, row, F.SQ)
-    sq_mask = M.field(table, row, F.SQ_MASK)
-    qpn = M.field(table, row, F.QPN)
-    remote = M.field(table, row, F.REMOTE) + remote_off
-    rkey = M.field(table, row, F.RKEY)
-    local = M.field(table, row, F.LOCAL) + local_off
-    lkey = M.field(table, row, F.LKEY)
-    pi = M.load_i64(state, s + F.PI)
-    for c in cutlass.range(count - Int64(1)):
-        off = Int64(c) * Int64(M.MAX_WQE_BYTES)
-        M.post_write(
-            sq,
-            sq_mask,
-            pi,
-            qpn,
-            M.OP_RDMA_WRITE,
-            Int64(0),
-            remote + off,
-            rkey,
-            local + off,
-            lkey,
-            Int64(M.MAX_WQE_BYTES),
-        )
+    dead = S.dead(status)
+    live = _drain(table, state, row, count, keep, deadline, status, bounded)
+    if live != Int64(0):
+        s = row * Int64(F.STATE)
+        sq = M.field(table, row, F.SQ)
+        sq_mask = M.field(table, row, F.SQ_MASK)
+        qpn = M.field(table, row, F.QPN)
+        remote = M.field(table, row, F.REMOTE) + remote_off
+        rkey = M.field(table, row, F.RKEY)
+        local = M.field(table, row, F.LOCAL) + local_off
+        lkey = M.field(table, row, F.LKEY)
+        pi = M.load_i64(state, s + F.PI)
+        for c in cutlass.range(count - Int64(1)):
+            off = Int64(c) * Int64(M.MAX_WQE_BYTES)
+            M.post_write(
+                sq,
+                sq_mask,
+                pi,
+                qpn,
+                M.OP_RDMA_WRITE,
+                Int64(0),
+                remote + off,
+                rkey,
+                local + off,
+                lkey,
+                Int64(M.MAX_WQE_BYTES),
+            )
+            pi = pi + Int64(1)
+        off = (count - Int64(1)) * Int64(M.MAX_WQE_BYTES)
+        last = cutlass.max(nbytes - off, Int64(0))
+        if cutlass.const_expr(imm):
+            M.post_write(
+                sq,
+                sq_mask,
+                pi,
+                qpn,
+                M.OP_RDMA_WRITE_IMM,
+                Int64(M.CQ_UPDATE),
+                remote + off,
+                rkey,
+                local + off,
+                lkey,
+                last,
+            )
+        else:
+            M.post_write(
+                sq,
+                sq_mask,
+                pi,
+                qpn,
+                M.OP_RDMA_WRITE,
+                Int64(M.CQ_UPDATE),
+                remote + off,
+                rkey,
+                local + off,
+                lkey,
+                last,
+            )
         pi = pi + Int64(1)
-    off = (count - Int64(1)) * Int64(M.MAX_WQE_BYTES)
-    last = cutlass.max(nbytes - off, Int64(0))
-    if cutlass.const_expr(imm):
-        M.post_write(
-            sq,
-            sq_mask,
-            pi,
-            qpn,
-            M.OP_RDMA_WRITE_IMM,
-            Int64(M.CQ_UPDATE),
-            remote + off,
-            rkey,
-            local + off,
-            lkey,
-            last,
-        )
-    else:
-        M.post_write(
-            sq,
-            sq_mask,
-            pi,
-            qpn,
-            M.OP_RDMA_WRITE,
-            Int64(M.CQ_UPDATE),
-            remote + off,
-            rkey,
-            local + off,
-            lkey,
-            last,
-        )
-    pi = pi + Int64(1)
-    M.ring(M.field(table, row, F.SQ_DBREC), M.field(table, row, F.DB), qpn, pi)
-    M.store_i64(state, s + F.PI, pi)
-    M.store_i64(state, s + F.CQ_PI, M.load_i64(state, s + F.CQ_PI) + Int64(1))
+        if dead == Int64(0):
+            M.ring(M.field(table, row, F.SQ_DBREC), M.field(table, row, F.DB), qpn, pi)
+            M.store_i64(state, s + F.PI, pi)
+            M.store_i64(state, s + F.CQ_PI, M.load_i64(state, s + F.CQ_PI) + Int64(1))
 
 
 @cute.jit
@@ -219,29 +228,29 @@ def _receive(
     state: Int64,
     row: Int64,
     deadline: Int64,
-    err: Int64,
+    status: Int64,
     bounded: cutlass.Constexpr[bool],
 ) -> None:
     s = row * Int64(F.STATE)
     ci = M.load_i64(state, s + F.RCQ_CI)
-    M.poll(
+    tail = M.poll(
         M.field(table, row, F.RCQ),
         M.field(table, row, F.RCQ_MASK),
         M.field(table, row, F.RCQ_LOG),
         M.field(table, row, F.RCQ_DBREC),
         ci,
-        row,
         deadline,
-        err,
+        status,
         bounded,
     )
     cute.arch.fence_acq_rel_sys()
-    rq_pi = M.load_i64(state, s + F.RQ_PI) + Int64(1)
-    M.st_relaxed_sys_u32(
-        M.field(table, row, F.RQ_DBREC), M.bswap32(Int32(rq_pi & Int64(0xFFFF)))
-    )
-    M.store_i64(state, s + F.RCQ_CI, ci + Int64(1))
-    M.store_i64(state, s + F.RQ_PI, rq_pi)
+    if tail != Int64(S.STOPPED):
+        rq_pi = M.load_i64(state, s + F.RQ_PI) + Int64(1)
+        M.st_relaxed_sys_u32(
+            M.field(table, row, F.RQ_DBREC), M.bswap32(Int32(rq_pi & Int64(0xFFFF)))
+        )
+        M.store_i64(state, s + F.RCQ_CI, ci + Int64(1))
+        M.store_i64(state, s + F.RQ_PI, rq_pi)
 
 
 @cute.jit
@@ -256,7 +265,7 @@ def _part(
 def _pyccl_net_barrier_kernel(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     rows: Int32,
     timeout_ns: Int64,
     bounded: cutlass.Constexpr[bool],
@@ -275,18 +284,18 @@ def _pyccl_net_barrier_kernel(
                 True,
                 1,
                 deadline,
-                err,
+                status,
                 bounded,
             )
         for r in cutlass.range(tidx // WARP, rows, POST_THREADS // WARP):
-            _receive(table, state, Int64(r), deadline, err, bounded)
+            _receive(table, state, Int64(r), deadline, status, bounded)
 
 
 @cute.kernel
 def _pyccl_net_flush_kernel(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     rows: Int32,
     timeout_ns: Int64,
     bounded: cutlass.Constexpr[bool],
@@ -295,7 +304,7 @@ def _pyccl_net_flush_kernel(
     if rows >= 0 and tidx % WARP == 0:
         deadline = cute.arch.globaltimer() + timeout_ns
         for r in cutlass.range(tidx // WARP, rows, POST_THREADS // WARP):
-            _drain(table, state, Int64(r), Int64(0), 0, deadline, err, bounded)
+            _drain(table, state, Int64(r), Int64(0), 0, deadline, status, bounded)
 
 
 @cute.jit
@@ -339,7 +348,7 @@ def _copy_units(
 def _gather_window(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     dst: Int64,
     me: Int32,
@@ -362,7 +371,7 @@ def _gather_window(
     tidx, _, _ = cute.arch.thread_idx()
     if tidx == 0:
         for q in cutlass.range_constexpr(nodes - 1):
-            _receive(table, state, Int64(q * per_peer) + k, deadline, err, bounded)
+            _receive(table, state, Int64(q * per_peer) + k, deadline, status, bounded)
     cute.arch.sync_threads()
     p = w % Int64(count)
     base = w * wlen
@@ -385,7 +394,7 @@ def _gather_window(
 def _pyccl_net_all_reduce_kernel(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     dst: Int64,
@@ -452,7 +461,7 @@ def _pyccl_net_all_reduce_kernel(
                             True,
                             keep,
                             deadline,
-                            err,
+                            status,
                             bounded,
                         )
             g = i - Int64(2 * lag + 1)
@@ -460,7 +469,7 @@ def _pyccl_net_all_reduce_kernel(
                 _gather_window(
                     table,
                     state,
-                    err,
+                    status,
                     region,
                     dst,
                     me,
@@ -493,7 +502,7 @@ def _pyccl_net_all_reduce_kernel(
                                 state,
                                 Int64(q * per_peer) + k,
                                 deadline,
-                                err,
+                                status,
                                 bounded,
                             )
                     cute.arch.sync_threads()
@@ -527,7 +536,7 @@ def _pyccl_net_all_reduce_kernel(
                                 True,
                                 keep,
                                 deadline,
-                                err,
+                                status,
                                 bounded,
                             )
 
@@ -537,7 +546,7 @@ def _pyccl_net_ll_all_reduce_kernel(
     table: Int64,
     state: Int64,
     counter: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     out: Int64,
@@ -570,7 +579,7 @@ def _pyccl_net_ll_all_reduce_kernel(
         recv = region + ll_recv + parity * Int64(nodes) * line
         if tidx % WARP == 0:
             for r in cutlass.range(tidx // WARP, rows, LL_THREADS // WARP):
-                _drain(table, state, Int64(r), Int64(1), 1, deadline, err, bounded)
+                _drain(table, state, Int64(r), Int64(1), 1, deadline, status, bounded)
         cute.arch.sync_threads()
         for w in cutlass.range(tidx, Int32(words), LL_THREADS):
             word = Int64(M.ld_u32(src + Int64(w) * Int64(4))) & Int64(0xFFFFFFFF)
@@ -593,7 +602,7 @@ def _pyccl_net_ll_all_reduce_kernel(
                         False,
                         1,
                         deadline,
-                        err,
+                        status,
                         bounded,
                     )
         for w in cutlass.range(tidx, Int32(words), LL_THREADS):
@@ -601,11 +610,22 @@ def _pyccl_net_ll_all_reduce_kernel(
                 if Int32(n) != me:
                     addr = recv + Int64(n) * line + Int64(w) * Int64(8)
                     v = M.ld_relaxed_sys_u64(addr)
-                    while (v >> Int64(32)) != flag:
-                        if cutlass.const_expr(bounded):
-                            if cute.arch.globaltimer() > deadline:
-                                M.fail(err, F.ERR_LL_TIMEOUT, Int64(n), Int64(w), v)
-                        v = M.ld_relaxed_sys_u64(addr)
+                    spins = Int32(0)
+                    while ((v >> Int64(32)) & Int64(0xFFFFFFFF)) != flag:
+                        spins = spins + Int32(1)
+                        if S.check(
+                            status,
+                            spins,
+                            deadline,
+                            S.LL_TIMEOUT,
+                            addr,
+                            Int64(n),
+                            v,
+                            bounded,
+                        ) != Int64(0):
+                            v = Int64(flag) << Int64(32)
+                        else:
+                            v = M.ld_relaxed_sys_u64(addr)
                     M.st_u32(
                         region + ll_dense + Int64(n) * ll_cap + Int64(w) * Int64(4),
                         Int32(v),
@@ -635,13 +655,13 @@ def _pyccl_net_ll_all_reduce_kernel(
 def _launch_barrier(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     rows: Int32,
     timeout_ns: Int64,
     bounded: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
-    _pyccl_net_barrier_kernel(table, state, err, rows, timeout_ns, bounded).launch(
+    _pyccl_net_barrier_kernel(table, state, status, rows, timeout_ns, bounded).launch(
         grid=[1, 1, 1], block=[POST_THREADS, 1, 1], smem=0, stream=stream
     )
 
@@ -650,13 +670,13 @@ def _launch_barrier(
 def _launch_flush(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     rows: Int32,
     timeout_ns: Int64,
     bounded: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
-    _pyccl_net_flush_kernel(table, state, err, rows, timeout_ns, bounded).launch(
+    _pyccl_net_flush_kernel(table, state, status, rows, timeout_ns, bounded).launch(
         grid=[1, 1, 1], block=[POST_THREADS, 1, 1], smem=0, stream=stream
     )
 
@@ -666,7 +686,7 @@ def _launch_ll(
     table: Int64,
     state: Int64,
     counter: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     out: Int64,
@@ -691,7 +711,7 @@ def _launch_ll(
         table,
         state,
         counter,
-        err,
+        status,
         region,
         src,
         out,
@@ -717,7 +737,7 @@ def _launch_ll(
 def _launch_all_reduce(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     dst: Int64,
@@ -746,7 +766,7 @@ def _launch_all_reduce(
     _pyccl_net_all_reduce_kernel(
         table,
         state,
-        err,
+        status,
         region,
         src,
         dst,
@@ -770,7 +790,13 @@ def _launch_all_reduce(
         op,
         lag,
         bounded,
-    ).launch(grid=[per_peer, 1, 1], block=[THREADS, 1, 1], smem=0, stream=stream)
+    ).launch(
+        grid=[per_peer, 1, 1],
+        block=[THREADS, 1, 1],
+        smem=0,
+        stream=stream,
+        min_blocks_per_mp=BLOCKS_PER_SM,
+    )
 
 
 @cache

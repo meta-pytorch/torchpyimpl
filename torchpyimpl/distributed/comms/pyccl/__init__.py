@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from torchpyimpl.distributed.comms.pyccl._communicator import Communicator
+    from torchpyimpl.distributed.comms.pyccl._status import PycclError
 
 
 def __getattr__(name: str) -> object:
@@ -16,7 +17,11 @@ def __getattr__(name: str) -> object:
         from torchpyimpl.distributed.comms.pyccl._communicator import Communicator
 
         return Communicator
+    if name == "PycclError":
+        from torchpyimpl.distributed.comms.pyccl._status import PycclError
+
+        return PycclError
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-__all__ = ["Communicator"]
+__all__ = ["Communicator", "PycclError"]
