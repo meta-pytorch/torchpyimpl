@@ -31,8 +31,9 @@ from torchpyimpl.distributed.comms.pyccl.algorithms import net
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import VEC_BYTES
 
 
-DEFAULT_NET_CHUNK_BYTES: int = 32 << 20
+DEFAULT_NET_CHUNK_BYTES: int = 4 << 20
 DEFAULT_LL_BYTES: int = 256 << 10
+DEFAULT_NET_LAG: int = 2
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,7 @@ class MultiNodeCommunicator:
         scratch_bytes: int = DEFAULT_SCRATCH_BYTES,
         net_chunk_bytes: int = DEFAULT_NET_CHUNK_BYTES,
         ll_bytes: int = DEFAULT_LL_BYTES,
+        net_lag: int = DEFAULT_NET_LAG,
         timeout: timedelta = DEFAULT_TIMEOUT,
     ) -> None:
         index = _device_index(device)
@@ -120,6 +122,7 @@ class MultiNodeCommunicator:
         self.nodes = len(topo.nodes)
         self.local_size = topo.local_size
         self._timeout_ns = int(timeout.total_seconds() * 1e9)
+        self._lag = net_lag
         self._bounded = self._timeout_ns > 0
         self._order = StreamOrder(index)
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
@@ -139,7 +142,7 @@ class MultiNodeCommunicator:
         if self.nodes > 1:
             from torchpyimpl.distributed.comms.pyccl.net._transport import Transport
 
-            self.layout = net.layout(self.nodes, net_chunk_bytes, ll_bytes)
+            self.layout = net.layout(self.nodes, net_chunk_bytes, ll_bytes, net_lag)
             self.transport = Transport(
                 store,
                 f"{name}/net/rail{topo.local_rank}",
@@ -299,8 +302,8 @@ class MultiNodeCommunicator:
         stream = self._stream()
         region = self._region
         nbytes = input.numel()
-        for off in range(0, nbytes, layout.piece):
-            size = min(layout.piece, nbytes - off)
+        for off in range(0, nbytes, layout.span):
+            size = min(layout.span, nbytes - off)
             region[layout.ag_send : layout.ag_send + size].copy_(
                 input[off : off + size]
             )
@@ -310,7 +313,7 @@ class MultiNodeCommunicator:
                 if m == t.me:
                     dst.copy_(input[off : off + size])
                 else:
-                    start = layout.ag + m * layout.piece
+                    start = layout.ag + m * layout.span
                     dst.copy_(region[start : start + size])
 
     def _net_broadcast(self, tensor: torch.Tensor, root_node: int) -> None:
@@ -320,8 +323,8 @@ class MultiNodeCommunicator:
         region = self._region
         raw = tensor.view(torch.uint8)
         nbytes = raw.numel()
-        for off in range(0, nbytes, layout.piece):
-            size = min(layout.piece, nbytes - off)
+        for off in range(0, nbytes, layout.span):
+            size = min(layout.span, nbytes - off)
             if t.me == root_node:
                 region[layout.ag_send : layout.ag_send + size].copy_(
                     raw[off : off + size]
@@ -329,7 +332,7 @@ class MultiNodeCommunicator:
                 self._exchange(net.Phase.ALL_GATHER, (t.me + 1) * size, stream, size)
             else:
                 self._exchange(net.Phase.ALL_GATHER, 0, stream, size)
-                start = layout.ag + root_node * layout.piece
+                start = layout.ag + root_node * layout.span
                 raw[off : off + size].copy_(region[start : start + size])
 
     def _net_reduce_scatter(
@@ -339,7 +342,7 @@ class MultiNodeCommunicator:
         itemsize = output.element_size()
         work = _aligned(output, VEC_BYTES)
         n = output.numel()
-        per = layout.piece // itemsize
+        per = layout.span // itemsize
         region = self._region
         raw = input.view(torch.uint8)
         for start in range(0, n, per):
@@ -400,7 +403,7 @@ class MultiNodeCommunicator:
             t.me,
             count,
             split,
-            layout.piece,
+            layout.span,
             layout.send,
             layout.rs,
             layout.ag_send,
@@ -418,9 +421,7 @@ class MultiNodeCommunicator:
             self._ll(work, nbytes, op, scale)
         else:
             work = _aligned(flat, VEC_BYTES)
-            per = layout.chunk // tensor.element_size()
-            for start in range(0, work.numel(), per):
-                self._bulk(work[start : start + per], op, scale)
+            self._pipelined(work, nbytes, op, scale)
         if work is not flat:
             flat.copy_(work)
 
@@ -505,40 +506,54 @@ class MultiNodeCommunicator:
             t.me,
             nbytes,
             split,
-            layout.piece,
+            layout.span,
             src,
             dst,
             self._timeout_ns,
             stream,
         )
 
-    def _bulk(self, chunk: torch.Tensor, op: ReduceOp, scale: float) -> None:
+    def _pipelined(
+        self, work: torch.Tensor, nbytes: int, op: ReduceOp, scale: float
+    ) -> None:
         layout, t = self._net()
-        itemsize = chunk.element_size()
-        nbytes = _nbytes(chunk)
-        split = layout.split(nbytes)
+        itemsize = work.element_size()
         unit = VEC_BYTES if nbytes % VEC_BYTES == 0 else itemsize
-        reduce = self._reduce_kernel(chunk.dtype, unit, op)
-        self._exchange_kernel(net.Phase.REDUCE_SCATTER)
-        self._exchange_kernel(net.Phase.ALL_GATHER)
-        stream = self._stream()
-        region = self._region
-        raw = chunk.view(torch.uint8)
-        region[layout.send : layout.send + nbytes].copy_(raw)
-        self._exchange(net.Phase.REDUCE_SCATTER, nbytes, stream, split)
-        me = t.me
-        mine = min(max(nbytes - me * split, 0), split)
-        self._reduce_into(
-            reduce, chunk.data_ptr() + me * split, mine // unit, split, scale, stream
+        kernel = self._kernel(
+            net.all_reduce_kernel,
+            self.nodes,
+            t.qps_per_peer,
+            self.world_size,
+            work.dtype,
+            unit // itemsize,
+            int(op),
+            self._lag,
+            self._bounded,
         )
-        self._exchange(net.Phase.ALL_GATHER, nbytes, stream, split)
-        for n in range(self.nodes):
-            length = min(max(nbytes - n * split, 0), split)
-            if n != me and length:
-                start = layout.ag + n * layout.piece
-                raw[n * split : n * split + length].copy_(
-                    region[start : start + length]
-                )
+        wlen, split, sub = net.windows(nbytes, self.nodes, t.qps_per_peer, layout.piece)
+        stream = self._stream()
+        ptr = work.data_ptr()
+        kernel(
+            t.table_ptr,
+            t.state_ptr,
+            t.err_ptr,
+            t.region.ptr,
+            ptr,
+            ptr,
+            t.me,
+            nbytes,
+            wlen,
+            split,
+            sub,
+            layout.piece,
+            layout.send,
+            layout.rs,
+            layout.ag_send,
+            layout.ag,
+            scale,
+            self._timeout_ns,
+            stream,
+        )
 
     def _check_sizes(self, name: str, big: torch.Tensor, small: torch.Tensor) -> None:
         if big.dtype != small.dtype:

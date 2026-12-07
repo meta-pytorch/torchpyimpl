@@ -113,7 +113,8 @@ class Transport:
             self._qps.append(qp)
         with torch.cuda.device(device):
             self.region = DeviceBuffer(region_bytes, device)
-        self._mrs = [self.region.register(nic.pd, self.access) for nic in self.nics]
+        mr_access = self.access | int(ib.AccessFlags.RELAXED_ORDERING)
+        self._mrs = [self.region.register(nic.pd, mr_access) for nic in self.nics]
         self._exchange(store, prefix)
         rows, receives, self._maps, self._bells = map_queues(self._qps)
         self._finish(store, prefix, rows, receives)

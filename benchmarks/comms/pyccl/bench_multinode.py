@@ -18,7 +18,10 @@ if TYPE_CHECKING:
 import torch
 import torch.distributed as dist
 
-from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
+from torchpyimpl.distributed.comms.pyccl._multinode import (
+    DEFAULT_NET_CHUNK_BYTES,
+    MultiNodeCommunicator,
+)
 
 
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
@@ -75,6 +78,7 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--gpu-nodes", action="store_true")
+    parser.add_argument("--net-chunk-bytes", type=int, default=DEFAULT_NET_CHUNK_BYTES)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     size = int(os.environ["WORLD_SIZE"])
@@ -95,6 +99,7 @@ def main() -> None:
         size,
         local_rank,
         node=f"gpu{rank}" if args.gpu_nodes else None,
+        net_chunk_bytes=args.net_chunk_bytes,
         timeout=timedelta(seconds=60),
     )
     dtype = _DTYPES[args.dtype]

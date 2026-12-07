@@ -26,6 +26,7 @@ from tests.distributed.comms.pyccl import _world
 
 from torchpyimpl.distributed.comms.pyccl import testing as T
 from torchpyimpl.distributed.comms.pyccl._multinode import (
+    DEFAULT_NET_LAG,
     discover,
     MultiNodeCommunicator,
 )
@@ -73,7 +74,9 @@ def _input(rank: int, n: int, dtype: torch.dtype, op: ReduceOp) -> torch.Tensor:
     return torch.randint(-100, 100, (n,), generator=gen).to(dtype)
 
 
-def _comm(rank: int, size: int, store: dist.Store) -> MultiNodeCommunicator:
+def _comm(
+    rank: int, size: int, store: dist.Store, lag: int = DEFAULT_NET_LAG
+) -> MultiNodeCommunicator:
     return MultiNodeCommunicator(
         store,
         rank,
@@ -81,12 +84,15 @@ def _comm(rank: int, size: int, store: dist.Store) -> MultiNodeCommunicator:
         rank,
         node=f"node{rank}",
         net_chunk_bytes=CHUNK_BYTES,
+        net_lag=lag,
         timeout=timedelta(seconds=60),
     )
 
 
-def _all_reduce_cases(rank: int, size: int, store: dist.Store) -> list[dict[str, Any]]:
-    comm = _comm(rank, size, store)
+def _all_reduce_cases(
+    rank: int, size: int, store: dist.Store, lag: int
+) -> list[dict[str, Any]]:
+    comm = _comm(rank, size, store, lag)
     results = []
     for dtype, op in DTYPE_OPS:
         factor = FACTOR if op is ReduceOp.PREMUL_SUM else None
@@ -105,8 +111,9 @@ def _all_reduce_cases(rank: int, size: int, store: dist.Store) -> list[dict[str,
 
 
 @needs_net
-def test_net_all_reduce_matches_contract(tmp_path: pathlib.Path) -> None:
-    ranks = _world.run(_all_reduce_cases, 2, tmp_path)
+@pytest.mark.parametrize("lag", [0, 1, DEFAULT_NET_LAG])
+def test_net_all_reduce_matches_contract(tmp_path: pathlib.Path, lag: int) -> None:
+    ranks = _world.run(_all_reduce_cases, 2, tmp_path, lag)
     for case in zip(*ranks):
         assert all(c["equal"] and c["guards"] for c in case), case
         assert len({c["digest"] for c in case}) == 1, case
