@@ -407,6 +407,13 @@ The results are the same on all ranks.
 - `all_gather`, `reduce_scatter` and `broadcast` use the pipelined kernels in
   `algorithms/net_pipeline.py` on the rail, and the `Communicator` inside the
   node. `barrier` sends one zero-length write with immediate on each queue pair.
+- Up to 64 KiB on the rail, these collectives use the LL all-reduce kernel,
+  because the final credits of the pipelined kernels cost about 30 us. A
+  reduce-scatter takes its part of an LL all-reduce; the order of the sums is
+  the same. An all-gather or broadcast is an int32 LL sum of a buffer that has
+  zeros outside the part of each node. The nonzero bytes of the nodes do not
+  overlap, so the sum has no carries and copies the bytes exactly. In eager
+  mode these extra small ops cost CPU time; with CUDA graphs they do not.
 - When each node has a contiguous range of ranks (the torchrun order) and the
   large tensor has 32 MiB or more, the local step of `reduce_scatter` and
   `all_gather` is one local call for each node block. Otherwise the ranks copy
@@ -517,16 +524,14 @@ Reduce-scatter and all-gather (the bytes are the larger tensor):
 
 | Bytes | RS 1x1 pyccl | NCCL | RS 2x2 pyccl | NCCL | AG 1x1 pyccl | NCCL | AG 2x2 pyccl | NCCL |
 |---|---|---|---|---|---|---|---|---|
-| 4 KiB | 75 | 65 | 95 | 107 | 75 | 66 | 92 | 99 |
+| 4 KiB | 45 | 65 | 57 | 97 | 49 | 65 | 61 | 97 |
 | 1 MiB | 93 | 162 | 117 | 132 | 94 | 164 | 114 | 133 |
 | 16 MiB | 179 | 195 | 193 | 249 | 192 | 269 | 180 | 251 |
 | 64 MiB | 447 | 610 | 388 | 421 | 472 | 831 | 385 | 411 |
 | 256 MiB | 1560 | 2112 | 1329 | 1199 | 1629 | 3056 | 1360 | 1209 |
 
 The local step of a 2x2 reduce-scatter or all-gather does not overlap the
-network step yet, so at 256 MiB these are about 10% slower than NCCL. The final
-credits cost about 30 us, so a small reduce-scatter or all-gather is slower
-than with the old exchange kernel (44 us at 4 KiB).
+network step yet, so at 256 MiB these are about 10% slower than NCCL.
 
 Send and receive with a peer on the other host (each rank sends and receives
 the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
@@ -585,8 +590,8 @@ different from NCCL, and the parameters differ by at most 5e-7.
 
 - All-to-all with parts of different sizes.
 - Between nodes: a `gather` and a `scatter` that send only the necessary data,
-  an overlap of the local and network steps of `reduce_scatter` and
-  `all_gather`, and an LL path for a small `reduce_scatter` and `all_gather`. `batch_p2p` does
+  and an overlap of the local and network steps of `reduce_scatter` and
+  `all_gather`. `batch_p2p` does
   the local transfers before the network transfers, and does one network
   transfer in each direction at a time.
 - Links for many peers: each peer uses 32 MiB and 32 queue pairs. A large

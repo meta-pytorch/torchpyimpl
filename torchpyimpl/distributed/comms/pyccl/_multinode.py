@@ -40,6 +40,7 @@ DEFAULT_NET_LAG: int = 4
 DEFAULT_P2P_CHUNK_BYTES: int = 4 << 20
 DEFAULT_P2P_QPS_PER_NIC: int = 8
 BLOCK_BYTES: int = 32 << 20
+LL_EXCHANGE_BYTES: int = 64 << 10
 PART_BYTES: int = 32 << 20
 MAX_PARTS: int = 4
 
@@ -536,6 +537,12 @@ class MultiNodeCommunicator:
 
     def _net_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
         shard = input.numel()
+        if self._fits_ll(self.nodes * shard) and output.data_ptr() % VEC_BYTES == 0:
+            me = self._net()[1].me
+            src = torch.zeros(self.nodes * shard, dtype=torch.uint8, device=self.device)
+            src[me * shard : (me + 1) * shard].copy_(input)
+            self._ll(src.view(torch.int32), src.numel(), ReduceOp.SUM, 1.0, output)
+            return
         unit = copy_unit(shard)
         src = _aligned(input, unit)
         out = _aligned(output, unit, copy=False)
@@ -546,6 +553,11 @@ class MultiNodeCommunicator:
     def _net_broadcast(self, tensor: torch.Tensor, root_node: int) -> None:
         raw = tensor.view(torch.uint8)
         nbytes = raw.numel()
+        if self._fits_ll(nbytes) and raw.data_ptr() % VEC_BYTES == 0:
+            root = self._net()[1].me == root_node
+            src = raw if root else torch.zeros_like(raw)
+            self._ll(src.view(torch.int32), nbytes, ReduceOp.SUM, 1.0, raw)
+            return
         unit = copy_unit(nbytes)
         work = _aligned(raw, unit)
         self._gather(work, work, nbytes, 0, root_node, unit)
@@ -598,6 +610,12 @@ class MultiNodeCommunicator:
         itemsize = input.element_size()
         widen = output.element_size() // itemsize
         shard = output.numel() * itemsize
+        if widen == 1 and self._fits_ll(self.nodes * shard):
+            src = _aligned(input, VEC_BYTES)
+            work = torch.empty_like(src)
+            self._ll(src.view(-1), self.nodes * shard, op, scale, work)
+            output.view(-1).copy_(work.view(self.nodes, -1)[t.me])
+            return
         unit = VEC_BYTES if shard % VEC_BYTES == 0 else itemsize
         src = _aligned(input, unit)
         out = _aligned(output, unit * widen, copy=False)
@@ -634,6 +652,10 @@ class MultiNodeCommunicator:
         )
         if out is not output:
             output.copy_(out)
+
+    def _fits_ll(self, nbytes: int) -> bool:
+        layout, _ = self._net()
+        return nbytes <= min(layout.ll_cap, LL_EXCHANGE_BYTES) and nbytes % 4 == 0
 
     def _windows(self, shard: int) -> tuple[int, int, int]:
         layout, t = self._net()
@@ -792,7 +814,14 @@ class MultiNodeCommunicator:
         self._order.enter(stream)
         return stream
 
-    def _ll(self, work: torch.Tensor, nbytes: int, op: ReduceOp, scale: float) -> None:
+    def _ll(
+        self,
+        work: torch.Tensor,
+        nbytes: int,
+        op: ReduceOp,
+        scale: float,
+        out: torch.Tensor | None = None,
+    ) -> None:
         layout, t = self._net()
         itemsize = work.element_size()
         vec = VEC_BYTES // itemsize if nbytes % VEC_BYTES == 0 else 1
@@ -807,15 +836,14 @@ class MultiNodeCommunicator:
             self._bounded,
         )
         stream = self._stream()
-        ptr = work.data_ptr()
         kernel(
             t.table_ptr,
             t.state_ptr,
             t.counter_ptr,
             t.err_ptr,
             t.region.ptr,
-            ptr,
-            ptr,
+            work.data_ptr(),
+            (work if out is None else out).data_ptr(),
             t.me,
             nbytes,
             layout.ll_cap,
