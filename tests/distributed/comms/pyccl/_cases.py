@@ -27,16 +27,17 @@ from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 FLOATS = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
 INTS = (torch.int8, torch.uint8, torch.int32, torch.int64)
 DTYPES = FLOATS + INTS
-REDUCTIONS = ("all_reduce", "reduce", "reduce_scatter")
+REDUCTIONS = ("all_reduce", "reduce", "reduce_scatter", "reduce_scatter_wide")
 EXCHANGES = ("all_gather", "all_to_all", "broadcast", "gather", "scatter")
 P2P = ("ring", "all_pairs")
 FAMILIES = {
     "all_reduce": ("all_reduce",),
-    "reduce": ("reduce", "reduce_scatter"),
+    "reduce": ("reduce", "reduce_scatter", "reduce_scatter_wide"),
     "exchange": EXCHANGES,
     "p2p": P2P,
 }
-_SCATTERED = ("reduce_scatter", "all_to_all", "scatter")
+_SCATTERED = ("reduce_scatter", "reduce_scatter_wide", "all_to_all", "scatter")
+WIDE_INPUTS = (torch.bfloat16, torch.float16)
 _ROOTED = ("reduce", "broadcast", "gather", "scatter")
 FACTOR = 1 / 3
 
@@ -88,6 +89,8 @@ def cases(
     roots = sorted({0, world_size - 1})
     for collective in FAMILIES[family]:
         for dtype, numel in itertools.product(dtypes, sizes):
+            if collective == "reduce_scatter_wide" and dtype not in WIDE_INPUTS:
+                continue
             offset = numel % 2
             if collective in REDUCTIONS:
                 for op in ops(dtype):
@@ -107,6 +110,8 @@ def random_cases(world_size: int, count: int, seed: int) -> list[Case]:
     for i in range(count):
         collective = rng.choice(REDUCTIONS + EXCHANGES + P2P)
         dtype = rng.choice((torch.bfloat16, torch.float32, torch.int32))
+        if collective == "reduce_scatter_wide":
+            dtype = rng.choice(WIDE_INPUTS)
         op = rng.choice(ops(dtype)) if collective in REDUCTIONS else ReduceOp.SUM
         out.append(
             Case(
@@ -141,6 +146,7 @@ def prepare(
     n = case.numel
     sizes = {
         "reduce_scatter": n,
+        "reduce_scatter_wide": n,
         "all_gather": world_size * n,
         "all_to_all": world_size * n,
         "gather": world_size * n if rank == case.root else 0,
@@ -150,7 +156,10 @@ def prepare(
     }
     if case.collective not in sizes or sizes[case.collective] == 0:
         return Buffers(x, None)
-    out = torch.zeros(sizes[case.collective], dtype=case.dtype)
+    wide = case.collective == "reduce_scatter_wide"
+    out = torch.zeros(
+        sizes[case.collective], dtype=torch.float32 if wide else case.dtype
+    )
     return Buffers(x, _world.guarded(out, device, offset))
 
 
@@ -161,7 +170,7 @@ def run(comm: Communicator, case: Case, b: Buffers) -> None:
         comm.all_reduce(b.input, case.op, factor=case.factor)
     elif c == "reduce":
         comm.reduce(b.input, case.root, case.op, factor=case.factor)
-    elif c == "reduce_scatter":
+    elif c in ("reduce_scatter", "reduce_scatter_wide"):
         comm.reduce_scatter(_out(b), b.input, case.op, factor=case.factor)
     elif c == "all_gather":
         comm.all_gather(_out(b), b.input)
@@ -204,9 +213,10 @@ def expected(
         return T.contract(xs, case.op, case.factor)
     if c == "reduce":
         return T.contract(xs, case.op, case.factor) if rank == root else xs[rank]
-    if c == "reduce_scatter":
+    if c in ("reduce_scatter", "reduce_scatter_wide"):
         parts = [x[rank * n : (rank + 1) * n] for x in xs]
-        return T.contract(parts, case.op, case.factor)
+        wide = torch.float32 if c == "reduce_scatter_wide" else None
+        return T.contract(parts, case.op, case.factor, wide)
     if c == "all_gather":
         return torch.cat(xs)
     if c == "all_to_all":

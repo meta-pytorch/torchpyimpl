@@ -228,8 +228,12 @@ class Communicator:
         *,
         factor: float | None = None,
     ) -> None:
-        self._check_reduction("reduce_scatter", op, factor, output, input)
-        self._check_sizes("reduce_scatter", input, output, self.world_size)
+        self._check_reduction("reduce_scatter", op, factor, input)
+        self._check("reduce_scatter", output)
+        _ops.check_output("reduce_scatter", input.dtype, output.dtype)
+        self._check_sizes(
+            "reduce_scatter", input, output, self.world_size, same_dtype=False
+        )
         if output.numel():
             self._run(self._reduce_scatter, output, input, op, factor or 1.0)
 
@@ -429,9 +433,9 @@ class Communicator:
     ) -> None:
         itemsize = tensor.element_size()
         vec_kernel = self._kernel(
-            reduce_scatter, tensor.dtype, VEC_BYTES // itemsize, op
+            reduce_scatter, tensor.dtype, VEC_BYTES // itemsize, op, tensor.dtype
         )
-        scalar_kernel = self._kernel(reduce_scatter, tensor.dtype, 1, op)
+        scalar_kernel = self._kernel(reduce_scatter, tensor.dtype, 1, op, tensor.dtype)
         work = _staged(tensor, VEC_BYTES)
         stream = self._stream()
         n = tensor.numel()
@@ -457,13 +461,16 @@ class Communicator:
         op: ReduceOp,
         scale: float,
     ) -> None:
-        itemsize = output.element_size()
+        itemsize = input.element_size()
         n = output.numel()
         unit = VEC_BYTES if n * itemsize % VEC_BYTES == 0 else itemsize
+        out_unit = unit // itemsize * output.element_size()
         src = _staged(input, unit)
-        dst = _staged(output, unit)
+        dst = _staged(output, out_unit)
         stream = self._stream()
-        kernel = self._kernel(reduce_scatter, output.dtype, unit // itemsize, op)
+        kernel = self._kernel(
+            reduce_scatter, input.dtype, unit // itemsize, op, output.dtype
+        )
         count = n * itemsize // unit
         self._reduce_launch(
             kernel,
@@ -475,6 +482,7 @@ class Communicator:
             unit,
             scale,
             stream,
+            out_unit,
         )
         if dst is not output:
             output.copy_(dst)
@@ -490,13 +498,14 @@ class Communicator:
         unit: int,
         scale: float,
         stream: int,
+        out_unit: int | None = None,
     ) -> None:
         slot = self._slot_bytes // unit
         for start in range(0, count, slot):
             n = min(slot, count - start)
             kernel(
                 src + start * unit,
-                dst + start * unit,
+                dst + start * (out_unit or unit),
                 self._scratch_ptr,
                 self._flag_ptr,
                 self.rank,
@@ -637,9 +646,15 @@ class Communicator:
             raise TypeError(f"{name}: the tensors must have the same dtype")
 
     def _check_sizes(
-        self, name: str, big: torch.Tensor, small: torch.Tensor, ratio: int
+        self,
+        name: str,
+        big: torch.Tensor,
+        small: torch.Tensor,
+        ratio: int,
+        *,
+        same_dtype: bool = True,
     ) -> None:
-        if big.dtype != small.dtype:
+        if same_dtype and big.dtype != small.dtype:
             raise TypeError(f"{name}: the tensors must have the same dtype")
         if big.numel() != ratio * small.numel():
             raise ValueError(

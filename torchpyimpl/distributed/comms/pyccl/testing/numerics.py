@@ -138,6 +138,7 @@ def contract(
     inputs: list[torch.Tensor],
     op: ReduceOp = ReduceOp.SUM,
     factor: float | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     dtype = inputs[0].dtype
     acc_dtype = ACC_DTYPES[dtype]
@@ -149,17 +150,18 @@ def contract(
             acc = torch.div(acc, len(inputs), rounding_mode="trunc").to(acc_dtype)
     if op is ReduceOp.PREMUL_SUM:
         acc = acc * torch.tensor(_factor(factor), dtype=torch.float64).to(acc_dtype)
-    return acc.to(dtype)
+    return acc.to(out_dtype or dtype)
 
 
 def contract_levels(
     groups: list[list[torch.Tensor]],
     op: ReduceOp = ReduceOp.SUM,
     factor: float | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     dtype = groups[0][0].dtype
     acc_dtype = ACC_DTYPES[dtype]
-    partials = [contract(g, LEVEL_ONE_OPS.get(op, op)) for g in groups]
+    partials = [contract(g, LEVEL_ONE_OPS.get(op, op), None, out_dtype) for g in groups]
     world_size = sum(len(g) for g in groups)
     acc = _fold(partials, op, acc_dtype)
     if op is ReduceOp.AVG:
@@ -169,7 +171,7 @@ def contract_levels(
             acc = torch.div(acc, world_size, rounding_mode="trunc").to(acc_dtype)
     if op is ReduceOp.PREMUL_SUM:
         acc = acc * torch.tensor(_factor(factor), dtype=torch.float64).to(acc_dtype)
-    return acc.to(dtype)
+    return acc.to(out_dtype or dtype)
 
 
 def sum_overflows(inputs: list[torch.Tensor]) -> torch.Tensor:

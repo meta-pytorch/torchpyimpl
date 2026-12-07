@@ -72,6 +72,7 @@ def _busbw(op: str, nbytes: int, us: float, size: int) -> float:
         "all_reduce": 2 * share,
         "all_to_all": share,
         "reduce_scatter": share,
+        "reduce_scatter_wide": share,
         "all_gather": share * size,
     }
     return nbytes / us / 1e3 * factor.get(op, 1.0)
@@ -86,13 +87,17 @@ def _ops(
     y = x.clone()
     if op == "all_reduce":
         return lambda: comm.all_reduce(x), lambda: dist.all_reduce(y)
-    if op == "reduce_scatter":
-        shard = torch.empty(n // size, dtype=dtype, device=comm.device)
-        ref_shard = torch.empty_like(shard)
-        return (
-            lambda: comm.reduce_scatter(shard, x),
-            lambda: dist.reduce_scatter_tensor(ref_shard, y),
+    if op.startswith("reduce_scatter"):
+        wide = op == "reduce_scatter_wide"
+        shard = torch.empty(
+            n // size, dtype=torch.float32 if wide else dtype, device=comm.device
         )
+        ref_shard = torch.empty_like(shard)
+
+        def nccl_reduce_scatter() -> None:
+            dist.reduce_scatter_tensor(ref_shard, y.float() if wide else y)
+
+        return lambda: comm.reduce_scatter(shard, x), nccl_reduce_scatter
     if op == "all_gather":
         part = x[: n // size]
         out = torch.empty_like(x)
@@ -127,6 +132,7 @@ def main() -> None:
             "all_to_all",
             "sendrecv",
             "reduce_scatter",
+            "reduce_scatter_wide",
             "all_gather",
         ],
         default="all_reduce",

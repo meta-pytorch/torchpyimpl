@@ -265,8 +265,9 @@ class MultiNodeCommunicator:
         factor: float | None = None,
     ) -> None:
         self._check("reduce_scatter", output, input)
-        self._check_sizes("reduce_scatter", input, output)
-        _ops.check("reduce_scatter", op, output.dtype, factor)
+        _ops.check_output("reduce_scatter", input.dtype, output.dtype)
+        self._check_sizes("reduce_scatter", input, output, same_dtype=False)
+        _ops.check("reduce_scatter", op, input.dtype, factor)
         if not output.numel():
             return
         if self.nodes == 1:
@@ -465,7 +466,7 @@ class MultiNodeCommunicator:
             return
         n = output.numel()
         ordered = input.view(self.world_size, n).index_select(0, self._order_index)
-        rail = torch.empty(self.nodes * n, dtype=input.dtype, device=self.device)
+        rail = torch.empty(self.nodes * n, dtype=output.dtype, device=self.device)
         self.local.reduce_scatter(rail, ordered.view(-1), LEVEL_ONE_OPS.get(op, op))
         self._net_reduce_scatter(output, rail, op, scale)
 
@@ -531,10 +532,11 @@ class MultiNodeCommunicator:
     ) -> None:
         layout, t = self._net()
         itemsize = input.element_size()
+        widen = output.element_size() // itemsize
         shard = output.numel() * itemsize
         unit = VEC_BYTES if shard % VEC_BYTES == 0 else itemsize
         src = _aligned(input, unit)
-        out = _aligned(output, unit, copy=False)
+        out = _aligned(output, unit * widen, copy=False)
         kernel = self._kernel(
             net_pipeline.reduce_scatter_kernel,
             self.nodes,
@@ -543,6 +545,7 @@ class MultiNodeCommunicator:
             input.dtype,
             unit // itemsize,
             int(op),
+            output.dtype,
             self._lag,
             self._bounded,
         )
@@ -802,8 +805,15 @@ class MultiNodeCommunicator:
             stream,
         )
 
-    def _check_sizes(self, name: str, big: torch.Tensor, small: torch.Tensor) -> None:
-        if big.dtype != small.dtype:
+    def _check_sizes(
+        self,
+        name: str,
+        big: torch.Tensor,
+        small: torch.Tensor,
+        *,
+        same_dtype: bool = True,
+    ) -> None:
+        if same_dtype and big.dtype != small.dtype:
             raise TypeError(f"{name}: the tensors must have the same dtype")
         if big.numel() != self.world_size * small.numel():
             raise ValueError(

@@ -60,7 +60,7 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 |---|---|
 | `all_reduce(tensor, op, factor=None)` | in place |
 | `reduce(tensor, root, op, factor=None)` | in place on the root; other ranks do not change `tensor` |
-| `reduce_scatter(output, input, op, factor=None)` | `input` has `W * output.numel()` elements |
+| `reduce_scatter(output, input, op, factor=None)` | `input` has `W * output.numel()` elements. `output` can be fp32 for a bf16 or fp16 `input` |
 | `all_gather(output, input)` | `output` has `W * input.numel()` elements |
 | `all_to_all(output, input)` | equal parts of `numel / W` elements |
 | `broadcast(tensor, root)` | in place |
@@ -101,6 +101,43 @@ the `AVG` or `PREMUL_SUM` scale one time, and round one time to the input dtype.
 Thus the selection of an algorithm never changes a result, and all ranks get the
 same bits. `MIN`, `MAX` and the integer ops follow the semantics of NCCL. See
 [verification.md](verification.md).
+
+### A reduce-scatter to fp32
+
+`reduce_scatter` accepts an fp32 `output` for a bf16 or fp16 `input`. The
+ranks send their input in the input dtype. The sum is in fp32, as for a bf16
+output, but the result is the fp32 sum with no rounding to bf16. The oracle is
+`testing.contract(..., out_dtype=torch.float32)`.
+
+With more than one GPU on each node, the partial sum of a node is a sum of
+input values, and it does not fit in the input dtype. The partials therefore
+stay in fp32 on the network (`testing.contract_levels(..., out_dtype=...)`).
+Inside the node, the GPUs send the input dtype. With one GPU on each node, the
+network carries the input dtype. A bf16 partial would lose the small values:
+1.0 + 2^-8 is 1.0 in bf16, so the result would change with the number of GPUs
+on each node.
+
+With NCCL, the same result needs a cast of the input to fp32 and a reduce-scatter
+of fp32, so every transfer is fp32 and the cast reads and writes the full input.
+The c10d backend accepts the mixed dtypes in `reduce_scatter_tensor`:
+
+```python
+dist.reduce_scatter_tensor(grad_shard_fp32, grads_bf16)
+```
+
+Measured (bf16 input, CUDA graphs, time in us; NCCL is a cast and an fp32
+reduce-scatter):
+
+| Input bytes | 1 node, 2 GPUs pyccl | NCCL | 1x1 hosts pyccl | NCCL | 2x2 hosts pyccl | NCCL |
+|---|---|---|---|---|---|---|
+| 1 MiB | 20 | 18 | 94 | 97 | 119 | 145 |
+| 16 MiB | 33 | 63 | 181 | 311 | 246 | 299 |
+| 64 MiB | 113 | 206 | 456 | 1168 | 727 | 694 |
+| 256 MiB | 424 | 735 | 1631 | 4002 | 2721 | 2388 |
+
+With 2 GPUs on each host, the fp32 partials double the network bytes, and the
+local and network steps run in series, so the large 2x2 calls are slower than
+NCCL.
 
 ## The scratch layout
 
