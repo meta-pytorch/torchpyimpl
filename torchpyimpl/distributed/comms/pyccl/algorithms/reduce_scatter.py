@@ -26,21 +26,14 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     CUTE_DTYPES,
     debug_delay,
     finish,
+    launch_blocks,
     raw_stream,
     reduce_vectors,
     THREADS,
     vec_tensor,
     WARMUP,
 )
-from torchpyimpl.distributed.comms.pyccl.device.sync import (
-    block_barrier,
-    FLAG_BLOCKS,
-    peer_base,
-)
-
-
-SMALL_LAUNCH_BLOCKS: int = 128
-LARGE_LAUNCH_VECTORS: int = (64 << 20) // 16
+from torchpyimpl.distributed.comms.pyccl.device.sync import block_barrier, peer_base
 
 
 @cute.kernel
@@ -155,9 +148,7 @@ def _launch(
 
 
 def blocks(n_vec: int, sources: int = 1) -> int:
-    large = n_vec * sources >= LARGE_LAUNCH_VECTORS
-    cap = FLAG_BLOCKS if large else SMALL_LAUNCH_BLOCKS
-    return max(1, min(cap, -(-n_vec // THREADS)))
+    return launch_blocks(n_vec, n_vec * sources)
 
 
 @cache

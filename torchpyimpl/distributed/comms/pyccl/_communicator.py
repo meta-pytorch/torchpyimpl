@@ -556,7 +556,7 @@ class Communicator:
                 slot,
                 self._timeout_ns,
                 *self._debug_delay,
-                exchange.blocks(n),
+                exchange.blocks(n, self.world_size),
                 stream,
             )
         if output is not None and dst is not None and dst is not output:

@@ -527,11 +527,11 @@ Reduce-scatter and all-gather (the bytes are the larger tensor):
 | 4 KiB | 45 | 65 | 57 | 97 | 49 | 65 | 61 | 97 |
 | 1 MiB | 93 | 162 | 117 | 132 | 94 | 164 | 114 | 133 |
 | 16 MiB | 179 | 195 | 193 | 249 | 192 | 269 | 180 | 251 |
-| 64 MiB | 447 | 610 | 388 | 421 | 472 | 831 | 385 | 411 |
-| 256 MiB | 1560 | 2112 | 1256 | 1202 | 1629 | 3056 | 1360 | 1209 |
+| 64 MiB | 447 | 610 | 388 | 421 | 472 | 831 | 384 | 412 |
+| 256 MiB | 1560 | 2112 | 1256 | 1202 | 1629 | 3056 | 1251 | 1265 |
 
 The local step of a 2x2 reduce-scatter or all-gather does not overlap the
-network step yet, so at 256 MiB these are about 10% slower than NCCL.
+network step yet.
 
 Send and receive with a peer on the other host (each rank sends and receives
 the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
