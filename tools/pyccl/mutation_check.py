@@ -26,6 +26,9 @@ COMMON = f"{ALGO}/_common.py"
 SYNC = f"{PKG}/device/sync.py"
 COMM = f"{PKG}/_communicator.py"
 NUMERICS = f"{PKG}/testing/numerics.py"
+NET = f"{ALGO}/net.py"
+NET_P2P = f"{ALGO}/net_p2p.py"
+NET_PIPE = f"{ALGO}/net_pipeline.py"
 BARRIER_0 = (
     "        block_barrier(flag_table, rank, 0, deadline, world_size, bounded)\n"
 )
@@ -34,6 +37,7 @@ BARRIER_1 = (
 )
 DELAYS = "injected_delays"
 VIRTUAL = "virtual_ranks_match"
+NET_RS = "net_reduce_scatter or net_mixed"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,6 +177,82 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if tail:\n            tail_ptr",
         "        if False:\n            tail_ptr",
         "contract",
+    ),
+    Mutant(
+        "net p2p: the receiver reads the next slot",
+        NET_P2P,
+        "            p = (received + w) % Int64(slots)",
+        "            p = (received + w + Int64(1)) % Int64(slots)",
+        "net_p2p",
+    ),
+    Mutant(
+        "net p2p: the sender uses a slot one credit early",
+        NET_P2P,
+        "                while sent + w - credited >= Int64(slots):",
+        "                while sent + w - credited >= Int64(slots + 1):",
+        "net_p2p",
+    ),
+    Mutant(
+        "net p2p: the receiver sends no credit",
+        NET_P2P,
+        "            if tidx == 0:\n                _post(\n                    table,\n"
+        "                    state,\n                    row,\n                    Int64(0),",
+        "            if tidx < 0:\n                _post(\n                    table,\n"
+        "                    state,\n                    row,\n                    Int64(0),",
+        "net_p2p_delivers",
+    ),
+    Mutant(
+        "net reduce-scatter: reduce before the data arrives",
+        NET_PIPE,
+        "                    _receive_all(\n                        table, state, err, k, "
+        "deadline, nodes, per_peer, bounded\n                    )\n"
+        "                    bases = []",
+        "                    bases = []",
+        NET_RS,
+    ),
+    Mutant(
+        "net reduce-scatter: no credit after the reduce",
+        NET_PIPE,
+        "vec_tensor(dst, u, out_dtype, vec).store(res)\n"
+        "                    cute.arch.sync_threads()\n                    _credit_all(",
+        "vec_tensor(dst, u, out_dtype, vec).store(res)\n"
+        "                    cute.arch.sync_threads()\n                    if tidx < 0:\n"
+        "                        _credit_all(",
+        NET_RS,
+    ),
+    Mutant(
+        "net reduce-scatter: round the fp32 output to the input dtype",
+        NET_PIPE,
+        "finish(accs[r], scale, acc_t, out_dtype, op, world_size)",
+        "finish(accs[r], scale, acc_t, dtype, op, world_size).to(out_dtype)",
+        "net_reduce_scatter_to_float32",
+    ),
+    Mutant(
+        "net all-gather: copy before the data arrives",
+        NET_PIPE,
+        "                    _receive_all(\n                        table, state, err, k, "
+        "deadline, nodes, per_peer, bounded\n                    )\n"
+        "                    for q in cutlass.range_constexpr(nodes - 1):\n"
+        "                        n = _peer_node(q, me)\n                        if (root",
+        "                    for q in cutlass.range_constexpr(nodes - 1):\n"
+        "                        n = _peer_node(q, me)\n                        if (root",
+        "net_all_gather or net_mixed",
+    ),
+    Mutant(
+        "net all-reduce: reduce before the reduce-scatter data arrives",
+        NET,
+        "                    wl = cutlass.min(wlen, nbytes - base)\n"
+        "                    if tidx == 0:\n",
+        "                    wl = cutlass.min(wlen, nbytes - base)\n"
+        "                    if tidx < 0:\n",
+        "net_all_reduce",
+    ),
+    Mutant(
+        "net LL: read the words without the call number check",
+        NET,
+        "                    while (v >> Int64(32)) != flag:",
+        "                    while (v >> Int64(32)) != (v >> Int64(32)):",
+        "net_all_reduce",
     ),
     Mutant(
         "oracle: fold starts from +0",

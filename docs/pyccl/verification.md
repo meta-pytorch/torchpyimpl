@@ -195,6 +195,15 @@ python tools/pyccl/mutation_check.py -k p2p
 | `PREMUL_SUM`: ignore the factor | the contract tests |
 | Barrier: the wait does not wait | the tests with injected delays |
 | Communicator: drop the elements after the last full vector | the contract tests |
+| Network p2p: the receiver reads the next slot | `test_net_p2p_*` |
+| Network p2p: the sender uses a slot one credit early | `test_net_p2p_*` |
+| Network p2p: the receiver sends no credit | `test_net_p2p_delivers_bytes` (deadline) |
+| Network reduce-scatter: reduce before the data arrives | network reduce-scatter and mixed tests |
+| Network reduce-scatter: no credit after the reduce | network reduce-scatter and mixed tests |
+| Network reduce-scatter: round an fp32 output to the input dtype | `test_net_reduce_scatter_to_float32` |
+| Network all-gather: copy before the data arrives | network all-gather and mixed tests |
+| Network all-reduce: reduce before the data arrives | `test_net_all_reduce_matches_contract` |
+| Network LL: no check of the call number | `test_net_all_reduce_matches_contract` |
 | Oracle: the fold starts from +0 | `test_numerics.py` |
 | Oracle: a `MIN` or `MAX` tie keeps the first operand | `test_numerics.py` |
 
