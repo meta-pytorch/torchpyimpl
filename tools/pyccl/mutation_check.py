@@ -125,8 +125,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "p2p rounds: receives use the send distance",
         COMM,
-        "((sends, 0, 1), (recvs, 1, -1))",
-        "((sends, 0, 1), (recvs, 1, 1))",
+        "measure(rank, peer) if side == 0 else measure(peer, rank)",
+        "measure(rank, peer) if side == 0 else measure(rank, peer)",
         f"{VIRTUAL} and p2p",
     ),
     Mutant(
