@@ -414,6 +414,72 @@ def test_net_exchange_collectives(tmp_path: pathlib.Path) -> None:
         assert all(c["equal"] and c["guards"] for c in case), case
 
 
+def _misaligned_cases(rank: int, size: int, store: dist.Store) -> list[dict[str, Any]]:
+    comm = _comm(rank, size, store)
+    results = []
+    for n in (1000, 4096):
+        inputs = [_input(r, n, torch.bfloat16, ReduceOp.SUM) for r in range(size)]
+        out = _world.guarded(
+            torch.zeros(size * n, dtype=torch.bfloat16), comm.device, rank
+        )
+        comm.all_gather(out, inputs[rank].to(comm.device))
+        x = _world.guarded(inputs[rank], comm.device, rank)
+        comm.broadcast(x, 0)
+        torch.cuda.synchronize()
+        for name, view, expect in (
+            ("all_gather", out, torch.cat(inputs)),
+            ("broadcast", x, inputs[0]),
+        ):
+            result = _world.compare(view, expect)
+            result.update(
+                case=f"{name} n={n} offset={rank}", guards=_world.guards_intact(view)
+            )
+            results.append(result)
+    comm.close()
+    return results
+
+
+@needs_net
+def test_net_small_collectives_with_one_misaligned_rank(
+    tmp_path: pathlib.Path,
+) -> None:
+    ranks = _world.run(_misaligned_cases, 2, tmp_path)
+    for case in zip(*ranks):
+        assert all(c["equal"] and c["guards"] for c in case), case
+
+
+def test_part_bytes_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="part_bytes"):
+        MultiNodeCommunicator(dist.HashStore(), 0, 1, 0, part_bytes=0)
+
+
+def _parts_cases(rank: int, size: int, store: dist.Store) -> list[dict[str, Any]]:
+    comm = MultiNodeCommunicator(
+        store,
+        rank,
+        size,
+        rank,
+        node=f"node{rank}",
+        part_bytes=64 << 10,
+        timeout=timedelta(seconds=60),
+    )
+    results = []
+    for dtype in (torch.bfloat16, torch.int64):
+        for n in (4096, 300_001):
+            inputs = [_input(r, n, dtype, ReduceOp.SUM) for r in range(size)]
+            for root in range(size):
+                results += _gather_scatter(comm, inputs, rank, root)
+    comm.close()
+    return results
+
+
+@needs_net
+def test_net_gather_and_scatter_in_parts(tmp_path: pathlib.Path) -> None:
+    ranks = _world.run(_parts_cases, 2, tmp_path)
+    for case in zip(*ranks):
+        assert all(c["equal"] and c["guards"] for c in case), case
+
+
 def _reduce_scatter_cases(
     rank: int, size: int, store: dist.Store
 ) -> list[dict[str, Any]]:

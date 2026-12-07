@@ -512,6 +512,17 @@ The results are the same on all ranks.
   node uses one point-to-point link for each other node, and each other rank
   uses one link. The first `gather` or `scatter` with a root makes the links,
   so do it one time before a CUDA graph capture.
+- From 64 MiB (`part_bytes`, default 32 MiB, times 2), `gather` and
+  `scatter` split the elements of each rank into 2 to 4 parts, with the same
+  cuts on all ranks. On the root node, the local scatter of a part runs at the
+  same time as the network sends of the previous part, on a second stream.
+  For `gather`, the network receives run first on the second stream, and the
+  local gather of a part starts when its receives are done. CUDA events join
+  the streams, so this also works in a CUDA graph.
+- `reduce_scatter` and `all_gather` do not use parts. A version with 2 to 4
+  parts, where the local step of one part ran at the same time as the network
+  step of another part, was slower on 2x2. Each network step has a fixed cost
+  of about 110 us, and each part pays it again.
 - `batch_p2p` sends the transfers between ranks on the same node with the
   `Communicator` first. Then it sends the transfers to other nodes on links
   (see the next section).
@@ -578,6 +589,7 @@ writes and credits, then waits for all ranks, then destroys the queue pairs.
 | `PYCCL_NET_QPS_PER_NIC` | The queue pairs for each NIC and peer node. |
 | `net_chunk_bytes`, `net_lag`, `ll_bytes` | Arguments of `MultiNodeCommunicator` for the collectives. |
 | `p2p_chunk_bytes`, `p2p_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the links. |
+| `part_bytes` | Argument of `MultiNodeCommunicator`: the minimum size of a part of `all_reduce`, `gather` and `scatter` (default 32 MiB). |
 
 pyccl reads the NCCL names from the environment and then from
 `/etc/nccl.conf`.
@@ -622,8 +634,18 @@ Reduce-scatter and all-gather (the bytes are the larger tensor):
 | 64 MiB | 447 | 610 | 388 | 421 | 472 | 831 | 384 | 412 |
 | 256 MiB | 1560 | 2112 | 1256 | 1202 | 1629 | 3056 | 1251 | 1265 |
 
-The local step of a 2x2 reduce-scatter or all-gather does not overlap the
-network step yet.
+The 2x2 reduce-scatter and all-gather in parts, with the overlap of the
+local and network steps, took 452 us and 451 us at 64 MiB, and 1345 us and
+1284 us at 256 MiB. So pyccl does not use parts for them.
+
+Gather and scatter between nodes (bf16, CUDA graphs, time in us; the bytes are
+the larger tensor; root 0):
+
+| Bytes | gather 2x2 pyccl | NCCL | scatter 2x2 pyccl | NCCL |
+|---|---|---|---|---|
+| 16 MiB | 54 | 192 | 51 | 121 |
+| 64 MiB | 182 | 482 | 175 | 263 |
+| 256 MiB | 738 | 1541 | 765 | 811 |
 
 Send and receive with a peer on the other host (each rank sends and receives
 the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
@@ -689,10 +711,8 @@ different from NCCL, and the parameters differ by at most 5e-7.
 ## Not yet in pyccl
 
 - All-to-all with parts of different sizes.
-- Between nodes: an overlap of the local and network steps of
-  `reduce_scatter` and `all_gather`. `batch_p2p` does
-  the local transfers before the network transfers, and does one network
-  transfer in each direction at a time.
+- Between nodes: `batch_p2p` does the local transfers before the network
+  transfers, and does one network transfer in each direction at a time.
 - Links for many peers: each peer uses 32 MiB and 32 queue pairs. A large
   `all_to_all` on many nodes needs a smaller `p2p_chunk_bytes`.
 - A two-shot with warp specialization, so that the push, the reduce and the copy

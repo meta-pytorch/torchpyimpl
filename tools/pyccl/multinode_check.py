@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import os
 import random
 import sys
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 import torch
 import torch.distributed as dist
@@ -153,6 +154,57 @@ def graphs(c: Checker) -> None:
             c.check(f"graph all_to_all/{n}/{step}/{rank}", out, expect)
 
 
+def _captured(fn: Callable[[], None]) -> torch.cuda.CUDAGraph:
+    fn()
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        fn()
+    torch.cuda.synchronize()
+    return graph
+
+
+def part_graphs(c: Checker) -> None:
+    comm = c.comm
+    rank, w = comm.rank, comm.world_size
+    groups = comm.topology.nodes
+    root = w - 1
+    n = (100 << 20) // 4 // w + 4
+    big = torch.zeros(w * n, device=comm.device)
+    small = torch.zeros(n, device=comm.device)
+    rs_out = torch.zeros(n, device=comm.device)
+    ag_out = torch.zeros(w * n, device=comm.device)
+    g_out = torch.zeros(w * n, device=comm.device)
+    s_out = torch.zeros(n, device=comm.device)
+
+    def run() -> None:
+        comm.reduce_scatter(rs_out, big)
+        comm.all_gather(ag_out, small)
+        comm.gather(g_out if rank == root else None, small, root)
+        comm.scatter(s_out, big if rank == root else None, root)
+
+    graph = _captured(run)
+    for step in range(2):
+        inputs = [
+            make(r + 10 * step, w * n, torch.float32, ReduceOp.SUM) for r in range(w)
+        ]
+        big.copy_(inputs[rank])
+        small.copy_(inputs[rank][:n])
+        g_out.zero_()
+        graph.replay()
+        slots = [[inputs[q].view(w, n)[rank] for q in g] for g in groups]
+        c.check(f"graph reduce_scatter/{n}/{step}", rs_out, T.contract_levels(slots))
+        shards = torch.cat([x[:n] for x in inputs])
+        c.check(f"graph all_gather/{n}/{step}", ag_out, shards)
+        expect = shards if rank == root else torch.zeros(w * n)
+        c.check(f"graph gather/{n}/{step}", g_out, expect)
+        c.check(
+            f"graph scatter/{n}/{step}", s_out, inputs[root][rank * n : (rank + 1) * n]
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sizes", type=int, nargs="*", default=list(SIZES))
@@ -237,18 +289,58 @@ def main() -> int:
                     part,
                     whole[rank * n : (rank + 1) * n],
                 )
-    for dtype in (torch.bfloat16, torch.float32):
-        n = (64 << 20) // dtype.itemsize // w
+    for dtype, total, extra in itertools.product(
+        (torch.bfloat16, torch.float32), (64 << 20, 100 << 20, 200 << 20), (0, 40)
+    ):
+        if total == 64 << 20 and extra:
+            continue
+        n = total // dtype.itemsize // w + extra
         inputs = [make(r, w * n, dtype, ReduceOp.SUM) for r in range(w)]
         out = torch.empty(n, dtype=dtype, device=comm.device)
         comm.reduce_scatter(out, inputs[rank].cuda())
         slots = [[inputs[q].view(w, n)[rank] for q in g] for g in groups]
-        c.check(f"large reduce_scatter/{dtype}", out, T.contract_levels(slots))
+        c.check(f"large reduce_scatter/{dtype}/{n}", out, T.contract_levels(slots))
         out = torch.empty(w * n, dtype=dtype, device=comm.device)
         comm.all_gather(out, inputs[rank][:n].cuda())
-        c.check(f"large all_gather/{dtype}", out, torch.cat([x[:n] for x in inputs]))
+        c.check(
+            f"large all_gather/{dtype}/{n}", out, torch.cat([x[:n] for x in inputs])
+        )
+        shift = rank % 2
+        buf = torch.empty(w * n + 8, dtype=dtype, device=comm.device)
+        src = buf[shift : shift + w * n]
+        src.copy_(inputs[rank])
+        out = torch.empty(n + 8, dtype=dtype, device=comm.device)[shift : shift + n]
+        comm.reduce_scatter(out, src)
+        c.check(
+            f"large reduce_scatter odd ranks misaligned/{dtype}/{n}",
+            out,
+            T.contract_levels(slots),
+        )
+        part = buf[shift : shift + n]
+        part.copy_(inputs[rank][:n])
+        out = torch.empty(w * n + 8, dtype=dtype, device=comm.device)[
+            shift : shift + w * n
+        ]
+        comm.all_gather(out, part)
+        c.check(
+            f"large all_gather odd ranks misaligned/{dtype}/{n}",
+            out,
+            torch.cat([x[:n] for x in inputs]),
+        )
+    n = (100 << 20) // 4 // w + 3
+    inputs = [make(r, n, torch.float32, ReduceOp.SUM) for r in range(w)]
+    for root in range(w):
+        out = torch.zeros(w * n, device=comm.device)
+        comm.gather(out if rank == root else None, inputs[rank].cuda(), root)
+        expect = torch.cat(inputs) if rank == root else torch.zeros_like(out)
+        c.check(f"large gather/{n}/{root}", out, expect)
+        whole = torch.cat(inputs[root:] + inputs[:root])
+        part = torch.zeros(n, device=comm.device)
+        comm.scatter(part, whole.cuda() if rank == root else None, root)
+        c.check(f"large scatter/{n}/{root}", part, whole[rank * n : (rank + 1) * n])
     point_to_point(c, P2P_SIZES)
     graphs(c)
+    part_graphs(c)
     comm.barrier()
     torch.cuda.synchronize()
     store.set(f"failures/{rank}", str(c.failures))
