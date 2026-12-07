@@ -147,7 +147,8 @@ The scratch buffer has an IN half and an OUT half. Each half has `world_size`
 regions of the same size. Region `s` of each half is written only by rank `s`:
 
 - Before barrier 0 of a collective, a rank writes only region `rank` of the IN
-  half of its peers (or its own).
+  half of its peers (or its own; the exchange collectives do not use their
+  own region).
 - Two-shot writes its results to region `rank` of the OUT half of its peers,
   after barrier 0. It reads the OUT half after barrier 1.
 - A send writes region `rank` of the IN half of the receiver.
@@ -222,9 +223,16 @@ All-gather, all-to-all, broadcast, gather and scatter use one kernel with a
 compile-time pattern:
 
 1. Each sender writes its part for rank `q` to IN region `rank` of rank `q`.
+   A rank writes its own part directly to its output, not to its own IN
+   region. An in-place broadcast root does not copy at all.
 2. Barrier 0.
-3. Each receiver copies IN region `p` to part `p` of its output.
+3. Each receiver copies IN region `p` to part `p` of its output, for each
+   peer `p`.
 4. Barrier 1.
+
+All-gather and broadcast read each input vector one time and write it to all
+targets in the same loop step. The other loads of that vector come from the
+L1 cache. Gather writes only to the root, so its loop has one target.
 
 The copy unit is 16, 8, 4, 2 or 1 bytes, from the size of a part. A part that is
 not 16-byte aligned on one rank goes through a staging buffer, so that all
