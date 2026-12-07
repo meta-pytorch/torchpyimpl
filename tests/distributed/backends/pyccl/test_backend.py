@@ -156,7 +156,7 @@ def _point_to_point(
 
 
 @_world.pyccl_worker
-def _movement_worker(rank: int, size: int, point_to_point: bool) -> None:
+def _movement_worker(rank: int, size: int) -> None:
     dev = torch.device("cuda", rank)
     root = size - 1
     for dtype in (torch.bfloat16, torch.int8, torch.float64):
@@ -173,11 +173,7 @@ def _movement_worker(rank: int, size: int, point_to_point: bool) -> None:
         dist.all_gather(outs, small[rank].to(dev))
         _same(torch.cat(outs), torch.cat(small), "all_gather")
 
-        if point_to_point:
-            _point_to_point(rank, size, dev, xs, n)
-        else:
-            with pytest.raises(NotImplementedError, match="between nodes"):
-                dist.all_to_all_single(torch.empty_like(x), x)
+        _point_to_point(rank, size, dev, xs, n)
 
         b = small[rank].to(dev)
         dist.broadcast(b, src=root)
@@ -197,7 +193,7 @@ def _movement_worker(rank: int, size: int, point_to_point: bool) -> None:
 
 @pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
 def test_data_movement_matches_the_inputs(nodes: int) -> None:
-    _world.spawn(_movement_worker, nodes == 1, nodes=nodes)
+    _world.spawn(_movement_worker, nodes=nodes)
 
 
 @_world.pyccl_worker

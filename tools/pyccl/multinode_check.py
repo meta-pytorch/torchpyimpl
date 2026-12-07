@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import random
 import sys
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -34,6 +35,7 @@ OPS: tuple[ReduceOp, ...] = (
 )
 SIZES: tuple[int, ...] = (1, 3, 1000, 4096, 65537, 1 << 20, 9 << 20, 33 << 20)
 GATHER_SIZES: tuple[int, ...] = (1, 1000, 65537, 1 << 20)
+P2P_SIZES: tuple[int, ...] = (1, 333, 4096, 65537, 3 << 20, 9 << 20)
 
 
 def make(rank: int, n: int, dtype: torch.dtype, op: ReduceOp) -> torch.Tensor:
@@ -76,6 +78,62 @@ class Checker:
             for r in range(self.comm.world_size)
         }
         return len(digests) == 1
+
+
+def point_to_point(c: Checker, sizes: tuple[int, ...]) -> None:
+    comm = c.comm
+    rank, w = comm.rank, comm.world_size
+    for dtype in (torch.bfloat16, torch.int64, torch.uint8):
+        for n in sizes:
+            inputs = [make(r, w * n, dtype, ReduceOp.SUM) for r in range(w)]
+            out = torch.empty(w * n, dtype=dtype, device=comm.device)
+            comm.all_to_all(out, inputs[rank].cuda())
+            expect = torch.cat([x.view(w, n)[rank] for x in inputs])
+            c.check(f"all_to_all/{dtype}/{n}", out, expect)
+            gen = random.Random(n)
+            pairs = [tuple(gen.sample(range(w), 2)) for _ in range(3 * w)]
+            sizes_of = [(n * (i + 1)) % (n + 17) + 1 for i in range(len(pairs))]
+            sends, recvs, expect_parts, outs = [], [], [], []
+            for i, (a, b) in enumerate(pairs):
+                part = make(a + 100 * i, sizes_of[i], dtype, ReduceOp.SUM)
+                if rank == a:
+                    sends.append((part.cuda(), b))
+                if rank == b:
+                    outs.append(torch.empty(sizes_of[i], dtype=dtype, device="cuda"))
+                    recvs.append((outs[-1], a))
+                    expect_parts.append(part)
+            comm.batch_p2p(sends, recvs)
+            if outs:
+                c.check(
+                    f"batch_p2p/{dtype}/{n}/{rank}",
+                    torch.cat(outs),
+                    torch.cat(expect_parts),
+                )
+
+
+def graphs(c: Checker) -> None:
+    comm = c.comm
+    rank, w = comm.rank, comm.world_size
+    for n in (1000, 1 << 20):
+        x = torch.zeros(w * n, dtype=torch.bfloat16, device=comm.device)
+        out = torch.empty_like(x)
+        comm.all_to_all(out, x)
+        torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            comm.all_to_all(out, x)
+        torch.cuda.synchronize()
+        for step in range(3):
+            inputs = [
+                make(r + 10 * step, w * n, torch.bfloat16, ReduceOp.SUM)
+                for r in range(w)
+            ]
+            x.copy_(inputs[rank])
+            graph.replay()
+            expect = torch.cat([v.view(w, n)[rank] for v in inputs])
+            c.check(f"graph all_to_all/{n}/{step}/{rank}", out, expect)
 
 
 def main() -> int:
@@ -133,6 +191,8 @@ def main() -> int:
                 x = inputs[rank].cuda()
                 comm.broadcast(x, root)
                 c.check(f"broadcast/{dtype}/{n}/{root}", x, inputs[root])
+    point_to_point(c, P2P_SIZES)
+    graphs(c)
     comm.barrier()
     torch.cuda.synchronize()
     store.set(f"failures/{rank}", str(c.failures))

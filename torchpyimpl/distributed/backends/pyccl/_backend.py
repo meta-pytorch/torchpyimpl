@@ -81,6 +81,9 @@ class PycclBackend(BackendBase):
     def getBackendName(self) -> str:
         return BACKEND_NAME
 
+    def shutdown(self) -> None:
+        self._comm.close()
+
     @property
     def device(self) -> torch.device:
         return self._device

@@ -31,7 +31,7 @@ from __future__ import annotations
 ) = range(20)
 FIELDS: int = 24
 
-PI, SQ_DONE, CQ_PI, CQ_CI, RQ_PI, RCQ_CI = range(6)
+PI, SQ_DONE, CQ_PI, CQ_CI, RQ_PI, RCQ_CI, SENT = range(7)
 STATE: int = 8
 
 ERR_CODE, ERR_ROW, ERR_A, ERR_B = range(4)

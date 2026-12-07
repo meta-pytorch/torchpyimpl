@@ -24,7 +24,8 @@ torchpyimpl/distributed/comms/pyccl/
     reduce_scatter.py  reduce-scatter and reduce kernel
     exchange.py        all-gather, all-to-all, broadcast, gather, scatter
     p2p.py             send and receive kernel
-    net.py             network kernels: barrier, pipelined and LL all-reduce
+    net_p2p.py         send and receive kernel between nodes
+    net.py             network kernels: barrier, flush, pipelined and LL all-reduce
     net_pipeline.py    pipelined network reduce-scatter and all-gather
   device/
     sync.py            flags, block barrier, point-to-point flags, deadlines
@@ -366,7 +367,10 @@ The results are the same on all ranks.
   tensor does not change.
 - `gather` is an `all_gather`, and `scatter` is a `broadcast` of all the parts.
   These send more data than necessary.
-- `all_to_all` and `batch_p2p` between nodes raise `NotImplementedError`.
+- `batch_p2p` sends the transfers between ranks on the same node with the
+  `Communicator` first. Then it sends the transfers to other nodes on links
+  (see the next section).
+- `all_to_all` is a `batch_p2p` with each peer and a local copy.
 
 The pipelined reduce-scatter and all-gather have the same windows, lag and
 slots as the all-reduce, but no second phase. Thus they send a credit (a
@@ -381,6 +385,43 @@ The exchange kernel that these collectives used before had no credits. A rank
 could write the next chunk into a peer area while the peer still reduced the
 previous chunk. A full test run found this race one time.
 
+### Send and receive between nodes
+
+A link connects two ranks on different nodes directly. The two ranks can be on
+different rails, because the test fabric routes between rails at full speed.
+A rank makes a link at its first transfer with that peer. The two ranks make
+their links in the order of the peer rank, so two ranks never wait for each
+other in a cycle. A link cannot start in a CUDA graph capture. Do one transfer
+with each peer before the capture.
+
+Each link has 8 queue pairs for each NIC and direction (`p2p_qps_per_nic`).
+Each direction uses its own queue pairs, so that a receive completion is always
+of one type. The link buffer has a send area and a receive area. Each area has
+4 slots of 4 MiB (`p2p_chunk_bytes`), so each peer uses 32 MiB of device memory.
+
+The kernel `algorithms/net_p2p.py` does one send and one receive. Each queue
+pair is a lane with its own CTA:
+
+1. The sender waits until fewer than 4 windows are not yet freed. Then it
+   copies its part of the window into a free slot of the send area.
+2. The sender writes the part into the same slot of the peer's receive area
+   with an RDMA write with immediate.
+3. The receiver waits for the receive completion and copies the part into the
+   tensor.
+4. The receiver sends a zero-length write with immediate back on the same
+   queue pair. This credit tells the sender that the slot is free in both
+   areas.
+
+The window counts stay in the link state between calls. Thus a send ends when
+its last window is in the network, and the next call can start at once.
+`batch_p2p` puts the transfers to other nodes in rounds, as on one node. The
+round of a transfer uses a distance in node and local rank. Thus in an
+all-to-all, each rank sends to one rank and receives from one rank in each
+round.
+
+`close` (and the backend `shutdown`) waits until the network acknowledges all
+writes and credits, then waits for all ranks, then destroys the queue pairs.
+
 ### Settings
 
 | Setting | Use |
@@ -390,7 +431,8 @@ previous chunk. A full test run found this race one time.
 | `PYCCL_NET_TC`, then `NCCL_IB_TC` | The traffic class of the queue pairs. |
 | `PYCCL_NET_GID_INDEX`, then `NCCL_IB_GID_INDEX` | The GID index. The default is the RoCE v2 GID that is not link-local. |
 | `PYCCL_NET_QPS_PER_NIC` | The queue pairs for each NIC and peer node. |
-| `net_chunk_bytes`, `net_lag`, `ll_bytes` | Arguments of `MultiNodeCommunicator`. |
+| `net_chunk_bytes`, `net_lag`, `ll_bytes` | Arguments of `MultiNodeCommunicator` for the collectives. |
+| `p2p_chunk_bytes`, `p2p_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the links. |
 
 pyccl reads the NCCL names from the environment and then from
 `/etc/nccl.conf`.
@@ -401,11 +443,15 @@ pyccl reads the NCCL names from the environment and then from
   node.
 - `tools/pyccl/multinode_check.py` runs with torchrun on more than one host.
   It compares each collective with `testing.contract_levels` and checks that
-  all ranks have the same result.
+  all ranks have the same result. It also checks `all_to_all`, random
+  `batch_p2p` sets and an `all_to_all` in a CUDA graph.
 - `tools/pyccl/multinode_training.py` trains a model with DDP and with FSDP2 on
   pyccl and on NCCL, with torchrun on more than one host.
 - `benchmarks/comms/pyccl/bench_multinode.py` compares the time of
-  `all_reduce`, `reduce_scatter` and `all_gather` (`--op`) with NCCL.
+  `all_reduce`, `reduce_scatter`, `all_gather`, `all_to_all` and a send and
+  receive (`--op`) with NCCL.
+- A unit test simulates the rounds of random transfer sets and checks that no
+  rank waits forever.
 
 Measured between 2 hosts with GB200 (bf16, CUDA graphs, time in us):
 
@@ -433,6 +479,18 @@ With 2 GPUs on each host, the local steps and the network step do not overlap
 yet, so large 2x2 calls are slower than NCCL. The final credits cost about
 30 us, so a small reduce-scatter or all-gather is slower than with the old
 exchange kernel (44 us at 4 KiB).
+
+Send and receive with a peer on the other host (each rank sends and receives
+the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
+
+| Bytes | 1x1 send/recv pyccl | NCCL | 1x1 all_to_all pyccl | NCCL | 2x2 all_to_all pyccl | NCCL |
+|---|---|---|---|---|---|---|
+| 4 KiB | 49 | 107 | 46 | 98 | 111 | 124 |
+| 1 MiB | 82 | 133 | 67 | 121 | 145 | 152 |
+| 16 MiB | 265 | 431 | 162 | 262 | 271 | 263 |
+| 256 MiB | 2846 | 5957 | 1508 | 3055 | 1731 | 1802 |
+
+A send and receive of 256 MiB moves 94 GB/s in each direction on the two NICs.
 
 ## The c10d backend
 
@@ -478,9 +536,12 @@ different from NCCL, and the parameters differ by at most 5e-7.
 ## Not yet in pyccl
 
 - All-to-all with parts of different sizes.
-- Between nodes: `all_to_all`, `batch_p2p`, a `gather` and a `scatter` that
-  send only the necessary data, and an overlap of the local steps with the
-  network step.
+- Between nodes: a `gather` and a `scatter` that send only the necessary data,
+  and an overlap of the local steps with the network step. `batch_p2p` does
+  the local transfers before the network transfers, and does one network
+  transfer in each direction at a time.
+- Links for many peers: each peer uses 32 MiB and 32 queue pairs. A large
+  `all_to_all` on many nodes needs a smaller `p2p_chunk_bytes`.
 - A two-shot with warp specialization, so that the push, the reduce and the copy
   overlap.
 - Backend: options (`pg_options`), `split_group`, a receive from any source,

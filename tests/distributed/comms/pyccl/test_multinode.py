@@ -26,8 +26,10 @@ from cutlass import Int64
 from tests.distributed.comms.pyccl import _world
 
 from torchpyimpl.distributed.comms.pyccl import testing as T
+from torchpyimpl.distributed.comms.pyccl._communicator import p2p_rounds
 from torchpyimpl.distributed.comms.pyccl._multinode import (
     DEFAULT_NET_LAG,
+    DEFAULT_P2P_CHUNK_BYTES,
     discover,
     MultiNodeCommunicator,
 )
@@ -458,3 +460,219 @@ def _mixed_cases(rank: int, size: int, store: dist.Store, lag: int) -> list[str]
 def test_net_mixed_collectives_back_to_back(tmp_path: pathlib.Path, lag: int) -> None:
     ranks = _world.run(_mixed_cases, 2, tmp_path, lag)
     assert ranks == [[], []], ranks
+
+
+P2P_SIZES: tuple[int, ...] = (0, 1, 7, 4096, 65537, 300_001, 3 << 20)
+P2P_DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16, torch.uint8, torch.int64)
+
+
+def _p2p_comm(
+    rank: int, size: int, store: dist.Store, chunk: int
+) -> MultiNodeCommunicator:
+    return MultiNodeCommunicator(
+        store,
+        rank,
+        size,
+        rank,
+        node=f"node{rank}",
+        net_chunk_bytes=CHUNK_BYTES,
+        p2p_chunk_bytes=chunk,
+        timeout=timedelta(seconds=60),
+    )
+
+
+def _p2p_cases(
+    rank: int, size: int, store: dist.Store, chunk: int
+) -> list[dict[str, Any]]:
+    comm = _p2p_comm(rank, size, store, chunk)
+    peer = 1 - rank
+    results = []
+    for dtype in P2P_DTYPES:
+        for n in P2P_SIZES:
+            for offset in (0, 1):
+                data = [_input(r, n, dtype, ReduceOp.SUM) for r in range(size)]
+                src = _world.guarded(data[rank], comm.device, offset)
+                out = _world.guarded(torch.zeros(n, dtype=dtype), comm.device, offset)
+                comm.batch_p2p([(src, peer)], [(out, peer)])
+                torch.cuda.synchronize()
+                result = _world.compare(out, data[peer])
+                result.update(
+                    case=f"exchange {dtype} n={n} offset={offset}",
+                    guards=_world.guards_intact(out) and _world.guards_intact(src),
+                )
+                results.append(result)
+            first, second = (_input(r, n, dtype, ReduceOp.SUM) for r in (5, 6))
+            outs = [torch.zeros(n, dtype=dtype, device=comm.device) for _ in range(2)]
+            for sender in range(size):
+                if rank == sender:
+                    comm.batch_p2p(
+                        [(first.to(comm.device), peer), (second.to(comm.device), peer)],
+                        [],
+                    )
+                else:
+                    comm.batch_p2p([], [(outs[0], peer), (outs[1], peer)])
+            torch.cuda.synchronize()
+            for out, expect, name in (
+                (outs[0], first, "first"),
+                (outs[1], second, "second"),
+            ):
+                result = _world.compare(out, expect)
+                result.update(case=f"one way {name} {dtype} n={n}", guards=True)
+                results.append(result)
+    comm.close()
+    return results
+
+
+@needs_net
+@pytest.mark.parametrize("chunk", [64 << 10, DEFAULT_P2P_CHUNK_BYTES])
+def test_net_p2p_delivers_bytes(tmp_path: pathlib.Path, chunk: int) -> None:
+    ranks = _world.run(_p2p_cases, 2, tmp_path, chunk)
+    for case in zip(*ranks):
+        assert all(c["equal"] and c["guards"] for c in case), case
+
+
+def _p2p_stream(rank: int, size: int, store: dist.Store) -> list[bool]:
+    comm = _p2p_comm(rank, size, store, 64 << 10)
+    peer = 1 - rank
+    sizes = [(97 * i) % 70_001 for i in range(40)]
+    data = [
+        [_input(r + 100 * i, n, torch.uint8, ReduceOp.SUM) for r in range(size)]
+        for i, n in enumerate(sizes)
+    ]
+    outs = [torch.zeros(n, dtype=torch.uint8, device=comm.device) for n in sizes]
+    for i in range(len(sizes)):
+        comm.batch_p2p([(data[i][rank].to(comm.device), peer)], [(outs[i], peer)])
+    last = _input(99, 5000, torch.uint8, ReduceOp.SUM)
+    out = torch.zeros_like(last, device=comm.device)
+    if rank == 0:
+        comm.send(last.to(comm.device), peer)
+    else:
+        comm.recv(out, peer)
+    torch.cuda.synchronize()
+    results = [torch.equal(out.cpu(), d[peer]) for out, d in zip(outs, data)]
+    if rank == 1:
+        results.append(torch.equal(out.cpu(), last))
+    comm.close()
+    return results
+
+
+@needs_net
+def test_net_p2p_back_to_back(tmp_path: pathlib.Path) -> None:
+    ranks = _world.run(_p2p_stream, 2, tmp_path)
+    assert all(all(r) for r in ranks), ranks
+
+
+def _p2p_graph(rank: int, size: int, store: dist.Store) -> list[bool]:
+    comm = _p2p_comm(rank, size, store, 64 << 10)
+    peer = 1 - rank
+    results = []
+    for n in (1000, 1 << 20):
+        src = torch.zeros(n, dtype=torch.bfloat16, device=comm.device)
+        out = torch.zeros_like(src)
+        comm.batch_p2p([(src, peer)], [(out, peer)])
+        torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            comm.batch_p2p([(src, peer)], [(out, peer)])
+            comm.batch_p2p([(src, peer)], [(out, peer)])
+        torch.cuda.synchronize()
+        for step in range(3):
+            data = [
+                _input(r + 10 * step, n, torch.bfloat16, ReduceOp.SUM)
+                for r in range(size)
+            ]
+            src.copy_(data[rank])
+            graph.replay()
+            torch.cuda.synchronize()
+            results.append(torch.equal(out.cpu(), data[peer]))
+    comm.close()
+    return results
+
+
+@needs_net
+def test_net_p2p_in_cuda_graph(tmp_path: pathlib.Path) -> None:
+    ranks = _world.run(_p2p_graph, 2, tmp_path)
+    assert all(all(r) for r in ranks), ranks
+
+
+def _all_to_all_cases(rank: int, size: int, store: dist.Store) -> list[bool]:
+    comm = _p2p_comm(rank, size, store, DEFAULT_P2P_CHUNK_BYTES)
+    results = []
+    for n in (2, 4098, 1 << 20):
+        data = [_input(r, n, torch.float32, ReduceOp.SUM) for r in range(size)]
+        out = torch.zeros(n, device=comm.device)
+        comm.all_to_all(out, data[rank].to(comm.device))
+        torch.cuda.synchronize()
+        expect = torch.cat([d.chunk(size)[rank] for d in data])
+        results.append(torch.equal(out.cpu(), expect))
+    comm.close()
+    return results
+
+
+@needs_net
+def test_net_all_to_all(tmp_path: pathlib.Path) -> None:
+    ranks = _world.run(_all_to_all_cases, 2, tmp_path)
+    assert all(all(r) for r in ranks), ranks
+
+
+def _simulate_rounds(rounds: dict[int, list[tuple[Any, Any]]]) -> bool:
+    position = dict.fromkeys(rounds, 0)
+    done: set[int] = set()
+
+    def current(rank: int) -> tuple[Any, Any] | None:
+        steps = rounds[rank]
+        return steps[position[rank]] if position[rank] < len(steps) else None
+
+    def meet(rank: int, side: int) -> bool:
+        transfer = current(rank)[side]
+        if transfer is None or id(transfer.tensor) in done:
+            return True
+        other = current(transfer.peer)
+        match = other is not None and other[1 - side] is not None
+        if match and other[1 - side].tensor is transfer.tensor:
+            done.add(id(transfer.tensor))
+            return True
+        return False
+
+    while any(current(r) is not None for r in rounds):
+        moved = [
+            r
+            for r in rounds
+            if current(r) is not None and all([meet(r, 0), meet(r, 1)])
+        ]
+        if not moved:
+            return False
+        for r in moved:
+            position[r] += 1
+    return True
+
+
+@pytest.mark.parametrize(("nodes", "local"), [(2, 2), (3, 4), (4, 1), (2, 3)])
+def test_p2p_rounds_pair_every_transfer(nodes: int, local: int) -> None:
+    world = nodes * local
+
+    def distance(src: int, dst: int) -> int:
+        (a, i), (b, j) = divmod(src, local), divmod(dst, local)
+        return (b - a) % nodes * local + (j - i) % local
+
+    gen = random.Random(97 * nodes + local)
+    sends: dict[int, list[tuple[Any, int]]] = {r: [] for r in range(world)}
+    recvs: dict[int, list[tuple[Any, int]]] = {r: [] for r in range(world)}
+    for _ in range(6 * world):
+        a, b = gen.sample(range(world), 2)
+        tag = torch.empty(0)
+        sends[a].append((tag, b))
+        recvs[b].append((tag, a))
+    for a in range(world):
+        for b in range(world):
+            if a != b and a // local != b // local:
+                tag = torch.empty(0)
+                sends[a].append((tag, b))
+                recvs[b].append((tag, a))
+    for measure in (distance, None):
+        rounds = {
+            r: p2p_rounds(r, world, sends[r], recvs[r], measure) for r in range(world)
+        }
+        assert _simulate_rounds(rounds)
