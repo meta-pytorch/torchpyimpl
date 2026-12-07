@@ -391,6 +391,13 @@ The copy and reduce loops load 4 vectors before they store. Each CTA does the
 memory work of one queue pair, and with one load in flight a CTA moved only
 about 30 GB/s.
 
+From 64 MiB, the all-reduce splits the tensor into 2 to 4 parts of at least
+32 MiB. The network all-reduce of a part runs on a second stream, at the same
+time as the local reduce-scatter of the next part and the local all-gather of
+the previous part. The streams use CUDA events, so the overlap also works in a
+CUDA graph. Each part is an all-reduce of its own elements, so the parts do not
+change the result.
+
 Each level rounds one time: a node reduces in local rank order, then the nodes
 reduce in node order. `testing.contract_levels` is the oracle for this rule.
 The results are the same on all ranks.
@@ -400,6 +407,10 @@ The results are the same on all ranks.
 - `all_gather`, `reduce_scatter` and `broadcast` use the pipelined kernels in
   `algorithms/net_pipeline.py` on the rail, and the `Communicator` inside the
   node. `barrier` sends one zero-length write with immediate on each queue pair.
+- When each node has a contiguous range of ranks (the torchrun order) and the
+  large tensor has 32 MiB or more, the local step of `reduce_scatter` and
+  `all_gather` is one local call for each node block. Otherwise the ranks copy
+  the tensor into rail order first.
 - `reduce` is an `all_reduce`. A rank that is not the root uses a copy, so its
   tensor does not change.
 - `gather` is an `all_gather`, and `scatter` is a `broadcast` of all the parts.
@@ -496,26 +507,26 @@ All-reduce:
 
 | Bytes | 1x1 pyccl | 1x1 NCCL | 2x2 pyccl | 2x2 NCCL |
 |---|---|---|---|---|
-| 4 KiB | 45 | 100 | 68 | 137 |
-| 1 MiB | 117 | 288 | 152 | 189 |
-| 16 MiB | 236 | 327 | 246 | 299 |
-| 64 MiB | 757 | 980 | 655 | 701 |
-| 256 MiB | 2825 | 3401 | 2425 | 2228 |
+| 4 KiB | 45 | 100 | 67 | 138 |
+| 1 MiB | 117 | 288 | 152 | 191 |
+| 16 MiB | 236 | 327 | 245 | 300 |
+| 64 MiB | 757 | 980 | 614 | 710 |
+| 256 MiB | 2825 | 3401 | 1995 | 2251 |
 
 Reduce-scatter and all-gather (the bytes are the larger tensor):
 
 | Bytes | RS 1x1 pyccl | NCCL | RS 2x2 pyccl | NCCL | AG 1x1 pyccl | NCCL | AG 2x2 pyccl | NCCL |
 |---|---|---|---|---|---|---|---|---|
-| 4 KiB | 75 | 65 | 92 | 96 | 75 | 66 | 92 | 99 |
-| 1 MiB | 93 | 162 | 115 | 134 | 94 | 164 | 114 | 135 |
-| 16 MiB | 179 | 195 | 191 | 249 | 192 | 269 | 184 | 248 |
-| 64 MiB | 447 | 610 | 504 | 419 | 472 | 831 | 417 | 414 |
-| 256 MiB | 1560 | 2112 | 1792 | 1207 | 1629 | 3056 | 1464 | 1309 |
+| 4 KiB | 75 | 65 | 95 | 107 | 75 | 66 | 92 | 99 |
+| 1 MiB | 93 | 162 | 117 | 132 | 94 | 164 | 114 | 133 |
+| 16 MiB | 179 | 195 | 193 | 249 | 192 | 269 | 180 | 251 |
+| 64 MiB | 447 | 610 | 388 | 421 | 472 | 831 | 385 | 411 |
+| 256 MiB | 1560 | 2112 | 1329 | 1199 | 1629 | 3056 | 1360 | 1209 |
 
-With 2 GPUs on each host, the local steps and the network step do not overlap
-yet, so large 2x2 calls are slower than NCCL. The final credits cost about
-30 us, so a small reduce-scatter or all-gather is slower than with the old
-exchange kernel (44 us at 4 KiB).
+The local step of a 2x2 reduce-scatter or all-gather does not overlap the
+network step yet, so at 256 MiB these are about 10% slower than NCCL. The final
+credits cost about 30 us, so a small reduce-scatter or all-gather is slower
+than with the old exchange kernel (44 us at 4 KiB).
 
 Send and receive with a peer on the other host (each rank sends and receives
 the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
@@ -574,7 +585,8 @@ different from NCCL, and the parameters differ by at most 5e-7.
 
 - All-to-all with parts of different sizes.
 - Between nodes: a `gather` and a `scatter` that send only the necessary data,
-  and an overlap of the local steps with the network step. `batch_p2p` does
+  an overlap of the local and network steps of `reduce_scatter` and
+  `all_gather`, and an LL path for a small `reduce_scatter` and `all_gather`. `batch_p2p` does
   the local transfers before the network transfers, and does one network
   transfer in each direction at a time.
 - Links for many peers: each peer uses 32 MiB and 32 queue pairs. A large

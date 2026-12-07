@@ -114,6 +114,23 @@ def point_to_point(c: Checker, sizes: tuple[int, ...]) -> None:
 def graphs(c: Checker) -> None:
     comm = c.comm
     rank, w = comm.rank, comm.world_size
+    groups = comm.topology.nodes
+    n = 20 << 20
+    x = torch.zeros(n, device=comm.device)
+    comm.all_reduce(x)
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        comm.all_reduce(x)
+    torch.cuda.synchronize()
+    for step in range(2):
+        inputs = [make(r + 10 * step, n, torch.float32, ReduceOp.SUM) for r in range(w)]
+        x.copy_(inputs[rank])
+        graph.replay()
+        expect = T.contract_levels([[inputs[r] for r in g] for g in groups])
+        c.check(f"graph all_reduce/{n}/{step}", x, expect)
     for n in (1000, 1 << 20):
         x = torch.zeros(w * n, dtype=torch.bfloat16, device=comm.device)
         out = torch.empty_like(x)
@@ -199,6 +216,16 @@ def main() -> int:
                 x = inputs[rank].cuda()
                 comm.broadcast(x, root)
                 c.check(f"broadcast/{dtype}/{n}/{root}", x, inputs[root])
+    for dtype in (torch.bfloat16, torch.float32):
+        n = (64 << 20) // dtype.itemsize // w
+        inputs = [make(r, w * n, dtype, ReduceOp.SUM) for r in range(w)]
+        out = torch.empty(n, dtype=dtype, device=comm.device)
+        comm.reduce_scatter(out, inputs[rank].cuda())
+        slots = [[inputs[q].view(w, n)[rank] for q in g] for g in groups]
+        c.check(f"large reduce_scatter/{dtype}", out, T.contract_levels(slots))
+        out = torch.empty(w * n, dtype=dtype, device=comm.device)
+        comm.all_gather(out, inputs[rank][:n].cuda())
+        c.check(f"large all_gather/{dtype}", out, torch.cat([x[:n] for x in inputs]))
     point_to_point(c, P2P_SIZES)
     graphs(c)
     comm.barrier()
