@@ -21,8 +21,10 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from torchpyimpl.distributed.comms.pyccl import Communicator
+from torchpyimpl.distributed.comms.pyccl import Communicator, testing as T
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
+from torchpyimpl.distributed.comms.pyccl.algorithms import reduce_scatter
+from torchpyimpl.distributed.comms.pyccl.device.sync import FLAG_BLOCKS
 
 
 pytestmark = [pytest.mark.gpu]
@@ -210,3 +212,35 @@ def test_invalid_arguments_give_errors(tmp_path: pathlib.Path) -> None:
         "device": "ValueError",
         "layout": "ValueError",
     }
+
+
+def _large_reduce_worker(rank: int, size: int, store: dist.Store) -> list[str]:
+    comm = Communicator(store, rank, size, rank, timeout=timedelta(seconds=60))
+    n = (64 << 20) // 2 // size
+    bad = []
+    for op in (ReduceOp.SUM, ReduceOp.AVG):
+        xs = T.make_inputs(
+            T.Pattern.NORMAL, size, size * n, torch.bfloat16, seed=int(op)
+        )
+        parts = [x[rank * n : (rank + 1) * n] for x in xs]
+        for out_dtype in (torch.bfloat16, torch.float32):
+            out = torch.empty(n, dtype=out_dtype, device=comm.device)
+            comm.reduce_scatter(out, xs[rank].to(comm.device), op)
+            want = T.contract(parts, op, None, out_dtype)
+            if T.first_bitwise_mismatch(out.cpu(), want) is not None:
+                bad.append(f"reduce_scatter {op.name} {out_dtype}")
+        x = xs[rank].to(comm.device)
+        comm.reduce(x, 0, op)
+        want = T.contract(xs, op) if rank == 0 else xs[rank]
+        if T.first_bitwise_mismatch(x.cpu(), want) is not None:
+            bad.append(f"reduce {op.name}")
+    return bad
+
+
+def test_large_reductions_use_all_flag_blocks(tmp_path: pathlib.Path) -> None:
+    size = _world.world_size()
+    n_vec = (64 << 20) // size // 16
+    assert reduce_scatter.blocks(n_vec, size) == FLAG_BLOCKS
+    assert reduce_scatter.blocks(n_vec // 4, size) == reduce_scatter.SMALL_LAUNCH_BLOCKS
+    per_rank = _world.run(_large_reduce_worker, size, tmp_path)
+    assert all(not bad for bad in per_rank), per_rank

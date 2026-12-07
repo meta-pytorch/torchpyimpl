@@ -130,14 +130,14 @@ reduce-scatter):
 
 | Input bytes | 1 node, 2 GPUs pyccl | NCCL | 1x1 hosts pyccl | NCCL | 2x2 hosts pyccl | NCCL |
 |---|---|---|---|---|---|---|
-| 1 MiB | 20 | 18 | 94 | 97 | 119 | 145 |
-| 16 MiB | 33 | 63 | 181 | 311 | 246 | 299 |
-| 64 MiB | 113 | 206 | 456 | 1168 | 727 | 694 |
-| 256 MiB | 424 | 735 | 1631 | 4002 | 2721 | 2388 |
+| 1 MiB | 20 | 18 | 93 | 101 | 120 | 151 |
+| 16 MiB | 34 | 64 | 181 | 319 | 245 | 300 |
+| 64 MiB | 100 | 206 | 453 | 1383 | 611 | 693 |
+| 256 MiB | 362 | 736 | 1630 | 3772 | 2187 | 2393 |
 
-With 2 GPUs on each host, the fp32 partials double the network bytes, and the
-local and network steps run in series, so the large 2x2 calls are slower than
-NCCL.
+With 2 GPUs on each host, the fp32 partials double the network bytes of the
+rail. The 2x2 calls are still faster than NCCL, because NCCL sends fp32 on all
+links and first casts the full input.
 
 ## The scratch layout
 
@@ -528,7 +528,7 @@ Reduce-scatter and all-gather (the bytes are the larger tensor):
 | 1 MiB | 93 | 162 | 117 | 132 | 94 | 164 | 114 | 133 |
 | 16 MiB | 179 | 195 | 193 | 249 | 192 | 269 | 180 | 251 |
 | 64 MiB | 447 | 610 | 388 | 421 | 472 | 831 | 385 | 411 |
-| 256 MiB | 1560 | 2112 | 1329 | 1199 | 1629 | 3056 | 1360 | 1209 |
+| 256 MiB | 1560 | 2112 | 1256 | 1202 | 1629 | 3056 | 1360 | 1209 |
 
 The local step of a 2x2 reduce-scatter or all-gather does not overlap the
 network step yet, so at 256 MiB these are about 10% slower than NCCL.

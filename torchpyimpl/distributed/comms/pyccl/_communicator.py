@@ -516,7 +516,7 @@ class Communicator:
                 scale,
                 self._timeout_ns,
                 *self._debug_delay,
-                reduce_scatter.blocks(n),
+                reduce_scatter.blocks(n, self.world_size),
                 stream,
             )
 
