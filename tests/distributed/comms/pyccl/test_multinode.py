@@ -350,6 +350,34 @@ def test_contract_levels_keeps_fp32_partials() -> None:
 GATHER_SIZES: tuple[int, ...] = (1, 7, 4096, 300_001)
 
 
+def _gather_scatter(
+    comm: MultiNodeCommunicator, inputs: list[torch.Tensor], rank: int, root: int
+) -> list[dict[str, Any]]:
+    size = len(inputs)
+    n = inputs[0].numel()
+    dtype = inputs[0].dtype
+    results = []
+    out = _world.guarded(torch.zeros(size * n, dtype=dtype), comm.device)
+    comm.gather(out if rank == root else None, inputs[rank].to(comm.device), root)
+    torch.cuda.synchronize()
+    expect = torch.cat(inputs) if rank == root else torch.zeros(size * n, dtype=dtype)
+    result = _world.compare(out, expect)
+    result.update(
+        case=f"gather {dtype} n={n} root={root}", guards=_world.guards_intact(out)
+    )
+    results.append(result)
+    whole = torch.cat(inputs[root:] + inputs[:root])
+    part = _world.guarded(torch.zeros(n, dtype=dtype), comm.device)
+    comm.scatter(part, whole.to(comm.device) if rank == root else None, root)
+    torch.cuda.synchronize()
+    result = _world.compare(part, whole[rank * n : (rank + 1) * n])
+    result.update(
+        case=f"scatter {dtype} n={n} root={root}", guards=_world.guards_intact(part)
+    )
+    results.append(result)
+    return results
+
+
 def _gather_cases(rank: int, size: int, store: dist.Store) -> list[dict[str, Any]]:
     comm = _comm(rank, size, store)
     results = []
@@ -374,12 +402,13 @@ def _gather_cases(rank: int, size: int, store: dist.Store) -> list[dict[str, Any
                     guards=_world.guards_intact(x),
                 )
                 results.append(result)
+                results += _gather_scatter(comm, inputs, rank, root)
     comm.close()
     return results
 
 
 @needs_net
-def test_net_all_gather_and_broadcast(tmp_path: pathlib.Path) -> None:
+def test_net_exchange_collectives(tmp_path: pathlib.Path) -> None:
     ranks = _world.run(_gather_cases, 2, tmp_path)
     for case in zip(*ranks):
         assert all(c["equal"] and c["guards"] for c in case), case

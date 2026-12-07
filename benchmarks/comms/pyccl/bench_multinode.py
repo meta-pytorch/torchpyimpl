@@ -105,6 +105,8 @@ def _ops(
             lambda: comm.all_gather(out, part),
             lambda: dist.all_gather_into_tensor(out, part),
         )
+    if op in ("gather", "scatter"):
+        return _rooted(op, comm, x)
     out, ref = torch.empty_like(x), torch.empty_like(x)
     if op == "all_to_all":
         return (
@@ -121,6 +123,23 @@ def _ops(
     return lambda: comm.batch_p2p([(x, peer)], [(out, peer)]), nccl
 
 
+def _rooted(
+    op: str, comm: MultiNodeCommunicator, x: torch.Tensor
+) -> tuple[Callable[[], None], Callable[[], None]]:
+    root = comm.rank == 0
+    part = torch.empty(x.numel() // comm.world_size, dtype=x.dtype, device=x.device)
+    parts = list(x.chunk(comm.world_size)) if root else None
+    if op == "gather":
+        return (
+            lambda: comm.gather(x if root else None, part, 0),
+            lambda: dist.gather(part, parts, dst=0),
+        )
+    return (
+        lambda: comm.scatter(part, x if root else None, 0),
+        lambda: dist.scatter(part, parts, src=0),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="pyccl multi-node collectives against NCCL (run with torchrun)"
@@ -134,6 +153,8 @@ def main() -> None:
             "reduce_scatter",
             "reduce_scatter_wide",
             "all_gather",
+            "gather",
+            "scatter",
         ],
         default="all_reduce",
     )

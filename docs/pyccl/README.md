@@ -495,8 +495,15 @@ The results are the same on all ranks.
   the tensor into rail order first.
 - `reduce` is an `all_reduce`. A rank that is not the root uses a copy, so its
   tensor does not change.
-- `gather` is an `all_gather`, and `scatter` is a `broadcast` of all the parts.
-  These send more data than necessary.
+- `gather` and `scatter` send only the necessary data, and use all the rails
+  of the root node. For `scatter`, the root first scatters in its node, so
+  that local rank `l` has the parts of the ranks with local rank `l` on the
+  other nodes. Then each rank of the root node sends these parts on its own
+  rail, and each other rank receives its part directly into the output.
+  `gather` does the same steps in the opposite order. Each rank of the root
+  node uses one point-to-point link for each other node, and each other rank
+  uses one link. The first `gather` or `scatter` with a root makes the links,
+  so do it one time before a CUDA graph capture.
 - `batch_p2p` sends the transfers between ranks on the same node with the
   `Communicator` first. Then it sends the transfers to other nodes on links
   (see the next section).
@@ -573,8 +580,10 @@ pyccl reads the NCCL names from the environment and then from
   node.
 - `tools/pyccl/multinode_check.py` runs with torchrun on more than one host.
   It compares each collective with `testing.contract_levels` and checks that
-  all ranks have the same result. It also checks `all_to_all`, random
-  `batch_p2p` sets and an `all_to_all` in a CUDA graph.
+  all ranks have the same result. It also checks `gather` and `scatter` with
+  each root, `all_to_all`, random `batch_p2p` sets and an `all_to_all` in a
+  CUDA graph. With `--interleave`, rank `r` of node `m` gets the label
+  `r * nodes + m`, so that no node has a contiguous range of ranks.
 - `tools/pyccl/multinode_training.py` trains a model with DDP and with FSDP2 on
   pyccl and on NCCL, with torchrun on more than one host.
 - `benchmarks/comms/pyccl/bench_multinode.py` compares the time of
@@ -672,9 +681,8 @@ different from NCCL, and the parameters differ by at most 5e-7.
 ## Not yet in pyccl
 
 - All-to-all with parts of different sizes.
-- Between nodes: a `gather` and a `scatter` that send only the necessary data,
-  and an overlap of the local and network steps of `reduce_scatter` and
-  `all_gather`. `batch_p2p` does
+- Between nodes: an overlap of the local and network steps of
+  `reduce_scatter` and `all_gather`. `batch_p2p` does
   the local transfers before the network transfers, and does one network
   transfer in each direction at a time.
 - Links for many peers: each peer uses 32 MiB and 32 queue pairs. A large
