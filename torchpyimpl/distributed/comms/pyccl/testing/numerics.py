@@ -14,18 +14,24 @@ from torchpyimpl.distributed.comms.pyccl._ops import ACC_DTYPES, LEVEL_ONE_OPS, 
 
 
 _PRECISION: dict[torch.dtype, int] = {
+    torch.float8_e4m3fn: 4,
+    torch.float8_e5m2: 3,
     torch.float16: 11,
     torch.bfloat16: 8,
     torch.float32: 24,
     torch.float64: 53,
 }
 _MIN_EXPONENT: dict[torch.dtype, int] = {
+    torch.float8_e4m3fn: -6,
+    torch.float8_e5m2: -14,
     torch.float16: -14,
     torch.bfloat16: -126,
     torch.float32: -126,
     torch.float64: -1022,
 }
 _BITS_VIEW: dict[torch.dtype, torch.dtype] = {
+    torch.float8_e4m3fn: torch.uint8,
+    torch.float8_e5m2: torch.uint8,
     torch.float16: torch.int16,
     torch.bfloat16: torch.int16,
     torch.float32: torch.int32,
@@ -33,9 +39,18 @@ _BITS_VIEW: dict[torch.dtype, torch.dtype] = {
     torch.int8: torch.int8,
     torch.uint8: torch.uint8,
     torch.int32: torch.int32,
+    torch.uint32: torch.int32,
     torch.int64: torch.int64,
+    torch.uint64: torch.int64,
     torch.bool: torch.uint8,
 }
+_UNSIGNED_BITS: dict[torch.dtype, int] = {torch.uint32: 32, torch.uint64: 64}
+_LOW_32: int = (1 << 32) - 1
+_SIGN_64: int = -(1 << 63)
+E5M2_OVERFLOW: float = 61440.0
+_FP8_INF: dict[torch.dtype, int] = {torch.float8_e5m2: 0x7C}
+_FP8_NAN: int = 0x7F
+_FP8_SIGN: int = 0x80
 
 
 def precision(dtype: torch.dtype) -> int:
@@ -62,10 +77,29 @@ def bits(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous().view(_BITS_VIEW[x.dtype])
 
 
+def _round_fp8(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    codes = torch.arange(_FP8_SIGN, dtype=torch.int32).to(torch.uint8)
+    values = codes.view(dtype).to(torch.float64)
+    finite = torch.isfinite(values)
+    grid, codes = values[finite], codes[finite].to(torch.int64)
+    mag = x.abs()
+    i = torch.searchsorted(grid, mag.nan_to_num(0.0)).clamp(1, grid.numel() - 1)
+    lo, hi = grid[i - 1], grid[i]
+    up = (hi - mag < mag - lo) | ((hi - mag == mag - lo) & (codes[i] % 2 == 0))
+    code = torch.where(up, codes[i], codes[i - 1])
+    if dtype in _FP8_INF:
+        code = torch.where(mag >= E5M2_OVERFLOW, _FP8_INF[dtype], code)
+    code = torch.where(torch.isnan(x), _FP8_NAN, code)
+    code = code | torch.where(torch.signbit(x), _FP8_SIGN, 0)
+    return code.to(torch.uint8).view(dtype)
+
+
 def round_to(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     x = x.to(torch.float64)
     if dtype == torch.float64:
         return x.clone()
+    if dtype.itemsize == 1:
+        return _round_fp8(x, dtype)
     near = x.to(dtype)
     neg_inf = torch.full_like(near, float("-inf"))
     pos_inf = torch.full_like(near, float("inf"))
@@ -112,7 +146,59 @@ def _combine(a: torch.Tensor, b: torch.Tensor, op: ReduceOp) -> torch.Tensor:
     return a + b
 
 
+def _carrier(x: torch.Tensor) -> torch.Tensor:
+    if x.dtype == torch.uint64:
+        return x.view(torch.int64)
+    return x.to(torch.int64)
+
+
+def _uncarry(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if dtype == torch.uint64:
+        return x.view(torch.uint64)
+    return (x & _LOW_32).to(dtype)
+
+
+def _unsigned_combine(
+    a: torch.Tensor, b: torch.Tensor, op: ReduceOp, width: int
+) -> torch.Tensor:
+    if op is ReduceOp.PRODUCT:
+        out = a * b
+    elif op in (ReduceOp.MIN, ReduceOp.MAX):
+        flip = _SIGN_64 if width == 64 else 0
+        a_wins = (a ^ flip) > (b ^ flip)
+        if op is ReduceOp.MIN:
+            a_wins = (a ^ flip) < (b ^ flip)
+        out = torch.where(a_wins, a, b)
+    else:
+        out = a + b
+    return out & _LOW_32 if width == 32 else out
+
+
+def _unsigned_fold(
+    inputs: list[torch.Tensor], op: ReduceOp, dtype: torch.dtype
+) -> torch.Tensor:
+    width = _UNSIGNED_BITS[dtype]
+    acc = _carrier(inputs[0].to(dtype))
+    for x in inputs[1:]:
+        acc = _unsigned_combine(acc, _carrier(x.to(dtype)), op, width)
+    return _uncarry(acc, dtype)
+
+
+def _quotient(acc: torch.Tensor, n: int) -> torch.Tensor:
+    if acc.dtype not in _UNSIGNED_BITS:
+        return torch.div(acc, n, rounding_mode="trunc").to(acc.dtype)
+    c = _carrier(acc)
+    if acc.dtype == torch.uint32:
+        return _uncarry(c // n, acc.dtype)
+    hi = (c >> 32) & _LOW_32
+    lo = c & _LOW_32
+    q_lo = (((hi % n) << 32) | lo) // n
+    return ((hi // n) << 32 | q_lo).view(torch.uint64)
+
+
 def _fold(inputs: list[torch.Tensor], op: ReduceOp, dtype: torch.dtype) -> torch.Tensor:
+    if dtype in _UNSIGNED_BITS:
+        return _unsigned_fold(inputs, op, dtype)
     acc = inputs[0].to(dtype)
     for x in inputs[1:]:
         acc = _combine(acc, x.to(dtype), op)
@@ -147,7 +233,7 @@ def contract(
         if dtype.is_floating_point:
             acc = acc / torch.tensor(len(inputs), dtype=acc_dtype)
         else:
-            acc = torch.div(acc, len(inputs), rounding_mode="trunc").to(acc_dtype)
+            acc = _quotient(acc, len(inputs))
     if op is ReduceOp.PREMUL_SUM:
         acc = acc * torch.tensor(_factor(factor), dtype=torch.float64).to(acc_dtype)
     return acc.to(out_dtype or dtype)
@@ -168,7 +254,7 @@ def contract_levels(
         if dtype.is_floating_point:
             acc = acc / torch.tensor(world_size, dtype=acc_dtype)
         else:
-            acc = torch.div(acc, world_size, rounding_mode="trunc").to(acc_dtype)
+            acc = _quotient(acc, world_size)
     if op is ReduceOp.PREMUL_SUM:
         acc = acc * torch.tensor(_factor(factor), dtype=torch.float64).to(acc_dtype)
     return acc.to(out_dtype or dtype)
@@ -257,7 +343,7 @@ def error_stats(
     violations = 0
     if bound is not None:
         b = bound.detach().cpu().to(torch.float64).reshape(-1)
-        violations = int((finite & (err > b)).sum())
+        violations = int((finite & (err > b) & ~rounded).sum())
     numel = out.numel()
     return ErrorStats(
         numel=numel,

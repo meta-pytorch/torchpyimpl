@@ -12,7 +12,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cuda.bindings import driver as cuda_driver
-from cutlass import Float64, Int32, Int64
+from cutlass import Float32, Float64, Int32, Int64
 
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 from torchpyimpl.distributed.comms.pyccl.device.sync import FLAG_BLOCKS, GMEM, spin_ns
@@ -30,12 +30,26 @@ CUTE_DTYPES: dict[torch.dtype, type[cutlass.Numeric]] = {
     torch.float16: cutlass.Float16,
     torch.float32: cutlass.Float32,
     torch.float64: cutlass.Float64,
+    torch.float8_e4m3fn: cutlass.Float8E4M3FN,
+    torch.float8_e5m2: cutlass.Float8E5M2,
     torch.int8: cutlass.Int8,
     torch.uint8: cutlass.Uint8,
     torch.int32: cutlass.Int32,
+    torch.uint32: cutlass.Uint32,
     torch.int64: cutlass.Int64,
+    torch.uint64: cutlass.Uint64,
 }
-_WIDENED: tuple[type[cutlass.Numeric], ...] = (cutlass.BFloat16, cutlass.Float16)
+_WIDENED: tuple[type[cutlass.Numeric], ...] = (
+    cutlass.BFloat16,
+    cutlass.Float16,
+    cutlass.Float8E4M3FN,
+    cutlass.Float8E5M2,
+)
+_FP8: tuple[type[cutlass.Numeric], ...] = (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+_FP8_GROUP: int = 4
+E5M2_OVERFLOW: float = 61440.0
+_E5M2_INF: int = 0x7C
+_E5M2_NEG_INF: int = 0xFC
 COPY_UNITS: dict[int, tuple[type[cutlass.Numeric], int]] = {
     16: (cutlass.Int32, 4),
     8: (cutlass.Int32, 2),
@@ -116,12 +130,29 @@ def combine(
 
 
 @cute.jit
+def convert(x: cute.TensorSSA, dtype: cutlass.Constexpr) -> cute.TensorSSA:
+    n = cute.size(x.shape)
+    fp8 = x.dtype in _FP8 or dtype in _FP8
+    if cutlass.const_expr(not fp8 or n % _FP8_GROUP == 0):
+        return x.to(dtype)
+    wide = cute.make_rmem_tensor(cute.make_layout(_FP8_GROUP), x.dtype)
+    wide.fill(0)
+    for i in cutlass.range_constexpr(n):
+        wide[i] = x[i]
+    converted = wide.load().to(dtype)
+    out = cute.make_rmem_tensor(cute.make_layout(n), dtype)
+    for i in cutlass.range_constexpr(n):
+        out[i] = converted[i]
+    return out.load()
+
+
+@cute.jit
 def reduce_vectors(
     tensors: list[cute.Tensor], acc_t: cutlass.Constexpr, op: cutlass.Constexpr[int]
 ) -> cute.TensorSSA:
-    acc = tensors[0].load().to(acc_t)
+    acc = convert(tensors[0].load(), acc_t)
     for t in tensors[1:]:
-        acc = combine(acc, t.load().to(acc_t), acc_t, op)
+        acc = combine(acc, convert(t.load(), acc_t), acc_t, op)
     return acc
 
 
@@ -152,7 +183,22 @@ def finish(
             acc = _truncated_quotient(acc, world_size, acc_t)
     if cutlass.const_expr(op == ReduceOp.PREMUL_SUM):
         acc = acc * acc_t(scale)
-    return acc.to(dtype)
+    out = convert(acc, dtype)
+    if cutlass.const_expr(dtype is cutlass.Float8E5M2):
+        out = _e5m2_overflow(acc, out)
+    return out
+
+
+@cute.jit
+def _e5m2_overflow(acc: cute.TensorSSA, out: cute.TensorSSA) -> cute.TensorSSA:
+    bits = out.bitcast(cutlass.Uint8)
+    inf = cute.where(
+        acc > Float32(0.0),
+        cute.full_like(bits, _E5M2_INF),
+        cute.full_like(bits, _E5M2_NEG_INF),
+    )
+    big = (acc >= Float32(E5M2_OVERFLOW)) | (acc <= Float32(-E5M2_OVERFLOW))
+    return cute.where(big, inf, bits).bitcast(cutlass.Float8E5M2)
 
 
 def compile_stream() -> cuda_driver.CUstream:

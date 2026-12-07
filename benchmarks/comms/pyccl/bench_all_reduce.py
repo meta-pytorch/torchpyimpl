@@ -24,7 +24,13 @@ from torchpyimpl.distributed.comms.pyccl import Communicator, testing as T
 from torchpyimpl.distributed.comms.pyccl._communicator import DEFAULT_SCRATCH_BYTES
 
 
-_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+_DTYPES = {
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+    "fp32": torch.float32,
+    "e4m3": torch.float8_e4m3fn,
+    "e5m2": torch.float8_e5m2,
+}
 
 
 def _free_port() -> int:

@@ -11,20 +11,22 @@ output with this specification bit for bit. They do not use a tolerance.
 
 The reductions (`all_reduce`, `reduce`, `reduce_scatter`) use one contract:
 
-1. Convert each input to the accumulation dtype: fp32 for bf16, fp16 and fp32;
-   fp64 for fp64; the input dtype for integers.
+1. Convert each input to the accumulation dtype: fp32 for bf16, fp16, fp8 and
+   fp32; fp64 for fp64; the input dtype for integers.
 2. Combine the inputs in rank order 0, 1, ..., W-1, starting from the input of
    rank 0.
 3. For `AVG`, divide by W. For `PREMUL_SUM`, multiply by the factor, converted
    to the accumulation dtype. Do this one time, after step 2.
-4. Round to the input dtype one time.
+4. Round to the input dtype one time, with the rules of `Tensor.to`. For fp8,
+   `float8_e4m3fn` saturates at ±448 and `float8_e5m2` rounds a value of 61440
+   or more to ±inf.
 
 | Op | Combine | Notes |
 |---|---|---|
 | `SUM` | `a + b` | Integers wrap around. |
 | `AVG` | `a + b`, then `/ W` | Integers divide with truncation toward zero, after a sum that wraps around. |
 | `PRODUCT` | `a * b` | Integers wrap around. |
-| `MIN`, `MAX` | `fmin`, `fmax` | A NaN input is ignored, unless all inputs are NaN. `-0.0 < +0.0`. |
+| `MIN`, `MAX` | `fmin`, `fmax` | A NaN input is ignored, unless all inputs are NaN. `-0.0 < +0.0`. uint32 and uint64 compare without a sign. |
 | `PREMUL_SUM` | `a + b`, then `* factor` | Floating-point dtypes only. |
 
 `MIN`, `MAX` and the integer semantics are the semantics of NCCL 2.32.6. We
@@ -70,7 +72,13 @@ it, so `tests/distributed/comms/pyccl/test_numerics.py` checks the oracle
 first. These tests run on the CPU.
 
 - `round_to()` rounds float64 to a dtype correctly. The tests compare it with a
-  brute-force search over all finite bf16 and fp16 values.
+  brute-force search over all finite bf16 and fp16 values. For fp8, `round_to()`
+  searches a table of all 128 magnitudes. The tests compare it with the fp32 to
+  fp8 conversion of torch, on all midpoints, values near the midpoints and the
+  overflow edges. Thus the rounding of the contract is correct for fp8 too.
+- torch has no add or division for uint32 and uint64. The oracle does this
+  arithmetic in int64, with an unsigned compare for `MIN` and `MAX` and a long
+  division for a uint64 `AVG`. A check against Python integers found no error.
 - The sum bound holds for fp32 accumulation and fails for rounding after each
   add.
 - The contract is in the error bound for each op, dtype, pattern and W = 2, 3
@@ -237,6 +245,11 @@ python tools/pyccl/mutation_check.py -k p2p
 | Network LL: no check of the call number | `test_net_all_reduce_matches_contract` |
 | Oracle: the fold starts from +0 | `test_numerics.py` |
 | Oracle: a `MIN` or `MAX` tie keeps the first operand | `test_numerics.py` |
+| fp8: convert a short vector with no padding | virtual-rank contract tests |
+| e5m2: an overflow gives the largest finite value | virtual-rank contract tests |
+| Oracle: unsigned 64-bit `MIN`/`MAX` with a signed compare | virtual-rank contract tests |
+| Oracle: unsigned 64-bit `AVG` with a signed division | virtual-rank contract tests |
+| Oracle: an fp8 tie rounds up | `test_numerics.py` fp8 tests |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.
@@ -257,7 +270,9 @@ Results on two GB200 GPUs with NCCL 2.32.6:
 
 | Collective and op | Result |
 |---|---|
-| `SUM`, `PRODUCT`, all float dtypes | equal to NCCL bit for bit |
+| `SUM`, `PRODUCT`, all float dtypes | equal to NCCL bit for bit (e5m2: after NCCL's ±inf to ±57344) |
+| fp8 `PREMUL_SUM` | not compared: the c10d NCCL backend does not accept it |
+| uint32, uint64 | not compared: the c10d NCCL backend does not accept them |
 | `MIN`, `MAX`, all integer ops | equal to NCCL bit for bit |
 | `AVG`, `NORMAL` inputs | equal to NCCL bit for bit |
 | `AVG`, `SPECIAL` inputs | pyccl maximum error 0.5 ulp, NCCL 1 ulp |

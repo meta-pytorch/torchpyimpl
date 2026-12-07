@@ -62,6 +62,8 @@ DTYPE_OPS: tuple[tuple[torch.dtype, ReduceOp], ...] = (
     (torch.float64, ReduceOp.MIN),
     (torch.int8, ReduceOp.SUM),
     (torch.int64, ReduceOp.AVG),
+    (torch.float8_e5m2, ReduceOp.SUM),
+    (torch.uint64, ReduceOp.MAX),
 )
 SIZES: tuple[int, ...] = (1, 3, 1000, 4096, 65537, 300_000, 1 << 20)
 CHUNK_BYTES: int = 1 << 20

@@ -24,8 +24,9 @@ from torchpyimpl.distributed.comms.pyccl import testing as T
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 
 
-FLOATS = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
-INTS = (torch.int8, torch.uint8, torch.int32, torch.int64)
+FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+FLOATS = (torch.bfloat16, torch.float16, torch.float32, torch.float64, *FP8)
+INTS = (torch.int8, torch.uint8, torch.int32, torch.uint32, torch.int64, torch.uint64)
 DTYPES = FLOATS + INTS
 REDUCTIONS = ("all_reduce", "reduce", "reduce_scatter", "reduce_scatter_wide")
 EXCHANGES = ("all_gather", "all_to_all", "broadcast", "gather", "scatter")
@@ -37,7 +38,7 @@ FAMILIES = {
     "p2p": P2P,
 }
 _SCATTERED = ("reduce_scatter", "reduce_scatter_wide", "all_to_all", "scatter")
-WIDE_INPUTS = (torch.bfloat16, torch.float16)
+WIDE_INPUTS = (torch.bfloat16, torch.float16, *FP8)
 _ROOTED = ("reduce", "broadcast", "gather", "scatter")
 FACTOR = 1 / 3
 

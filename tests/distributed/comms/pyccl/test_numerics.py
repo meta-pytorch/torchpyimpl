@@ -18,6 +18,7 @@ from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 
 _LOW = [torch.bfloat16, torch.float16]
 _ALL = [torch.bfloat16, torch.float16, torch.float32]
+_FP8 = [torch.float8_e4m3fn, torch.float8_e5m2]
 
 
 def _grid(dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
@@ -86,7 +87,56 @@ def test_round_to_overflow_and_special_values(dtype: torch.dtype) -> None:
     assert torch.signbit(zeros).tolist() == [True, False]
 
 
-@pytest.mark.parametrize("dtype", _ALL)
+def _fp8_probes(dtype: torch.dtype) -> torch.Tensor:
+    grid = torch.arange(128, dtype=torch.int32).to(torch.uint8).view(dtype).float()
+    grid = grid[torch.isfinite(grid)]
+    mid = (grid[:-1] + grid[1:]) / 2
+    nudge = mid * 2.0**-20
+    top = float(grid[-1])
+    edges = torch.tensor(
+        [top * 1.03, top * 1.0625, top * 1.07, top * 2, float("inf"), 2.0**-30]
+    )
+    gen = torch.Generator().manual_seed(2)
+    spread = torch.exp2(torch.rand(20_000, generator=gen) * 40 - 25)
+    x = torch.cat([grid, mid, mid + nudge, mid - nudge, edges, spread])
+    return torch.cat([x, -x])
+
+
+@pytest.mark.parametrize("dtype", _FP8)
+def test_fp8_round_to_matches_the_torch_conversion(dtype: torch.dtype) -> None:
+    x = _fp8_probes(dtype)
+    got = T.bits(T.round_to(x.double(), dtype))
+    want = T.bits(x.to(dtype))
+    bad = (got != want).nonzero()
+    assert bad.numel() == 0, (dtype, x[bad[:5, 0]].tolist())
+
+
+def test_fp8_overflow_rules() -> None:
+    inf = float("inf")
+    big = torch.tensor([463.9, 464.0, 1e6, inf, -inf], dtype=torch.float64)
+    assert T.round_to(big, torch.float8_e4m3fn).float().tolist() == [
+        448.0,
+        448.0,
+        448.0,
+        448.0,
+        -448.0,
+    ]
+    big = torch.tensor([61439.9, 61440.0, 1e6, inf, -1e6], dtype=torch.float64)
+    assert T.round_to(big, torch.float8_e5m2).float().tolist() == [
+        57344.0,
+        inf,
+        inf,
+        inf,
+        -inf,
+    ]
+    nan = torch.tensor([float("nan")], dtype=torch.float64)
+    for dtype in _FP8:
+        assert torch.isnan(T.round_to(nan, dtype).float()).all()
+        zeros = T.round_to(torch.tensor([-0.0, 0.0, -(2.0**-30)]), dtype)
+        assert torch.signbit(zeros.float()).tolist() == [True, False, True]
+
+
+@pytest.mark.parametrize("dtype", _ALL + _FP8)
 def test_ulp_known_values(dtype: torch.dtype) -> None:
     p = T.precision(dtype)
     tiny = torch.finfo(dtype).smallest_normal * 2.0 ** -(p - 1)

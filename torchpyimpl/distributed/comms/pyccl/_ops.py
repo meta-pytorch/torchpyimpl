@@ -25,10 +25,14 @@ ACC_DTYPES: dict[torch.dtype, torch.dtype] = {
     torch.float16: torch.float32,
     torch.float32: torch.float32,
     torch.float64: torch.float64,
+    torch.float8_e4m3fn: torch.float32,
+    torch.float8_e5m2: torch.float32,
     torch.int8: torch.int8,
     torch.uint8: torch.uint8,
     torch.int32: torch.int32,
+    torch.uint32: torch.uint32,
     torch.int64: torch.int64,
+    torch.uint64: torch.uint64,
 }
 
 LEVEL_ONE_OPS: dict[ReduceOp, ReduceOp] = {

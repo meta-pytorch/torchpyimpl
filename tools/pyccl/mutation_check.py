@@ -373,6 +373,41 @@ MUTANTS: tuple[Mutant, ...] = (
         "        tie, pick = bits(a), torch.fmax(a, b)",
         "min_max",
     ),
+    Mutant(
+        "fp8: convert a short vector with no padding",
+        COMMON,
+        "    if cutlass.const_expr(not fp8 or n % _FP8_GROUP == 0):",
+        "    if cutlass.const_expr(True):",
+        VIRTUAL,
+    ),
+    Mutant(
+        "e5m2: an overflow gives the largest finite value",
+        COMMON,
+        "        out = _e5m2_overflow(acc, out)",
+        "        out = out",
+        VIRTUAL,
+    ),
+    Mutant(
+        "oracle: unsigned 64-bit min/max with a signed compare",
+        NUMERICS,
+        "        flip = _SIGN_64 if width == 64 else 0",
+        "        flip = 0",
+        VIRTUAL,
+    ),
+    Mutant(
+        "oracle: unsigned 64-bit avg with a signed division",
+        NUMERICS,
+        "    if acc.dtype == torch.uint32:\n        return _uncarry(c // n, acc.dtype)",
+        "    if acc.dtype in _UNSIGNED_BITS:\n        return _uncarry(c // n, acc.dtype)",
+        VIRTUAL,
+    ),
+    Mutant(
+        "oracle: an fp8 tie rounds up",
+        NUMERICS,
+        "    up = (hi - mag < mag - lo) | ((hi - mag == mag - lo) & (codes[i] % 2 == 0))",
+        "    up = (hi - mag < mag - lo) | (hi - mag == mag - lo)",
+        "fp8",
+    ),
 )
 
 
