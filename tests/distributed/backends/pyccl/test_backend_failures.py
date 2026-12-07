@@ -19,7 +19,11 @@ import torch.multiprocessing as mp
 from tests.distributed.backends.pyccl import _backend_world as W
 
 from torchpyimpl.distributed.backends.pyccl import register
-from torchpyimpl.distributed.backends.pyccl._backend import ERROR_HANDLING_ENV
+from torchpyimpl.distributed.backends.pyccl._backend import (
+    ERROR_HANDLING_ENV,
+    SHRINK_ABORT,
+    SHRINK_DEFAULT,
+)
 from torchpyimpl.distributed.comms.pyccl import PycclError
 
 
@@ -108,3 +112,33 @@ def test_the_watchdog_stops_the_process(capfd: pytest.CaptureFixture[str]) -> No
 @pytest.mark.multi_gpu
 def test_without_teardown_the_next_call_raises() -> None:
     mp.spawn(_watchdog_worker, args=(2, W._free_port(), False), nprocs=2, join=True)
+
+
+def _shrink_worker(rank: int, size: int, port: int, flags: int) -> None:
+    device = _init(rank, size, port, LONG)
+    store = dist.distributed_c10d._get_default_store()
+    if rank != 0:
+        if flags == SHRINK_DEFAULT:
+            dist.destroy_process_group()
+        store.wait(["shrunk"], LONG)
+        if flags == SHRINK_ABORT:
+            dist.distributed_c10d._abort_process_group()
+        store.set("closed", "1")
+        return
+    if flags == SHRINK_ABORT:
+        dist.all_reduce(torch.ones(1 << 20, device=device))
+    group = dist.shrink_group([1], shrink_flags=flags)
+    assert group.size() == 1
+    assert dist.get_world_size() == 1
+    x = torch.arange(7.0, device=device)
+    dist.all_reduce(x)
+    assert torch.equal(x.cpu(), torch.arange(7.0))
+    store.set("shrunk", "1")
+    store.wait(["closed"], LONG)
+    dist.destroy_process_group()
+
+
+@pytest.mark.multi_gpu
+@pytest.mark.parametrize("flags", [SHRINK_DEFAULT, SHRINK_ABORT])
+def test_shrink_group_leaves_out_a_rank(flags: int) -> None:
+    mp.spawn(_shrink_worker, args=(2, W._free_port(), flags), nprocs=2, join=True)

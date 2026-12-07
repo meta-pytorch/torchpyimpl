@@ -19,6 +19,11 @@ import torch.distributed as dist
 
 from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.comms.pyccl import _ops
+from torchpyimpl.distributed.comms.pyccl._groups import (
+    shrink_tag,
+    split_members,
+    survivors,
+)
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 from torchpyimpl.distributed.comms.pyccl._status import (
     Finding,
@@ -144,6 +149,9 @@ class Communicator:
             handle = symm_mem.rendezvous(buffer, group)
         self._buffer = buffer
         self._handle = handle
+        self._store: dist.Store | None = store
+        self._scratch_bytes = scratch_bytes
+        self._timeout = timeout
         bases = [p + handle.offset for p in handle.buffer_ptrs]
         self._setup(
             name, rank, world_size, index, bases, scratch_bytes, timeout, status
@@ -164,6 +172,7 @@ class Communicator:
         world_size = buffers.shape[0]
         self = cls.__new__(cls)
         self._buffer = buffers
+        self._store = None
         bases = [int(b.data_ptr()) for b in buffers]
         index = _device_index(buffers.device)
         self._setup(
@@ -188,6 +197,8 @@ class Communicator:
         self.rank = rank
         self.world_size = world_size
         self.device = torch.device("cuda", index)
+        self.splits = 0
+        self.shrinks = 0
         self.timeout_ms = int(timeout.total_seconds() * 1000)
         self._index = index
         self._timeout_ns = self.timeout_ms * 1_000_000
@@ -340,6 +351,53 @@ class Communicator:
         rounds = p2p_rounds(self.rank, self.world_size, sends, recvs)
         if rounds:
             self._run(self._batch_p2p, rounds)
+
+    def split(self, color: int | None, key: int = 0) -> Communicator | None:
+        store = self._own_store("split")
+        child = self.splits
+        self.splits += 1
+        prefix = f"{self.name}/split{child}"
+        members = split_members(store, prefix, self.rank, self.world_size, color, key)
+        if color is None:
+            return None
+        return self._child(
+            dist.PrefixStore(f"{prefix}/{color}", store),
+            members.index(self.rank),
+            len(members),
+            f"{self.name}.split{child}.{color}",
+        )
+
+    def shrink(self, exclude: Sequence[int], *, abort: bool = False) -> Communicator:
+        store = self._own_store("shrink")
+        ranks = survivors(self.world_size, self.rank, exclude)
+        if abort:
+            self.abort()
+        child = f"shrink{self.shrinks}.{shrink_tag(ranks)}"
+        self.shrinks += 1
+        return self._child(
+            dist.PrefixStore(f"{self.name}/{child}", store),
+            ranks.index(self.rank),
+            len(ranks),
+            f"{self.name}.{child}",
+        )
+
+    def _own_store(self, op: str) -> dist.Store:
+        if self._store is None:
+            raise RuntimeError(f"{op}: a communicator on virtual ranks has no store")
+        return self._store
+
+    def _child(
+        self, store: dist.Store, rank: int, world_size: int, name: str
+    ) -> Communicator:
+        return Communicator(
+            store,
+            rank,
+            world_size,
+            self._index,
+            name=name,
+            scratch_bytes=self._scratch_bytes,
+            timeout=self._timeout,
+        )
 
     def abort(self) -> None:
         self._status.abort()
