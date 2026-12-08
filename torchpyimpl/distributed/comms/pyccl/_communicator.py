@@ -52,6 +52,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms import (
     reduce_scatter,
     two_shot,
     window as zero_copy,
+    window_reduce,
 )
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     copy_unit,
@@ -77,7 +78,17 @@ SHARED_FLAG_BYTES: int = 2 << 20
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
 COPY_ENGINE_MIN_BYTES: int = 192 << 20
-WINDOW_MIN_BYTES: int = 48 << 20
+WINDOW_MIN_BYTES: dict[str, int] = {
+    "all_gather": 48 << 20,
+    "all_to_all": 32 << 20,
+    "gather": 48 << 20,
+    "broadcast": 32 << 20,
+    "scatter": 48 << 20,
+    "all_reduce": 16 << 20,
+    "reduce_scatter": 16 << 20,
+    "reduce": 8 << 20,
+}
+WINDOW_NUMEL_LIMIT: int = 1 << 31
 ANY_SOURCE_POLL_S: float = 1e-4
 ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot")
 PRELOADED: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16, torch.float32)
@@ -85,11 +96,6 @@ _ALIGN: int = 128
 _ALL: int = -1
 _PIECES: tuple[Pattern, ...] = (Pattern.ALL_TO_ALL, Pattern.SCATTER)
 _FROM_ROOT: tuple[Pattern, ...] = (Pattern.BROADCAST, Pattern.SCATTER)
-_ZERO_COPY: tuple[Pattern, ...] = (
-    Pattern.ALL_GATHER,
-    Pattern.ALL_TO_ALL,
-    Pattern.GATHER,
-)
 _LOADED: dict[tuple[Any, ...], Callable[..., None]] = {}
 
 
@@ -274,7 +280,9 @@ class Communicator:
         self._debug_delay = NO_DELAY
         self._algorithm: str | None = None
         self._copy_engine_bytes = COPY_ENGINE_MIN_BYTES
-        self._window_bytes = WINDOW_MIN_BYTES
+        self._window_bytes = dict(WINDOW_MIN_BYTES)
+        self._window_blocks: int | None = None
+        self._window_tables: dict[int, torch.Tensor] = {}
         self._two_shot_blocks: int | None = None
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self._order = StreamOrder(index) if share is None else share.parent._order
@@ -328,7 +336,9 @@ class Communicator:
         factor: float | None = None,
     ) -> None:
         self._check_reduction("all_reduce", op, factor, tensor)
-        if tensor.numel():
+        if tensor.numel() and not self._zero_copy(
+            "all_reduce", tensor, None, 0, op, factor
+        ):
             self._run(self._all_reduce, tensor, op, factor or 1.0)
 
     def reduce(
@@ -341,7 +351,9 @@ class Communicator:
     ) -> None:
         self._check_reduction("reduce", op, factor, tensor)
         self._check_peer("reduce", root, allow_self=True)
-        if tensor.numel():
+        if tensor.numel() and not self._zero_copy(
+            "reduce", tensor, None, root, op, factor
+        ):
             self._run(self._reduce, tensor, root, op, factor or 1.0)
 
     def reduce_scatter(
@@ -358,7 +370,9 @@ class Communicator:
         self._check_sizes(
             "reduce_scatter", input, output, self.world_size, same_dtype=False
         )
-        if output.numel():
+        if output.numel() and not self._zero_copy(
+            "reduce_scatter", input, output, 0, op, factor
+        ):
             self._run(self._reduce_scatter, output, input, op, factor or 1.0)
 
     def all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
@@ -455,7 +469,9 @@ class Communicator:
             self._check_sizes("scatter", input, output, self.world_size)
         else:
             self._check("scatter", output)
-            input = None
+            if input is not None:
+                self._check("scatter", input)
+                self._check_sizes("scatter", input, output, self.world_size)
         nbytes = _nbytes(output)
         self._run(self._exchange, Pattern.SCATTER, root, input, output, nbytes, 1, 0)
 
@@ -627,7 +643,11 @@ class Communicator:
     def register_window(self, tensor: torch.Tensor) -> Window:
         self.check()
         with torch.cuda.device(self._index):
-            return self._engine().register(tensor)
+            window = self._engine().register(tensor)
+            self._window_tables[window.index] = torch.tensor(
+                window.ptrs, dtype=torch.int64, device=self.device
+            )
+        return window
 
     def window_empty(self, numel: int, dtype: torch.dtype = torch.float32) -> Window:
         with torch.cuda.device(self._index):
@@ -637,6 +657,7 @@ class Communicator:
 
     def deregister_window(self, window: Window) -> None:
         self._run(self._engine().deregister, window)
+        self._window_tables.pop(window.index, None)
 
     def put_signal(
         self,
@@ -983,16 +1004,13 @@ class Communicator:
         if nbytes == 0:
             return
         unit = copy_unit(nbytes)
-        if (
-            pattern in _ZERO_COPY
-            and input is not None
-            and self.world_size > 1
-            and nbytes * self.world_size >= self._window_bytes
-        ):
-            found = self._window_of(input)
-            if found is not None:
-                self._pull_window(pattern, found, input, output, nbytes, unit)
-                return
+        total = nbytes if pattern == Pattern.BROADCAST else nbytes * self.world_size
+        found = self._window(pattern.name.lower(), input, total)
+        if found is not None:
+            self._pull_window(pattern, root, found, input, output, nbytes, unit)
+            return
+        if pattern == Pattern.SCATTER and self.rank != root:
+            input = None
         src = None if input is None else _staged(input, unit)
         if self.world_size > 1 and nbytes * self.world_size >= self._copy_engine_bytes:
             self._pull(pattern, root, src, output, nbytes, unit)
@@ -1129,14 +1147,38 @@ class Communicator:
             main.wait_stream(side)
             main.wait_stream(done)
 
-    def _window_of(self, tensor: torch.Tensor) -> tuple[Window, int] | None:
-        if self._one_sided is None:
+    def _window(
+        self, name: str, tensor: torch.Tensor | None, nbytes: int
+    ) -> tuple[Window, int] | None:
+        if (
+            tensor is None
+            or self._one_sided is None
+            or self.world_size == 1
+            or nbytes < self._window_bytes[name]
+        ):
             return None
         return self._one_sided.covering(tensor)
+
+    def _zero_copy(
+        self,
+        kind: str,
+        input: torch.Tensor,
+        output: torch.Tensor | None,
+        root: int,
+        op: ReduceOp,
+        factor: float | None,
+    ) -> bool:
+        if input.numel() >= WINDOW_NUMEL_LIMIT:
+            return False
+        found = self._window(kind, input, _nbytes(input))
+        if found is not None:
+            self._run(self._reduce_window, kind, found, input, output, root, op, factor)
+        return found is not None
 
     def _pull_window(
         self,
         pattern: Pattern,
+        root: int,
         found: tuple[Window, int],
         input: torch.Tensor,
         output: torch.Tensor | None,
@@ -1145,7 +1187,12 @@ class Communicator:
     ) -> None:
         window, offset = found
         w, rank = self.world_size, self.rank
-        piece = rank * nbytes if pattern == Pattern.ALL_TO_ALL else 0
+        piece = rank * nbytes if pattern in _PIECES else 0
+        if pattern in _FROM_ROOT:
+            sources = [] if rank == root else [root]
+        else:
+            sources = [q for q in range(w) if q != rank]
+        own = pattern not in _FROM_ROOT or (pattern == Pattern.SCATTER and rank == root)
         main = torch.cuda.current_stream(self._index)
         stream = self._stream()
         side, done = self._side, self._done
@@ -1163,15 +1210,16 @@ class Communicator:
             )
             side.wait_stream(main)
             if output is not None:
-                for q in range(w):
-                    if q != rank:
-                        copy_engine.copy(
-                            output.data_ptr() + q * nbytes,
-                            window.ptrs[q] + offset + piece,
-                            nbytes,
-                            side.cuda_stream,
-                        )
-                self._own_copy(copied, pattern, input, output, nbytes, unit, stream)
+                for q in sources:
+                    to = 0 if pattern in _FROM_ROOT else q * nbytes
+                    copy_engine.copy(
+                        output.data_ptr() + to,
+                        window.ptrs[q] + offset + piece,
+                        nbytes,
+                        side.cuda_stream,
+                    )
+                if own:
+                    self._own_copy(copied, pattern, input, output, nbytes, unit, stream)
             done.wait_stream(side)
             done.wait_stream(main)
             finish(
@@ -1185,6 +1233,66 @@ class Communicator:
         finally:
             main.wait_stream(side)
             main.wait_stream(done)
+
+    def _reduce_window(
+        self,
+        kind: str,
+        found: tuple[Window, int],
+        input: torch.Tensor,
+        output: torch.Tensor | None,
+        root: int,
+        op: ReduceOp,
+        factor: float | None,
+    ) -> None:
+        window, offset = found
+        w, rank = self.world_size, self.rank
+        itemsize = input.element_size()
+        vec = VEC_BYTES // itemsize
+        n = input.numel() if output is None else output.numel()
+        vectors = -(-n * itemsize // VEC_BYTES)
+        if kind == "all_reduce":
+            lo, hi = _segment(n, itemsize, offset, rank, w)
+            vectors = -(-vectors // w)
+        elif kind == "reduce_scatter":
+            lo, hi = rank * n, (rank + 1) * n
+        else:
+            lo, hi = (0, n) if rank == root else (0, 0)
+        start = offset + lo * itemsize
+        head = min(-start % VEC_BYTES // itemsize, hi - lo)
+        n_vec = (hi - lo - head) // vec
+        tail = hi - lo - head - n_vec * vec
+        dst = None
+        dst_ptr = window.ptr + start
+        if output is not None:
+            size = output.element_size()
+            dst = _congruent(output, head * size, vec * size)
+            dst_ptr = dst.data_ptr()
+        kernel = self._kernel(
+            window_reduce,
+            input.dtype,
+            vec,
+            op,
+            input.dtype if output is None else output.dtype,
+            kind == "all_reduce",
+        )
+        kernel(
+            self._window_tables[window.index].data_ptr(),
+            start,
+            dst_ptr,
+            self._flag_ptr,
+            rank,
+            zero_copy.tag(window.index, offset),
+            head,
+            n_vec,
+            tail,
+            factor or 1.0,
+            self._timeout_ns,
+            *self._debug_delay,
+            window_reduce.blocks(vectors, self._window_blocks),
+            self._stream(),
+        )
+        if output is not None and dst is not None and dst is not output:
+            output.copy_(dst)
 
     def _own_copy(
         self,
@@ -1459,6 +1567,24 @@ def _unit(transfer: _Transfer | None) -> int:
 
 def _window_place(tag: int) -> tuple[int, int]:
     return tag >> zero_copy.TAG_SHIFT, tag & ((1 << zero_copy.TAG_SHIFT) - 1)
+
+
+def _segment(n: int, itemsize: int, offset: int, rank: int, w: int) -> tuple[int, int]:
+    vec = VEC_BYTES // itemsize
+    head = min(-offset % VEC_BYTES // itemsize, n)
+    body = (n - head) // vec
+    seg = -(-body // w)
+    cuts = [0, *(head + min(q * seg, body) * vec for q in range(1, w)), n]
+    return cuts[rank], cuts[rank + 1]
+
+
+def _congruent(t: torch.Tensor, lead: int, align: int) -> torch.Tensor:
+    if (t.data_ptr() + lead) % align == 0:
+        return t
+    nbytes = _nbytes(t)
+    buf = torch.empty(nbytes + align, dtype=torch.uint8, device=t.device)
+    shift = -(buf.data_ptr() + lead) % align
+    return buf[shift : shift + nbytes].view(t.dtype)
 
 
 def _staged(t: torch.Tensor, unit: int, *, copy: bool = True) -> torch.Tensor:

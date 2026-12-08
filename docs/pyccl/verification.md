@@ -296,28 +296,58 @@ node for each GPU, so that the transfers use the network of one host.
 and 2x2, local and network peers, with a CUDA graph) and measures the time
 with `--bench`.
 
-## Zero-copy exchange
+## Zero-copy collectives
 
-`test_zero_copy.py` sets the threshold to 0, so that small inputs in a window
-also use the zero-copy path. A counter on the pull function shows that each
-call used the path.
+`test_zero_copy.py` sets all thresholds to 0, so that small inputs in a window
+also use the zero-copy path. A counter on the pull function and on the
+reduction function shows that each call used the path.
 
-- `all_gather`, `all_to_all` and `gather` (each root) for four dtype and size
-  cases, with parts from 4 bytes to 6 MiB, at the element offsets 0 and 2 in
-  the window. The output must be bitwise equal to the expected output.
-- A CUDA graph with one `all_gather`, replayed 3 times with new data in the
+- `all_gather`, `all_to_all`, `gather`, `broadcast` and `scatter` (each root)
+  for four dtype and size cases, with parts from 4 bytes to 6 MiB, at the
+  element offsets 0 and 2 in the window. The output must be bitwise equal to
+  the expected output. A rank that is not the root and gives a `scatter`
+  input of the wrong size gets a `ValueError`.
+- The reductions use the table of cases of the staged tests: `all_reduce`,
+  `reduce` (each root), `reduce_scatter` and `reduce_scatter` to fp32, all
+  dtypes, ops and patterns, 1 to 70001 elements. The input is in one window
+  with guard bytes around it, at the same element offset on all ranks. The
+  result must be bitwise equal to the contract, and the guard bytes of the
+  window and of the output must not change. Thus a write to a wrong place of
+  a peer window fails the test.
+- Each alignment: fp8, bf16, fp32 and fp64 at each element offset in a
+  16-byte vector, with sizes around the vector size and the segment size.
+  These cases have a scalar head, a scalar tail, both, or no vector. The
+  parts of `reduce_scatter` start at different alignments on different ranks,
+  and the output goes through a staging buffer when its alignment does not
+  fit.
+- A host test checks the segments of `all_reduce`: they cover the tensor,
+  and each segment after the first starts on a 16-byte boundary.
+- A host test checks that a reduction with `2**31` elements does the staged
+  call, and one with `2**31 - 1` elements the zero-copy call. The tensors are
+  on the meta device, so the test needs no memory.
+- A CUDA graph with `all_gather`, `all_reduce` (`AVG`), `reduce_scatter`,
+  `reduce`, `broadcast` and `scatter`, replayed 3 times with new data in the
   window.
-- A late writer: rank 1 queues a kernel of about 0.1 s, then fills its window
-  and calls `all_gather`. Rank 0 must get the new data, not the old data.
-  This fails if the pulls do not wait for the ready barrier.
-- An early overwrite: rank 0 queues a long kernel before the call. Each rank
-  fills its window right after the call, on the same stream. Rank 0 must get
-  the old data. On odd steps, the long kernel is on the side stream of rank
-  0, so that its pulls are late. This fails if the done barrier does not wait
-  for the pulls.
-- Ranks that disagree: one rank gives a tensor out of the window, or a
-  different offset. Both ranks must get an error. The error names the zero-copy
-  call, or the two byte offsets.
+- A late writer: one rank queues a kernel of about 0.1 s, then fills its
+  window and makes the call. For `all_gather` it is rank 1; for `broadcast`
+  and `scatter` it is the root; for the reductions it is rank 1. The peers
+  must get the new data. This fails if the pulls or the reduction kernel do
+  not wait for the ready barrier.
+- An early overwrite: each rank fills its window right after the call, on
+  the same stream. The peers must get the old data. The delay is where the
+  reads occur: for `all_gather`, a long kernel on rank 0, on the side stream
+  on odd steps; for `broadcast` and `scatter`, a long kernel on the side
+  stream of the receiver, before its pulls; for the reductions, an injected
+  delay of 2 ms in the kernel of rank 1, after the ready barrier and before
+  its reads. For `all_reduce`, rank 0 also copies its tensor right after the
+  call, and the copy must have the segment of rank 1. This fails if the done
+  barrier does not wait for the reads and the writes of the peers.
+- Ranks that disagree, for the exchanges and the reductions: one rank gives a
+  tensor out of the window, or a different offset. Both ranks must get an
+  error. The error names the zero-copy call, or the two byte offsets. The
+  window must not change out of the tensor of the rank. For the reductions,
+  the window must not change at all, because each block exits before it reads
+  or writes a window.
 
 ## All-to-all with parts of different sizes
 
@@ -532,8 +562,21 @@ python tools/pyccl/mutation_check.py -k p2p
 | One-sided: a network put does not wait for its fetch-adds | `test_reuse_the_source_after_a_put[network]` |
 | Zero-copy: the pulls do not wait for the ready barrier | `test_window_barriers_order_the_pulls` |
 | Zero-copy: the done barrier does not wait for the pulls | `test_window_barriers_order_the_pulls` |
-| Zero-copy: no check of the window and the offset | `test_ranks_that_disagree_get_an_error[offset]` |
-| Zero-copy: `all_to_all` pulls the piece of rank 0 | `test_window_inputs_match_the_contract` |
+| Zero-copy: no check of the window and the offset | `test_ranks_that_disagree_get_an_error[*-offset]` |
+| Zero-copy: `all_to_all` and `scatter` pull the piece of rank 0 | `test_window_inputs_match_the_contract` |
+| Zero-copy: `broadcast` and `scatter` pull from rank 0 | `test_window_inputs_match_the_contract` (root 1) |
+| Zero-copy: a block goes on after a tag mismatch | `test_ranks_that_disagree_get_an_error[all_reduce-offset]` (the window changes) |
+| Zero-copy reduce: no ready barrier and no tag check | `test_window_barriers_order_the_reductions` (without the barrier, the tag check alone also fails at the first call) |
+| Zero-copy reduce: no done barrier | `test_window_barriers_order_the_reductions` |
+| Zero-copy reduce: no tag check | `test_ranks_that_disagree_get_an_error[*-offset]` |
+| Zero-copy reduce: `all_reduce` writes only its own window | `test_window_reductions_at_each_alignment` |
+| Zero-copy reduce: no scalar tail | `test_window_reductions_at_each_alignment` |
+| Zero-copy reduce: no scalar head before the vectors | `test_window_reductions_at_each_alignment` |
+| Zero-copy reduce: each rank reduces part 0 of `reduce_scatter` | `test_window_reductions_at_each_alignment` |
+| Zero-copy reduce: each rank writes the result of `reduce` | `test_window_reductions_at_each_alignment` |
+| Zero-copy reduce: the output alignment ignores the head | `test_window_reductions_at_each_alignment` |
+| Zero-copy reduce: the segments start after no head | `test_segments_cover_the_tensor_and_start_aligned` |
+| Zero-copy reduce: no limit on the number of elements | `test_window_path_needs_fewer_than_2_31_elements` |
 | All-to-allv: the receiver does not wait for `READY` | `test_all_to_allv_flags_order_the_copies*[sender]` (deadline) |
 | All-to-allv: the sender does not wait for `DONE` | `test_all_to_allv_flags_order_the_copies*[receiver]` (deadline) |
 | All-to-allv: the receiver copies before it waits for `READY` | `test_all_to_allv_flags_order_the_copies*[sender]` |
@@ -616,3 +659,7 @@ python benchmarks/comms/pyccl/bench_all_reduce.py --graph
   each. The virtual ranks test larger W on one GPU.
 - More than two hosts. On two hosts, `--node-per-rank` makes four network
   nodes.
+- The rank order of the zero-copy reductions with more than two ranks.
+  Virtual ranks have no windows, so no test can see the order. The kernel
+  uses the same `reduce_vectors` and `finish` as the staged kernels, which
+  the virtual ranks test.
