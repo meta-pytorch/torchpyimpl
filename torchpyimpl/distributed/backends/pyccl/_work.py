@@ -25,6 +25,7 @@ class PycclWork(dist.Work):
         result: list[torch.Tensor],
         *,
         sync_host: bool = False,
+        source: int | None = None,
     ) -> None:
         super().__init__()
         self._device = device
@@ -32,6 +33,7 @@ class PycclWork(dist.Work):
         self._event = event
         self._result = result
         self._sync_host = sync_host
+        self._source = source
         self._futures: list[torch.futures.Future[list[torch.Tensor]]] = []
 
     def wait(self, timeout: timedelta = _NO_TIMEOUT) -> bool:
@@ -58,6 +60,13 @@ class PycclWork(dist.Work):
 
     def result(self) -> list[torch.Tensor]:
         return self._result
+
+    def source_rank(self) -> int:
+        if self._source is None:
+            raise RuntimeError(
+                "pyccl: source_rank needs the work of a receive from any source"
+            )
+        return self._source
 
     def get_future(self) -> torch.futures.Future[list[torch.Tensor]]:
         fut: torch.futures.Future[list[torch.Tensor]] = torch.futures.Future(

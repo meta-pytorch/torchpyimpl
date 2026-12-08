@@ -309,6 +309,65 @@ lists of tensors of different sizes. `tools/pyccl/multinode_check.py` checks
 `all_to_allv` between two hosts, where the parts on the same host use the
 new kernel. `--uneven-only` runs only these checks.
 
+## The c10d backend API
+
+`test_options.py`:
+
+- The defaults of `PycclOptions` are the defaults of the library. A copy
+  keeps the type and all fields.
+- Each bad value raises `TypeError` or `ValueError` with the name of the
+  field, from the constructor and from `settings()` after a change.
+- With one node and with one node for each GPU, these groups have the
+  expected settings: the default group, `split_group` with and without
+  `pg_options`, a split of a split, and `new_group` with and without
+  `pg_options`. The communicator uses the settings, and an all-reduce in
+  each group is correct. A `ProcessGroupNCCL.Options` raises `TypeError`.
+- Ranks with different `scratch_bytes` get the same `ValueError` on all
+  ranks.
+
+`test_backend_failures.py` checks that `shrink_group` with a different
+`scratch_bytes` raises `ValueError`, and that the same settings work.
+
+`test_any_source.py`:
+
+- Virtual ranks, W = 4: ranks 1, 2 and 3 each send two tensors. Before each
+  receive, the test waits until each sender with a tensor left has a pending
+  send. The sources must be 1, 2, 3, 1, 2, 3, and each tensor must be the
+  next tensor of its source.
+- Virtual ranks, W = 3: rank 0 queues a kernel of about 0.5 s and then a
+  `recv` from rank 1. Ranks 1 and 2 send. The test waits until both sends
+  are pending, and then calls `recv_any`. It must give rank 2, because the
+  send of rank 1 belongs to the earlier `recv`. This fails if `recv_any`
+  does not wait for the earlier calls.
+- A missing sender: `recv_any` raises `PycclError` after the deadline of
+  1 s. `comm.error()` stays `None`, and a later send and `recv_any` work.
+- `abort()` from a second thread stops a waiting `recv_any` before the
+  safety timer. The next call raises at once.
+- A tensor of 0 bytes and a call in a CUDA graph capture raise.
+- Through c10d with two processes: `dist.recv(t)` gives the source and the
+  data, and `irecv` gives `work._source_rank()`. In a split group with the
+  reverse order, `dist.recv(t, group=...)` gives the global rank. With one
+  node for each GPU, the call raises `NotImplementedError`. A receive in a
+  coalescing window raises.
+
+`test_backend_failures.py` also checks that a receive with no sender raises
+after 2 s, and that an all-reduce works after it.
+
+`test_windows.py` runs with one node and with one node for each GPU:
+
+- `supports_tensor_alloc`, `allocate_tensor` (the tensor is in symmetric
+  memory), `_supports_window` is `False`, and `dist._new_window` raises.
+- Each rank puts 4096 float32 values at element offset 100 into the window
+  of the next rank, eager and with `async_op=True`. Rank 0 waits about
+  0.14 s (an injected `torch.cuda._sleep`) before its put, so the wait of
+  rank 1 is on the device before the data comes. The receiver copies the
+  window right after `wait_signal`, so a wait that does not wait gives a
+  wrong copy.
+- `signal` and `wait_signal`, `map_remote_tensor` (a mapping through NVLink
+  on one node, `ValueError` between nodes), `get_attr`, and the errors: a
+  second register, a wrong dtype, hints, a timeout, a put to the rank
+  itself, and a put after `tensor_deregister`.
+
 ## Failures
 
 Each spin has a deadline. `test_failures.py` leaves out one rank and checks
@@ -431,6 +490,16 @@ python tools/pyccl/mutation_check.py -k p2p
 | All-to-allv: the receive blocks come from the slot size | `test_all_to_allv_matches_the_inputs[local]` (deadline) |
 | All-to-allv: one rank on each node does not copy the own part | `test_all_to_allv_matches_the_inputs[network]` |
 | All-to-allv: the backend counts split sizes in elements, not rows | `test_data_movement_matches_the_inputs` |
+| Any source: no wait for the earlier calls | `test_recv_any_waits_for_the_earlier_receives` |
+| Any source: take the lowest pending rank | `test_recv_any_takes_the_senders_in_turn` |
+| Any source: the poll ignores the abort word | `test_abort_stops_a_waiting_recv_any` |
+| Any source: the poll has no deadline | `test_recv_any_stops_at_the_deadline` |
+| Any source: the work keeps no source rank | `test_c10d_recv_from_any_source` |
+| Options: `new_group` does not inherit the options of the parent | `test_groups_use_and_inherit_the_options` |
+| Options: `split_group` ignores `pg_options` | `test_groups_use_and_inherit_the_options` |
+| Options: the ranks do not compare the options | `test_ranks_with_different_options_get_an_error` |
+| Window: `put` ignores the element size | `test_c10d_window_calls_map_to_pyccl_windows` |
+| Window: `wait_signal` waits for no signal | `test_c10d_window_calls_map_to_pyccl_windows` |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.
