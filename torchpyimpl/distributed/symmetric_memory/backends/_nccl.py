@@ -59,16 +59,11 @@ _PeerTables = tuple[list[int], list[int], torch.Tensor, torch.Tensor]
 def _peer_tables(
     handle: RegisteredWindowHandle, world_size: int, off: int, device: torch.device
 ) -> _PeerTables:
-    signal_pads: list[int] = []
-    for peer_rank in range(world_size):
-        p = handle.get_peer_device_pointer(peer_rank)
-        if p is None or p == 0:
-            raise RuntimeError(
-                f"ncclGetPeerDevicePointer returned NULL for peer "
-                f"{peer_rank}; peer is not reachable via LSA"
-            )
-        signal_pads.append(int(p))
-    buffers = [s + off for s in signal_pads]
+    signal_pads = [
+        int(handle.get_peer_device_pointer(peer_rank) or 0)
+        for peer_rank in range(world_size)
+    ]
+    buffers = [s + off if s else 0 for s in signal_pads]
     return (
         signal_pads,
         buffers,
@@ -151,7 +146,8 @@ class NCCLAllocator(SymmetricMemoryAllocatorBase):
             self._close_unpublished(handle)
             raise
 
-        ok, all_multicast = local_error is None, multicast_ptr != 0
+        reachable = tables is not None and 0 not in tables[0]
+        ok, all_multicast = local_error is None, multicast_ptr != 0 and reachable
         if pg is not None and world_size > 1:
             votes: list[object] = [None] * world_size
             try:

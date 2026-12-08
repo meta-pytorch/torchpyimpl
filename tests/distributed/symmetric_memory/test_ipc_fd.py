@@ -8,31 +8,24 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import stat
 import tempfile
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
     import pathlib
+    import socket
 
 import pytest
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
+from _dist_worker import dist_worker, store_path
 
 from torchpyimpl.distributed.symmetric_memory.backends import _ipc_fd
 
 
 _WORLD_SIZE = 4
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _read(fd: int) -> str:
@@ -82,7 +75,7 @@ def test_all_gather_fds(tmp_path: pathlib.Path) -> None:
     result_path = str(tmp_path / "reports.json")
     mp.spawn(
         _worker,
-        args=(_WORLD_SIZE, _free_port(), str(tmp_path), result_path),
+        args=(_WORLD_SIZE, store_path(), str(tmp_path), result_path),
         nprocs=_WORLD_SIZE,
         join=True,
     )
@@ -131,7 +124,7 @@ def test_all_gather_fds_raises_on_every_rank_when_one_rank_fails(
     result_path = str(tmp_path / "errors.json")
     mp.spawn(
         _failure_worker,
-        args=(_WORLD_SIZE, _free_port(), result_path),
+        args=(_WORLD_SIZE, store_path(), result_path),
         nprocs=_WORLD_SIZE,
         join=True,
     )

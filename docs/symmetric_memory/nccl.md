@@ -80,8 +80,12 @@ what drives the deferred-release design in [`allocator.md`](allocator.md) §3.
 
 **Peer pointers.** `window.get_peer_device_pointer(rank)`
 (`ncclGetPeerDevicePointer`) returns each rank's base for this window. A null
-means the peer is not reachable over LSA, which is raised rather than stored — a
-zero pointer would otherwise surface much later as a bad access inside a kernel.
+means that the peer is not in the LSA (NVLink) domain of this rank, for example
+a rank on a different host. As in torch, the rendezvous stores 0 for the signal
+pad and the buffer of that peer. Thus a group that spans hosts can rendezvous.
+`get_buffer`, `get_remote_tensor`, `get_signal_pad`, `put_signal` and
+`wait_signal` raise an error for that peer, and `barrier` raises an error for
+that group. Without these checks, the 0 pointer causes a bad access in a kernel.
 
 **Multimem.** `window.get_lsa_multimem_device_pointer(off)` gives the LSA multimem
 address at the data buffer (`multicast_ptr`) and, at offset 0, at the signal pad
@@ -94,7 +98,9 @@ multicast.
 **Setup failure.** After the local steps, the ranks vote over the process group.
 If one rank failed, every rank closes its window and raises. Deregistration is
 local to the rank, so all ranks keep the same windows. Multicast is used only if
-every rank has it.
+every rank has it and every rank can reach all peers over LSA. The LSA multimem
+team does not include ranks on a different host, so a multimem barrier for the
+full group does not complete.
 
 The window handle and a weak reference to its process group are stored in
 `_PeerAllocInfo.window`, which ties the window's lifetime to the allocation
@@ -144,4 +150,5 @@ What this backend supplies to `SymmetricMemoryAllocatorBase`
 2. The communicator is borrowed from the process group, never created.
 3. `ncclMemAlloc` allocates on the current device; `alloc_physical` pins it to the
    device the record is filed under.
-4. A null peer pointer means no LSA reachability — an error, not a fallback.
+4. A null peer pointer means that the peer is not in the LSA domain. The
+   rendezvous stores 0 for it, and the API raises an error for that peer.

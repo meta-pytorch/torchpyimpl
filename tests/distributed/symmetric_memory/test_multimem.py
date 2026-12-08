@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import json
 import re
-import socket
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 
@@ -20,7 +18,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
+from _dist_worker import dist_worker, store_path
 
 import torchpyimpl.distributed.symmetric_memory as symm
 from torchpyimpl.distributed.symmetric_memory import _multimem, _signal
@@ -70,12 +68,6 @@ def test_multimem_kernels_are_named() -> None:
     assert "torchpyimpl_multimem_fill_kernel" in fill, fill
     cas = _only_symbol(_signal._compiled_barrier(2, 0, 32, True, 0))
     assert barrier != cas, barrier
-
-
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def _ordering_holds(
@@ -195,7 +187,7 @@ def test_multimem_barrier_routing_and_fill(
     result_path = str(tmp_path / "reports.json")
     mp.spawn(
         _worker,
-        args=(world_size, _free_port(), result_path, backend),
+        args=(world_size, store_path(), result_path, backend),
         nprocs=world_size,
         join=True,
     )

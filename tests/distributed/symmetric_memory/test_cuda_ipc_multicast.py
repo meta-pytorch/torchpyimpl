@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-import socket
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from typing import Any, cast, TYPE_CHECKING
 
 
@@ -20,7 +19,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker
+from _dist_worker import dist_worker, store_path
 
 import torchpyimpl.distributed.symmetric_memory._symm_mem as sm
 from torchpyimpl.distributed.symmetric_memory._comm import get_group_info
@@ -79,12 +78,6 @@ def test_init_multicast_skips_without_unanimous_support(
     assert result == (None, 0)
 
 
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @dist_worker
 def _worker(rank: int, world_size: int, out: str, transport: str) -> None:
     device = torch.device(f"cuda:{rank}")
@@ -123,7 +116,7 @@ def test_multicast_setup_and_teardown(transport: str, tmp_path: pathlib.Path) ->
     world_size = min(torch.cuda.device_count(), 8)
     out = str(tmp_path / "reports.json")
     mp.spawn(
-        _worker, args=(world_size, _free_port(), out, transport), nprocs=world_size
+        _worker, args=(world_size, store_path(), out, transport), nprocs=world_size
     )
     with open(out) as f:
         reports = json.load(f)

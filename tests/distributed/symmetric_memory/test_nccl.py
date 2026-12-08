@@ -17,19 +17,27 @@ from torchpyimpl.distributed.symmetric_memory.backends import _nccl
 
 
 class _FakeWindow:
-    def __init__(self, fail_close: bool = False, fail_multimem: bool = False) -> None:
+    def __init__(
+        self,
+        fail_close: bool = False,
+        fail_multimem: bool = False,
+        unreachable: frozenset[int] = frozenset(),
+        multimem: int | None = None,
+    ) -> None:
         self.closed = False
         self.close_calls = 0
         self.fail_close = fail_close
         self.fail_multimem = fail_multimem
+        self.unreachable = unreachable
+        self.multimem = multimem
 
-    def get_peer_device_pointer(self, _rank: int) -> int:
-        return 0x200000
+    def get_peer_device_pointer(self, rank: int) -> int | None:
+        return None if rank in self.unreachable else 0x200000
 
     def get_lsa_multimem_device_pointer(self, _offset: int) -> int | None:
         if self.fail_multimem:
             raise RuntimeError("injected multimem failure")
-        return None
+        return self.multimem
 
     def close(self) -> None:
         self.close_calls += 1
@@ -171,6 +179,23 @@ def test_multimem_query_failure_means_no_multicast(
         _record(), comm_ptr=1, world_size=1, device=torch.device("cuda:0")
     )
 
+    assert pai.multicast_ptr == 0 and pai.multicast_base == 0
+    assert not window.closed
+
+
+def test_peer_outside_lsa_domain_gets_null_pointers_and_no_multicast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = _FakeWindow(unreachable=frozenset({1}), multimem=0x900000)
+    _patch_window(monkeypatch, window, (True, True))
+    monkeypatch.setattr(_nccl.torch, "tensor", _cpu_tensor)
+
+    pai = _nccl.NCCLAllocator().establish_peers(
+        _record(), 1, 2, torch.device("cuda:0"), group=_Group()
+    )
+
+    assert pai.signal_pads == [0x200000, 0]
+    assert pai.buffers == [0x200000 + sm.buffer_offset(), 0]
     assert pai.multicast_ptr == 0 and pai.multicast_base == 0
     assert not window.closed
 

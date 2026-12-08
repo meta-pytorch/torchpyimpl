@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import atexit
 import functools
 import os
+import pathlib
+import tempfile
 from typing import Any, overload, TYPE_CHECKING
 
 import torch
@@ -33,22 +36,20 @@ def dist_worker(
 ) -> Worker | Callable[[Worker], Worker]:
     def wrap(fn: Worker) -> Worker:
         @functools.wraps(fn)
-        def run(rank: int, world_size: int, port: int, *args: Any) -> None:
+        def run(rank: int, world_size: int, store: str, *args: Any) -> None:
             os.environ.update(
-                MASTER_ADDR="127.0.0.1",
-                MASTER_PORT=str(port),
-                RANK=str(rank),
-                WORLD_SIZE=str(world_size),
-                LOCAL_RANK=str(rank),
+                RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank)
             )
+            kwargs: dict[str, Any] = {
+                "store": dist.FileStore(store, world_size),
+                "rank": rank,
+                "world_size": world_size,
+            }
             if backend == "nccl":
                 device = torch.device(f"cuda:{rank}")
                 torch.cuda.set_device(device)
-                dist.init_process_group(
-                    backend, rank=rank, world_size=world_size, device_id=device
-                )
-            else:
-                dist.init_process_group(backend, rank=rank, world_size=world_size)
+                kwargs["device_id"] = device
+            dist.init_process_group(backend, **kwargs)
             try:
                 fn(rank, world_size, *args)
             finally:
@@ -57,3 +58,10 @@ def dist_worker(
         return run
 
     return wrap if fn is None else wrap(fn)
+
+
+def store_path() -> str:
+    fd, path = tempfile.mkstemp(prefix="torchpyimpl-store-")
+    os.close(fd)
+    atexit.register(pathlib.Path(path).unlink, missing_ok=True)
+    return path
