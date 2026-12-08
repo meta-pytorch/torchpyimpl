@@ -98,6 +98,18 @@ NET_WRITES = (
     "            )\n"
     "            pi = pi + Int64(1)\n"
 )
+P2P_WINDOWS_FIRST = (
+    "    for it in cutlass.range(Int32(_windows(sides, sides_n))):\n"
+    "        w = Int64(it)\n"
+    "        for t in cutlass.range(used):\n"
+    "            link = _pick(t, [s[0] for s in sides])\n"
+)
+P2P_TRANSFERS_FIRST = (
+    "    for t in cutlass.range(used):\n"
+    "        for it in cutlass.range(Int32(_windows(sides, sides_n))):\n"
+    "            w = Int64(it)\n"
+    "            link = _pick(t, [s[0] for s in sides])\n"
+)
 NET_FETCH_ADD = (
     "        M.post_fetch_add(\n"
     "            sq,\n"
@@ -641,25 +653,76 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "net p2p: the receiver reads the next slot",
         NET_P2P,
-        "            p = (received + w) % Int64(slots)",
-        "            p = (received + w + Int64(1)) % Int64(slots)",
+        "                p = (received + w) % Int64(slots)",
+        "                p = (received + w + Int64(1)) % Int64(slots)",
         "net_p2p",
     ),
     Mutant(
         "net p2p: the sender uses a slot one credit early",
         NET_P2P,
-        "                while sent + w - credited >= Int64(slots):",
-        "                while sent + w - credited >= Int64(slots + 1):",
+        "                    while sent + w - credited >= Int64(slots):",
+        "                    while sent + w - credited >= Int64(slots + 1):",
         "net_p2p",
     ),
     Mutant(
         "net p2p: the receiver sends no credit",
         NET_P2P,
-        "            if tidx == 0:\n                _post(\n                    table,\n"
-        "                    state,\n                    row,\n                    Int64(0),",
-        "            if tidx < 0:\n                _post(\n                    table,\n"
-        "                    state,\n                    row,\n                    Int64(0),",
+        "                if tidx == 0:\n                    _post(\n"
+        "                        table,\n                        state,\n"
+        "                        row,\n                        Int64(0),",
+        "                if tidx < 0:\n                    _post(\n"
+        "                        table,\n                        state,\n"
+        "                        row,\n                        Int64(0),",
         "net_p2p_delivers",
+    ),
+    Mutant(
+        "net p2p: copy all transfers with the 16-byte unit",
+        NET_P2P,
+        "    if unit == Int32(16):\n",
+        "    if unit > Int32(0):\n",
+        "net_p2p_delivers",
+    ),
+    Mutant(
+        "net p2p: a receive CTA does all windows of one transfer first",
+        NET_P2P,
+        P2P_WINDOWS_FIRST + "            dst = _pick(",
+        P2P_TRANSFERS_FIRST + "            dst = _pick(",
+        "many_network_peers",
+    ),
+    Mutant(
+        "net p2p: a send CTA does all windows of one transfer first",
+        NET_P2P,
+        P2P_WINDOWS_FIRST + "            src = _pick(",
+        P2P_TRANSFERS_FIRST + "            src = _pick(",
+        "many_network_peers",
+    ),
+    Mutant(
+        "net p2p rounds: receives use the send distance",
+        MULTI,
+        "d = distance(rank, peer) if side == 0 else distance(peer, rank)",
+        "d = distance(rank, peer) if side == 0 else distance(rank, peer)",
+        "net_rounds_pair",
+    ),
+    Mutant(
+        "net p2p rounds: a round has two transfers with the same peer",
+        MULTI,
+        "rounds.setdefault((count[peer], d // width), ([], []))",
+        "rounds.setdefault((0, d // width), ([], []))",
+        "net_rounds_pair",
+    ),
+    Mutant(
+        "net p2p overlap: the network part does not wait for the current stream",
+        MULTI,
+        "        _follow(self._fork, main, self._side)\n",
+        "",
+        "overlap_orders",
+    ),
+    Mutant(
+        "net p2p overlap: the current stream does not wait for the network part",
+        MULTI,
+        "            _follow(self._join, self._side, main)\n",
+        "            pass\n",
+        "overlap_orders",
     ),
     Mutant(
         "net reduce-scatter: reduce before the data arrives",

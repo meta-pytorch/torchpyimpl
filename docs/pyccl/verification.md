@@ -147,6 +147,16 @@ time, because the time window is small. These tests make the window large.
   step. On each call, one rank is late before each step that it sends.
 - **Streams and communicators.** Calls on two streams must not overlap. Two
   communicators on one store must not share state.
+- **Network send and receive.** `test_net_p2p_overlap_orders_the_streams`
+  delays one side of an `all_to_all` with a long kernel on the current stream.
+  When a rank writes its input after the long kernel, the peers must get the
+  new data. When the peer is late, a copy of the output right after the call
+  must have the data of the peer. `test_net_p2p_with_many_network_peers` runs
+  four ranks on two GPUs, each rank a node, so that a round has more than one
+  send and receive. It sends in a ring where each rank sends to the next two
+  ranks, and random transfer sets. `test_net_rounds_pair_every_transfer`
+  simulates the rounds of random transfer sets and checks that no rank waits
+  forever.
 
 ## Virtual ranks on one GPU
 
@@ -566,6 +576,13 @@ python tools/pyccl/mutation_check.py -k p2p
 | Network p2p: the receiver reads the next slot | `test_net_p2p_*` |
 | Network p2p: the sender uses a slot one credit early | `test_net_p2p_*` |
 | Network p2p: the receiver sends no credit | `test_net_p2p_delivers_bytes` (deadline) |
+| Network p2p: copy all transfers with the 16-byte unit | `test_net_p2p_delivers_bytes` |
+| Network p2p: a receive CTA does all windows of one transfer first | `test_net_p2p_with_many_network_peers` (deadlock) |
+| Network p2p: a send CTA does all windows of one transfer first | `test_net_p2p_with_many_network_peers` (deadlock) |
+| Network p2p rounds: receives use the send distance | `test_net_rounds_pair_every_transfer` |
+| Network p2p rounds: a round has two transfers with the same peer | `test_net_rounds_pair_every_transfer` |
+| Network p2p: the network part does not wait for the current stream | `test_net_p2p_overlap_orders_the_streams` |
+| Network p2p: the current stream does not wait for the network part | `test_net_p2p_overlap_orders_the_streams` |
 | Network reduce-scatter: reduce before the data arrives | network reduce-scatter and mixed tests |
 | Network reduce-scatter: no credit after the reduce | network reduce-scatter and mixed tests |
 | Network reduce-scatter: round an fp32 output to the input dtype | `test_net_reduce_scatter_to_float32` |

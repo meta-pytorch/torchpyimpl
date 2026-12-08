@@ -40,7 +40,7 @@ class StreamOrder:
         self._capture_id: int | None = None
         self._lock = threading.Lock()
 
-    def enter(self, raw: int) -> None:
+    def enter(self, raw: int, stream: torch.cuda.Stream | None = None) -> None:
         with self._lock:
             last = self._eager
             if torch.cuda.is_current_stream_capturing():
@@ -51,7 +51,7 @@ class StreamOrder:
                 last = self._capture
             if last.raw == raw:
                 return
-            current = torch.cuda.current_stream(self._device)
+            current = stream or torch.cuda.current_stream(self._device)
             if last.stream is not None:
                 event = torch.cuda.Event()
                 event.record(last.stream)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -41,6 +41,10 @@ from torchpyimpl.distributed.comms.pyccl.net import _fields as F
 
 
 SLOTS: int = 4
+SIDES: int = 4
+TABLE, STATE, REGION, ROW = range(4)
+LINK_WORDS: int = 4
+NO_SIDE: tuple[int, int, int, int, int] = (0, 0, 0, 1, VEC_BYTES)
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -80,274 +84,272 @@ def link_layout(chunk_bytes: int, lanes: int, slots: int = SLOTS) -> LinkLayout:
 
 
 @cute.jit
-def _send_lane(
-    table: Int64,
-    state: Int64,
-    status: Int64,
-    region: Int64,
-    src: Int64,
-    nbytes: Int64,
-    wlen: Int64,
-    sub: Int64,
-    row: Int64,
-    k: Int64,
-    lane_bytes: Int64,
-    slot_bytes: Int64,
-    deadline: Int64,
-    slots: cutlass.Constexpr[int],
-    dtype: cutlass.Constexpr,
-    vec: cutlass.Constexpr[int],
-    bounded: cutlass.Constexpr[bool],
-) -> None:
-    tidx, _, _ = cute.arch.thread_idx()
-    s = row * Int64(F.STATE)
-    sent = M.load_i64(state, s + F.SENT)
-    cute.arch.sync_threads()
-    windows = (nbytes + wlen - Int64(1)) // wlen
-    off = k * sub
-    lane = k * lane_bytes
-    recv = Int64(slots) * slot_bytes
-    for it in cutlass.range(Int32(windows)):
-        w = Int64(it)
-        base = w * wlen
-        length = _clamp(_clamp(nbytes - base, wlen) - off, sub)
-        if length > Int64(0):
-            p = (sent + w) % Int64(slots)
-            if tidx == 0:
-                credited = M.load_i64(state, s + F.RCQ_CI)
-                while sent + w - credited >= Int64(slots):
-                    _receive(table, state, row, deadline, status, bounded)
-                    credited = credited + Int64(1)
-            cute.arch.sync_threads()
-            _copy_units(
-                region + p * slot_bytes + lane, src + base + off, length, dtype, vec
-            )
-            cute.arch.sync_threads()
-            if tidx == 0:
-                _post(
-                    table,
-                    state,
-                    row,
-                    recv + p * slot_bytes + lane,
-                    p * slot_bytes + lane,
-                    length,
-                    True,
-                    2 * slots,
-                    deadline,
-                    status,
-                    bounded,
-                )
-    if tidx == 0:
-        last = _clamp(_clamp(nbytes - (windows - Int64(1)) * wlen, wlen) - off, sub)
-        used = cutlass.max(windows - Int64(1) + cutlass.min(last, Int64(1)), Int64(0))
-        M.store_i64(state, s + F.SENT, sent + used)
+def _pick(t: Int32, values: Any) -> Any:
+    v = values[0]
+    for i in cutlass.range_constexpr(1, len(values)):
+        if t == Int32(i):
+            v = values[i]
+    return v
 
 
 @cute.jit
-def _recv_lane(
-    table: Int64,
-    state: Int64,
-    status: Int64,
-    region: Int64,
-    dst: Int64,
-    nbytes: Int64,
-    wlen: Int64,
-    sub: Int64,
-    row: Int64,
+def _copy(dst: Int64, src: Int64, nbytes: Int64, unit: Int32) -> None:
+    if unit == Int32(16):
+        _copy_units(dst, src, nbytes, *COPY_UNITS[16])
+    elif unit == Int32(8):
+        _copy_units(dst, src, nbytes, *COPY_UNITS[8])
+    elif unit == Int32(4):
+        _copy_units(dst, src, nbytes, *COPY_UNITS[4])
+    elif unit == Int32(2):
+        _copy_units(dst, src, nbytes, *COPY_UNITS[2])
+    else:
+        _copy_units(dst, src, nbytes, *COPY_UNITS[1])
+
+
+@cute.jit
+def _windows(sides: Any, sides_n: cutlass.Constexpr[int]) -> Int64:
+    total = Int64(0)
+    for t in cutlass.range_constexpr(sides_n):
+        _, _, n, wlen, _ = sides[t]
+        total = cutlass.max(total, (n + wlen - Int64(1)) // wlen)
+    return total
+
+
+@cute.jit
+def _counts(
+    sides: Any,
     k: Int64,
+    field: cutlass.Constexpr[int],
+    sides_n: cutlass.Constexpr[int],
+) -> list[Int64]:
+    counts = []
+    for t in cutlass.range_constexpr(sides_n):
+        link, _, n, _, _ = sides[t]
+        count = Int64(0)
+        if n > Int64(0):
+            state = M.load_i64(link, STATE)
+            row = M.load_i64(link, ROW) + k
+            count = M.load_i64(state, row * Int64(F.STATE) + Int64(field))
+        counts.append(count)
+    return counts
+
+
+@cute.jit
+def _send_lanes(
+    status: Int64,
+    sides: Any,
+    used: Int32,
+    k: Int64,
+    lanes: Int64,
     lane_bytes: Int64,
-    slot_bytes: Int64,
     deadline: Int64,
     slots: cutlass.Constexpr[int],
-    dtype: cutlass.Constexpr,
-    vec: cutlass.Constexpr[int],
+    sides_n: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
 ) -> None:
     tidx, _, _ = cute.arch.thread_idx()
-    s = row * Int64(F.STATE)
-    received = M.load_i64(state, s + F.RCQ_CI)
+    starts = _counts(sides, k, F.SENT, sides_n)
     cute.arch.sync_threads()
-    windows = (nbytes + wlen - Int64(1)) // wlen
-    off = k * sub
+    slot_bytes = lane_bytes * lanes
     lane = k * lane_bytes
     recv = Int64(slots) * slot_bytes
-    for it in cutlass.range(Int32(windows)):
+    for it in cutlass.range(Int32(_windows(sides, sides_n))):
         w = Int64(it)
-        base = w * wlen
-        length = _clamp(_clamp(nbytes - base, wlen) - off, sub)
-        if length > Int64(0):
-            p = (received + w) % Int64(slots)
-            if tidx == 0:
-                _receive(table, state, row, deadline, status, bounded)
-            cute.arch.sync_threads()
-            _copy_units(
-                dst + base + off,
-                region + recv + p * slot_bytes + lane,
-                length,
-                dtype,
-                vec,
-            )
-            cute.arch.sync_threads()
-            if tidx == 0:
-                _post(
-                    table,
-                    state,
-                    row,
-                    Int64(0),
-                    Int64(0),
-                    Int64(0),
-                    True,
-                    2 * slots,
-                    deadline,
-                    status,
-                    bounded,
+        for t in cutlass.range(used):
+            link = _pick(t, [s[0] for s in sides])
+            src = _pick(t, [s[1] for s in sides])
+            nbytes = _pick(t, [s[2] for s in sides])
+            wlen = _pick(t, [s[3] for s in sides])
+            unit = _pick(t, [s[4] for s in sides])
+            sent = _pick(t, starts)
+            sub = wlen // lanes
+            length = _clamp(_clamp(nbytes - w * wlen, wlen) - k * sub, sub)
+            if length > Int64(0):
+                table = M.load_i64(link, TABLE)
+                state = M.load_i64(link, STATE)
+                region = M.load_i64(link, REGION)
+                row = M.load_i64(link, ROW) + k
+                p = (sent + w) % Int64(slots)
+                if tidx == 0:
+                    credited = M.load_i64(state, row * Int64(F.STATE) + F.RCQ_CI)
+                    while sent + w - credited >= Int64(slots):
+                        _receive(table, state, row, deadline, status, bounded)
+                        credited = credited + Int64(1)
+                cute.arch.sync_threads()
+                _copy(
+                    region + p * slot_bytes + lane,
+                    src + w * wlen + k * sub,
+                    length,
+                    unit,
                 )
+                cute.arch.sync_threads()
+                if tidx == 0:
+                    _post(
+                        table,
+                        state,
+                        row,
+                        recv + p * slot_bytes + lane,
+                        p * slot_bytes + lane,
+                        length,
+                        True,
+                        2 * slots,
+                        deadline,
+                        status,
+                        bounded,
+                    )
+    if tidx == 0:
+        for t in cutlass.range_constexpr(sides_n):
+            link, _, nbytes, wlen, _ = sides[t]
+            if nbytes > Int64(0):
+                windows = (nbytes + wlen - Int64(1)) // wlen
+                sub = wlen // lanes
+                last = _clamp(
+                    _clamp(nbytes - (windows - Int64(1)) * wlen, wlen) - k * sub, sub
+                )
+                filled = windows - Int64(1) + cutlass.min(last, Int64(1))
+                state = M.load_i64(link, STATE)
+                row = M.load_i64(link, ROW) + k
+                M.store_i64(state, row * Int64(F.STATE) + F.SENT, starts[t] + filled)
+
+
+@cute.jit
+def _recv_lanes(
+    status: Int64,
+    sides: Any,
+    used: Int32,
+    k: Int64,
+    lanes: Int64,
+    lane_bytes: Int64,
+    deadline: Int64,
+    slots: cutlass.Constexpr[int],
+    sides_n: cutlass.Constexpr[int],
+    bounded: cutlass.Constexpr[bool],
+) -> None:
+    tidx, _, _ = cute.arch.thread_idx()
+    starts = _counts(sides, k, F.RCQ_CI, sides_n)
+    cute.arch.sync_threads()
+    slot_bytes = lane_bytes * lanes
+    lane = k * lane_bytes
+    recv = Int64(slots) * slot_bytes
+    for it in cutlass.range(Int32(_windows(sides, sides_n))):
+        w = Int64(it)
+        for t in cutlass.range(used):
+            link = _pick(t, [s[0] for s in sides])
+            dst = _pick(t, [s[1] for s in sides])
+            nbytes = _pick(t, [s[2] for s in sides])
+            wlen = _pick(t, [s[3] for s in sides])
+            unit = _pick(t, [s[4] for s in sides])
+            received = _pick(t, starts)
+            sub = wlen // lanes
+            length = _clamp(_clamp(nbytes - w * wlen, wlen) - k * sub, sub)
+            if length > Int64(0):
+                table = M.load_i64(link, TABLE)
+                state = M.load_i64(link, STATE)
+                region = M.load_i64(link, REGION)
+                row = M.load_i64(link, ROW) + k
+                p = (received + w) % Int64(slots)
+                if tidx == 0:
+                    _receive(table, state, row, deadline, status, bounded)
+                cute.arch.sync_threads()
+                _copy(
+                    dst + w * wlen + k * sub,
+                    region + recv + p * slot_bytes + lane,
+                    length,
+                    unit,
+                )
+                cute.arch.sync_threads()
+                if tidx == 0:
+                    _post(
+                        table,
+                        state,
+                        row,
+                        Int64(0),
+                        Int64(0),
+                        Int64(0),
+                        True,
+                        2 * slots,
+                        deadline,
+                        status,
+                        bounded,
+                    )
 
 
 @cute.kernel
 def _pyccl_net_p2p_kernel(
-    send_table: Int64,
-    send_state: Int64,
-    send_err: Int64,
-    send_region: Int64,
-    send_src: Int64,
-    send_n: Int64,
-    send_wlen: Int64,
-    send_sub: Int64,
-    send_row: Int64,
-    send_lane_bytes: Int64,
-    send_lanes: Int32,
-    recv_table: Int64,
-    recv_state: Int64,
-    recv_err: Int64,
-    recv_region: Int64,
-    recv_dst: Int64,
-    recv_n: Int64,
-    recv_wlen: Int64,
-    recv_sub: Int64,
-    recv_row: Int64,
-    recv_lane_bytes: Int64,
-    recv_lanes: Int32,
+    status: Int64,
+    sends: tuple,
+    recvs: tuple,
+    send_used: Int32,
+    recv_used: Int32,
+    lanes: Int32,
+    lane_bytes: Int64,
     timeout_ns: Int64,
     slots: cutlass.Constexpr[int],
-    send_dtype: cutlass.Constexpr,
-    send_vec: cutlass.Constexpr[int],
-    recv_dtype: cutlass.Constexpr,
-    recv_vec: cutlass.Constexpr[int],
+    sides_n: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
 ) -> None:
-    if send_n >= 0:
+    if lanes >= 0:
+        send_ctas = lanes * cutlass.min(send_used, Int32(1))
         bidx, _, _ = cute.arch.block_idx()
         deadline = cute.arch.globaltimer() + timeout_ns
-        if bidx < send_lanes:
-            k = Int64(bidx)
-            _send_lane(
-                send_table,
-                send_state,
-                send_err,
-                send_region,
-                send_src,
-                send_n,
-                send_wlen,
-                send_sub,
-                send_row + k,
-                k,
-                send_lane_bytes,
-                send_lane_bytes * Int64(send_lanes),
+        if bidx < send_ctas:
+            _send_lanes(
+                status,
+                sends,
+                send_used,
+                Int64(bidx),
+                Int64(lanes),
+                lane_bytes,
                 deadline,
                 slots,
-                send_dtype,
-                send_vec,
+                sides_n,
                 bounded,
             )
         else:
-            k = Int64(bidx - send_lanes)
-            _recv_lane(
-                recv_table,
-                recv_state,
-                recv_err,
-                recv_region,
-                recv_dst,
-                recv_n,
-                recv_wlen,
-                recv_sub,
-                recv_row + k,
-                k,
-                recv_lane_bytes,
-                recv_lane_bytes * Int64(recv_lanes),
+            _recv_lanes(
+                status,
+                recvs,
+                recv_used,
+                Int64(bidx - send_ctas),
+                Int64(lanes),
+                lane_bytes,
                 deadline,
                 slots,
-                recv_dtype,
-                recv_vec,
+                sides_n,
                 bounded,
             )
 
 
 @cute.jit
 def _launch(
-    send_table: Int64,
-    send_state: Int64,
-    send_err: Int64,
-    send_region: Int64,
-    send_src: Int64,
-    send_n: Int64,
-    send_wlen: Int64,
-    send_sub: Int64,
-    send_row: Int64,
-    send_lane_bytes: Int64,
-    send_lanes: Int32,
-    recv_table: Int64,
-    recv_state: Int64,
-    recv_err: Int64,
-    recv_region: Int64,
-    recv_dst: Int64,
-    recv_n: Int64,
-    recv_wlen: Int64,
-    recv_sub: Int64,
-    recv_row: Int64,
-    recv_lane_bytes: Int64,
-    recv_lanes: Int32,
+    status: Int64,
+    sends: tuple,
+    recvs: tuple,
+    send_used: Int32,
+    recv_used: Int32,
+    ctas: Int32,
+    lanes: Int32,
+    lane_bytes: Int64,
     timeout_ns: Int64,
     slots: cutlass.Constexpr[int],
-    send_dtype: cutlass.Constexpr,
-    send_vec: cutlass.Constexpr[int],
-    recv_dtype: cutlass.Constexpr,
-    recv_vec: cutlass.Constexpr[int],
+    sides_n: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _pyccl_net_p2p_kernel(
-        send_table,
-        send_state,
-        send_err,
-        send_region,
-        send_src,
-        send_n,
-        send_wlen,
-        send_sub,
-        send_row,
-        send_lane_bytes,
-        send_lanes,
-        recv_table,
-        recv_state,
-        recv_err,
-        recv_region,
-        recv_dst,
-        recv_n,
-        recv_wlen,
-        recv_sub,
-        recv_row,
-        recv_lane_bytes,
-        recv_lanes,
+        status,
+        sends,
+        recvs,
+        send_used,
+        recv_used,
+        lanes,
+        lane_bytes,
         timeout_ns,
         slots,
-        send_dtype,
-        send_vec,
-        recv_dtype,
-        recv_vec,
+        sides_n,
         bounded,
     ).launch(
-        grid=[send_lanes + recv_lanes, 1, 1],
+        grid=[ctas, 1, 1],
         block=[THREADS, 1, 1],
         smem=0,
         stream=stream,
@@ -356,23 +358,37 @@ def _launch(
 
 
 @cache
-def kernel(
-    slots: int, send_unit: int, recv_unit: int, bounded: bool, device: int
-) -> Callable[..., None]:
+def kernel(slots: int, sides: int, bounded: bool, device: int) -> Callable[..., None]:
     i64, i32 = Int64(0), Int32(0)
-    side = (i64,) * 10 + (i32,)
+    side = (i64, i64, i64, i64, i32)
     with torch.cuda.device(device):
         return compile_and_load(
             _launch,
             (
-                *side,
-                *side,
+                i64,
+                (side,) * sides,
+                (side,) * sides,
+                i32,
+                i32,
+                i32,
+                i32,
+                i64,
                 i64,
                 slots,
-                *COPY_UNITS[send_unit],
-                *COPY_UNITS[recv_unit],
+                sides,
                 bounded,
                 compile_stream(),
             ),
-            (0, 0, 0, 0, 0, SKIP, 1, 0, 0, 0, 1, *[0] * 10, 0, 0, raw_stream()),
+            (
+                0,
+                (NO_SIDE,) * sides,
+                (NO_SIDE,) * sides,
+                0,
+                0,
+                1,
+                SKIP,
+                0,
+                0,
+                raw_stream(),
+            ),
         )

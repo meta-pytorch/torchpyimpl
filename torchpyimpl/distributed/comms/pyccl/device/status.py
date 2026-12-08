@@ -27,6 +27,7 @@ FLAG_TIMEOUT: int = 4
 WINDOW_MISMATCH: int = 5
 STOPPED: int = -1
 CHECK_EVERY: int = 16
+POLL_CHECK_EVERY: int = 64
 
 
 @dsl_user_op
@@ -137,9 +138,10 @@ def check(
     a: Int64,
     b: Int64,
     bounded: cutlass.Constexpr[bool],
+    every: cutlass.Constexpr[int] = CHECK_EVERY,
 ) -> Int64:
     stop = Int64(0)
-    if (spins & Int32(CHECK_EVERY - 1)) == Int32(0):
+    if (spins & Int32(every - 1)) == Int32(0):
         if stopped(control):
             halt(control)
             stop = Int64(1)

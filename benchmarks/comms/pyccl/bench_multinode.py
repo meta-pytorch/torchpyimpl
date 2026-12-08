@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -119,6 +120,8 @@ def _ops(
             lambda: comm.all_to_allv(out, x, recv, send),
             lambda: dist.all_to_all_single(ref, y, recv, send),
         )
+    if op == "batch_p2p":
+        return _random_p2p(comm, nbytes, dtype)
     out, ref = torch.empty_like(x), torch.empty_like(x)
     if op == "all_to_all":
         return (
@@ -133,6 +136,32 @@ def _ops(
             work.wait()
 
     return lambda: comm.batch_p2p([(x, peer)], [(out, peer)]), nccl
+
+
+def _random_p2p(
+    comm: MultiNodeCommunicator, nbytes: int, dtype: torch.dtype
+) -> tuple[Callable[[], None], Callable[[], None]]:
+    rank, size = comm.rank, comm.world_size
+    gen = random.Random(nbytes)
+    pairs = [tuple(gen.sample(range(size), 2)) for _ in range(2 * size)]
+    n = max(1, nbytes // size // dtype.itemsize)
+    sends, recvs, ops = [], [], []
+    for a, b in pairs:
+        if rank == a:
+            t = torch.randn(n, device=comm.device).to(dtype)
+            sends.append((t, b))
+            ops.append(dist.P2POp(dist.isend, t, b))
+        if rank == b:
+            t = torch.empty(n, dtype=dtype, device=comm.device)
+            recvs.append((t, a))
+            ops.append(dist.P2POp(dist.irecv, t, a))
+
+    def nccl() -> None:
+        if ops:
+            for work in dist.batch_isend_irecv(ops):
+                work.wait()
+
+    return lambda: comm.batch_p2p(sends, recvs), nccl
 
 
 def _rooted(
@@ -199,6 +228,7 @@ def main() -> None:
             "all_reduce",
             "all_to_all",
             "all_to_allv",
+            "batch_p2p",
             "sendrecv",
             "reduce_scatter",
             "reduce_scatter_wide",
