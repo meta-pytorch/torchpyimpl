@@ -62,7 +62,7 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 
 | Part | Size | Use |
 |---|---|---|
-| flags | `7 * 512 * world_size` int32 and one 8-byte tag slot for each rank, rounded up to 128 bytes | barriers, point-to-point flags, zero-copy flags and tags, entry flags |
+| flags | `9 * 512 * world_size` int32 and one 8-byte tag slot for each rank, rounded up to 128 bytes | barriers, point-to-point flags, zero-copy flags and tags, entry flags |
 | scratch | `scratch_bytes` (default 256 MiB) | data of the algorithms |
 
 | Method | Semantics |
@@ -193,9 +193,10 @@ links and first casts the full input.
 The scratch buffer has an IN half and an OUT half. Each half has `world_size`
 regions of the same size. Region `s` of each half is written only by rank `s`:
 
-- Before barrier 0 of a collective, a rank writes only region `rank` of the IN
+- Before barrier 1 of a collective, a rank writes only region `rank` of the IN
   half of its peers (or its own; the exchange collectives do not use their
-  own region).
+  own region). The reductions write it before barrier 0. The exchange kernel
+  writes each step before the data signal of that step.
 - Two-shot writes its results to region `rank` of the OUT half of its peers,
   after barrier 0. It reads the OUT half after barrier 1. The two-shot with
   warp specialization uses counts for each chunk in place of the barriers,
@@ -221,7 +222,7 @@ region of data for each rank. A larger tensor goes in chunks.
 For all-reduce, the communicator selects an algorithm from the size in bytes.
 At `ONE_SHOT_MAX_BYTES` (64 KiB) or less it uses one-shot. Above it, it uses
 two-shot, or the two-shot with warp specialization when a launch moves
-`TWO_SHOT_WS_MIN_BYTES` (16 MiB) or more. A launch moves at most
+`TWO_SHOT_WS_MIN_BYTES` (24 MiB) or more. A launch moves at most
 `scratch_bytes / 2` bytes. The elements after the last full 16-byte vector use
 the one-shot kernel with one element in each vector.
 
@@ -298,27 +299,32 @@ in turns, 5 times each, in one command, and the table gives the medians
 
 | Size | Two-shot | With warp specialization | Selection |
 |---|---|---|---|
-| 8 MiB | 31.6 | 34.3 | 31.3 |
-| 12 MiB | 38.0 | 39.6 | 37.8 |
-| 16 MiB | 45.2 | 44.4 | 44.3 |
-| 24 MiB | 59.6 | 58.1 | 57.6 |
-| 32 MiB | 75.7 | 68.7 | 68.4 |
-| 48 MiB | 114.2 | 94.5 | 93.7 |
-| 64 MiB | 137.2 | 116.7 | 116.6 |
-| 96 MiB | 195.5 | 165.6 | 165.1 |
-| 128 MiB | 254.3 | 214.6 | 214.8 |
-| 192 MiB | 391.8 | 331.4 | 331.6 |
-| 256 MiB | 507.1 | 428.2 | 428.6 |
+| 8 MiB | 26.9 | 34.3 | 26.7 |
+| 12 MiB | 33.6 | 40.6 | 33.2 |
+| 16 MiB | 42.1 | 45.2 | 42.3 |
+| 20 MiB | 49.8 | 49.8 | 49.6 |
+| 24 MiB | 56.5 | 56.2 | 56.2 |
+| 32 MiB | 71.2 | 68.2 | 68.8 |
+| 48 MiB | 107.8 | 93.1 | 93.9 |
+| 64 MiB | 123.8 | 116.4 | 116.4 |
+| 96 MiB | 178.5 | 166.1 | 166.0 |
+| 128 MiB | 233.3 | 214.5 | 214.5 |
+| 192 MiB | 358.7 | 332.6 | 332.4 |
+| 256 MiB | 466.2 | 428.6 | 428.3 |
 
-Below 16 MiB, the kernel was slower than two-shot. Thus the selection starts at
-16 MiB. The selection uses the size of a launch, so a small scratch buffer
-keeps two-shot also for large tensors.
+In three runs, the kernel was faster than two-shot at each size from 24 MiB,
+by 0.6% to 1.5% at 24 MiB. Below 24 MiB it was not faster at each size: at
+22 MiB it took 54.7 us and two-shot 53.3 us. Thus the selection starts at
+24 MiB. The barrier with counters (see "Barriers") made
+two-shot faster, so the threshold moved up from 16 MiB. The selection uses
+the size of a launch, so a small scratch buffer keeps two-shot also for large
+tensors.
 
 #### Counts in place of barriers
 
-The kernel uses the flags of phases 0 and 1 of its block as counts. Flag
-`(0, b, s)` of rank `q` is the number of chunks that block `b` of rank `s`
-pushed to rank `q`. Flag `(1, b, s)` is the number of chunks that block `b` of
+The kernel uses the flags of phases 7 and 8 of its block as counts. Flag
+`(7, b, s)` of rank `q` is the number of chunks that block `b` of rank `s`
+pushed to rank `q`. Flag `(8, b, s)` is the number of chunks that block `b` of
 rank `s` reduced and wrote to rank `q`.
 
 1. After a chunk, the push warps (or the reduce warps) meet at a named barrier.
@@ -340,17 +346,16 @@ since its previous fence, and no data warp waits for it.
 #### Why the counts are safe
 
 The flags reset themselves, and a capture records no count. Thus CUDA graphs
-work as with the other kernels. These rules keep the flag protocol of the
-other kernels correct:
+work as with the other kernels. These rules keep the counts correct:
 
-- A rank writes a push count to a peer only after its previous call ended. In
-  each call that uses phase 0, the peer took its phase 0 flags before it
-  signaled phase 1 to this rank, and the call ended only after that signal.
-  This is barrier 1 for the kernels with two barriers, and the barrier of the
-  pulled chunk for the copy engine exchanges.
+- Only this kernel uses phases 7 and 8. A count is a store and a reset is a
+  store of 0. On a barrier flag, a reset deletes a barrier signal that came
+  early: a rank can leave this kernel, start a broadcast or `barrier()`, and
+  signal phase 1 before the peer reset its last reduce count. Thus the counts
+  do not use the barrier flags.
 - A rank writes a reduce count to peer `q` only after it read the push count of
   `q` in this call. Rank `q` writes that count only after its previous kernel
-  ended, thus after it took its phase 1 flags.
+  ended, thus after it reset its counts of the previous call.
 - The reset of the push count of peer `q` comes before the last reduce count to
   `q`. The same thread does the reset, and the fence of the signal warp comes
   after it. Rank `q` starts its next call only after that count, so the reset
@@ -382,7 +387,9 @@ early, and a count that thread 0 sends before the other warps complete, give
 wrong data in the tests. Phase 3 delays the reset of a push count, and phase 4
 the reset of a reduce count, after the last wait of the block. A reset that
 comes after the last count to the peer then deletes the first count of the
-next call of the peer, and the next call stops at the deadline.
+next call of the peer, and the next call stops at the deadline. The test also
+calls `barrier()` after the kernel. If the counts used the barrier flags, a
+late reset of a reduce count would delete the barrier signal of the peer.
 
 #### What limits the two-shot with warp specialization
 
@@ -412,15 +419,58 @@ chunks of 1024 vectors) showed these items:
 ### Exchange collectives
 
 All-gather, all-to-all, broadcast, gather and scatter use one kernel with a
-compile-time pattern:
+compile-time pattern. A launch has one or two steps. A step is a range of the
+vectors of the launch, and each block does its part of each step:
 
 1. Each sender writes its part for rank `q` to IN region `rank` of rank `q`.
    A rank writes its own part directly to its output, not to its own IN
    region. An in-place broadcast root does not copy at all.
-2. Barrier 0.
-3. Each receiver copies IN region `p` to part `p` of its output, for each
-   peer `p`.
-4. Barrier 1.
+2. Each sender gives a data signal (flag phase 0) to each rank that gets data
+   from it. Then all-to-all and scatter copy the own part.
+3. Each receiver waits for the data signal of each rank that sends to it.
+   Then it copies IN region `p` to part `p` of its output, for each peer `p`.
+4. After the last step, barrier 1.
+
+The data signal is not a barrier: a sender does not wait for its receivers.
+The IN regions are free at the start of the call, because each rank gives
+barrier 1 of the previous call only after it read its IN half. For broadcast
+and scatter, only the root gives data signals. For gather, only the root
+waits. With one step, all-gather and all-to-all do the same signals and waits
+as barrier 0 did before.
+
+A launch has two steps if it has 512 blocks (64 MiB of work or more, see
+"Two-shot block count") and it is not an all-gather. Other launches have one
+step. With two steps, the receivers copy the first step while the senders
+write the second step. The decision uses only the sizes and the pattern, so
+all ranks use the same steps. Measured with the SM kernel only (2 GB200, CUDA
+graphs, us, the bytes are the larger tensor):
+
+| Op         | Bytes   | 1 step | 2 steps |
+|------------|---------|--------|---------|
+| broadcast  | 64 MiB  | 133.2  | 122.2   |
+| broadcast  | 128 MiB | 265.4  | 246.9   |
+| gather     | 128 MiB | 133.1  | 122.5   |
+| scatter    | 128 MiB | 133.8  | 127.3   |
+| all_to_all | 128 MiB | 148.6  | 140.4   |
+| all_gather | 64 MiB  | 84.7   | 94.1    |
+
+More steps were slower. A data signal starts with a system-scope fence, and
+the fence waits for all NVLink writes of the block. A broadcast of 16 MiB
+took 42 us with 1 step, 50 us with 4 steps and 93 us with 16 steps. An
+all-gather was slower with two steps, because each rank sends and receives
+with the same threads. Thus its second step does not overlap the copy of its
+first step.
+
+The all-gather launch sets `min_blocks_per_mp=4` (`RESIDENT_BLOCKS`), so the
+compiler keeps the kernel at 32 registers. Thus all 512 blocks of a large
+launch fit on the 152 SMs at one time. Without it, the all-gather kernel used
+40 registers, and a 128 MiB all-gather took 146 us in place of 138 us. The
+other patterns use 32 registers or fewer without the setting. With the
+setting, they were up to 1 us slower at small sizes, so they do not use it.
+
+The rule for the number of blocks stays the same. A sweep of fixed block
+counts from 16 to 512 at each size from 256 KiB to 64 MiB found no count that
+was faster than the rule by more than the noise.
 
 All-gather and broadcast read each input vector one time and write it to all
 targets in the same loop step. The other loads of that vector come from the
@@ -439,7 +489,9 @@ rank reads the data from the scratch of its peers (a pull):
 1. A stage kernel copies the part of the rank to its own scratch, and then
    does a barrier. The scratch has two halves, and chunk `c` uses half
    `c % 2`. A chunk is at most one half (one half divided by `world_size` for
-   all-to-all and scatter).
+   all-to-all and scatter). The chunks of a call have the same size, rounded
+   up to 16 bytes. A part of 64 MiB or more (`COPY_ENGINE_SPLIT_BYTES`) goes
+   in two chunks or more.
 2. On a side stream, `cuMemcpyDtoDAsync` copies the chunk of each peer from
    the scratch of the peer to the output.
 3. On a third stream, a barrier kernel tells the peers that the rank has
@@ -448,7 +500,9 @@ rank reads the data from the scratch of its peers (a pull):
 4. A copy kernel with 128 blocks copies the own part to the output at the
    same time as the copies of the copy engine. With 512 blocks, the kernel
    took memory bandwidth from the copy engine, and a 256 MiB all-gather took
-   279 us in place of 260 us.
+   279 us in place of 260 us. The own part of chunk `c` goes on the current
+   stream after the stage of chunk `c + 1`. Thus a stage waits for the own
+   copy of one chunk at most.
 
 Only kernels write to memory that a peer reads, because a copy of the copy
 engine cannot read the status of the communicator. After a rank stops, its
@@ -458,35 +512,77 @@ starts only after the stage barrier, and the peer writes the half again only
 after the barrier of step 3. The current stream waits for the two other
 streams at the end, so CUDA graphs and the stream order stay correct.
 
+Before, the own copy of the full part came after the stage of chunk 1. With
+three or more chunks, the stage of chunk 2 waited for it. Now a 512 MiB
+all-to-all takes 524 us in place of 620 us, and a 512 MiB scatter 447 us in
+place of 534 us (NCCL 796 us and 546 us). With two chunks, the two ways take
+the same time.
+
+With two chunks, the stage of chunk 1 occurs at the same time as the pulls of
+chunk 0, also when all of the data fits in one half. A smaller part stays in
+one chunk, because its stage is short. With one chunk, a late healthy peer can
+finish the call with no error when the other rank stops in the barrier after
+its pulls. With more chunks, the healthy peer gets an error, never wrong data
+(see "Failures and abort"). A 128 MiB broadcast took
+218 us in place of 236 us (NCCL 214 us), and a 192 MiB scatter took 193 us in
+place of 199 us. The other collectives did not change by more than the noise.
+
+For broadcast, the part is the full tensor. Thus a broadcast on two GPUs uses
+the copy engine from 96 MiB, and the other collectives from 192 MiB of the
+larger tensor. The SM kernel is a push from the root, and the copy engine
+path is a pull by the receivers. A push with the copy engine is not safe,
+because a copy of the copy engine cannot see that a rank stopped. A measurement of each collective near the threshold agrees
+with this. At 96 MiB, a broadcast took 196 us with the SM kernel and 181 us
+with the copy engine. At 128 MiB, a scatter took 127 us with the SM kernel and
+137 us with the copy engine, and a gather 122 us and 129 us.
+
 Smaller chunks made the collective slower. A barrier signal across NVLink
 waited until the copy engine finished its transfer, so the stage of the next
 chunk did not start earlier. A copy of 32 MiB is also less efficient than a
-copy of 128 MiB (669 GB/s and 721 GB/s).
+copy of 128 MiB (669 GB/s and 721 GB/s). A 128 MiB broadcast took 228 us with
+chunks of 32 MiB, 253 us with 16 MiB and 347 us with 8 MiB.
 
 Two GB200 GPUs, bf16, CUDA graphs, time in us. The bytes are the larger
-tensor. NCCL is 2.32.6.
+tensor. NCCL is 2.32.6. Each collective ran in its own process.
 
-| Op         | Bytes   | SM kernel | Copy engine | NCCL |
-|------------|---------|-----------|-------------|------|
-| all_gather | 16 MiB  | 31        | 42          | 43   |
-| all_gather | 64 MiB  | 89        | 85          | 99   |
-| all_gather | 128 MiB | 149       | 148         | 174  |
-| all_gather | 192 MiB | 236       | 204         | 249  |
-| all_gather | 256 MiB | 298       | 260         | 321  |
-| all_gather | 512 MiB | 592       | 467         | 608  |
-| all_to_all | 64 MiB  | 94        | 103         | 128  |
-| all_to_all | 192 MiB | 258       | 236         | 319  |
-| all_to_all | 256 MiB | 326       | 288         | 416  |
-| gather     | 192 MiB | 221       | 186         | 207  |
-| gather     | 256 MiB | 280       | 235         | 273  |
-| scatter    | 64 MiB  | 85        | 95          | 77   |
-| scatter    | 192 MiB | 242       | 205         | 212  |
-| scatter    | 256 MiB | 306       | 244         | 278  |
-| broadcast  | 128 MiB | 278       | 236         | 216  |
-| broadcast  | 256 MiB | 554       | 404         | 409  |
+| Op         | Bytes   | SM kernel | Copy engine | NCCL  |
+|------------|---------|-----------|-------------|-------|
+| all_gather | 16 MiB  | 29.8      | 39.8        | 40.6  |
+| all_gather | 64 MiB  | 85.7      | 81.8        | 96.9  |
+| all_gather | 128 MiB | 146.6     | 144.3       | 172.6 |
+| all_gather | 192 MiB | 230.9     | 201.7       | 246.5 |
+| all_gather | 256 MiB | 293.2     | 247.4       | 320.6 |
+| all_gather | 512 MiB | 584.6     | 461.2       | 610.2 |
+| all_to_all | 16 MiB  | 31.3      | 42.8        | 51.6  |
+| all_to_all | 64 MiB  | 83.2      | 97.1        | 127.6 |
+| all_to_all | 128 MiB | 142.0     | 159.0       | 223.2 |
+| all_to_all | 192 MiB | 221.4     | 219.9       | 320.4 |
+| all_to_all | 256 MiB | 278.1     | 281.0       | 413.8 |
+| all_to_all | 512 MiB | 556.1     | 524.5       | 795.8 |
+| broadcast  | 16 MiB  | 43.0      | 50.0        | 40.6  |
+| broadcast  | 64 MiB  | 121.2     | 130.5       | 114.2 |
+| broadcast  | 128 MiB | 245.9     | 215.3       | 213.8 |
+| broadcast  | 192 MiB | 368.0     | 311.3       | 310.7 |
+| broadcast  | 256 MiB | 489.9     | 401.7       | 406.7 |
+| broadcast  | 512 MiB | 981.1     | 742.3       | 788.9 |
+| gather     | 16 MiB  | 28.5      | 37.3        | 27.9  |
+| gather     | 64 MiB  | 70.5      | 73.6        | 80.0  |
+| gather     | 128 MiB | 121.6     | 128.7       | 145.8 |
+| gather     | 192 MiB | 193.2     | 181.4       | 211.4 |
+| gather     | 256 MiB | 246.0     | 216.7       | 275.7 |
+| gather     | 512 MiB | 489.5     | 401.0       | 531.6 |
+| scatter    | 16 MiB  | 28.7      | 42.0        | 27.4  |
+| scatter    | 64 MiB  | 74.5      | 90.1        | 76.5  |
+| scatter    | 128 MiB | 127.0     | 136.3       | 145.6 |
+| scatter    | 192 MiB | 201.4     | 190.3       | 212.1 |
+| scatter    | 256 MiB | 251.6     | 237.9       | 279.1 |
+| scatter    | 512 MiB | 503.1     | 445.5       | 547.2 |
 
-At 128 MiB, the two ways take almost the same time. From 192 MiB, the copy
-engine is faster for all five collectives. The copy engine has a larger fixed
+Below 192 MiB, the SM kernel is faster or takes almost the same time. The
+exception is broadcast, which uses the copy engine from 96 MiB. From 192 MiB,
+the copy engine is faster for all-gather, broadcast, gather and scatter. For
+all-to-all, the two ways take almost the same time at 192 MiB and 256 MiB,
+and the copy engine is faster at 512 MiB. The copy engine has a larger fixed
 cost (about 10 us more at 16 MiB), but it moves the data faster over NVLink.
 The threshold comes from two GPUs. It is not measured with more GPUs.
 
@@ -501,8 +597,8 @@ the scratch, and there are no chunks.
 | Collective | Input in the window | Threshold |
 |---|---|---|
 | `all_gather`, `gather` | `input` on all ranks | 48 MiB |
-| `all_to_all` | `input` on all ranks | 32 MiB |
-| `broadcast` | `tensor` on all ranks | 32 MiB |
+| `all_to_all` | `input` on all ranks | 48 MiB |
+| `broadcast` | `tensor` on all ranks | 24 MiB |
 | `scatter` | `input` on all ranks. Only the root input is read | 48 MiB |
 | `all_reduce` | `tensor` on all ranks | 16 MiB |
 | `reduce_scatter` | `input` on all ranks | 16 MiB |
@@ -620,50 +716,54 @@ Two GB200 GPUs, bf16, CUDA graphs, time in us
 (`benchmarks/comms/pyccl/bench_zero_copy.py`). The bytes are the larger
 tensor. "Staged" is the path with a stage copy: for the exchanges, the SM
 kernel below 192 MiB and the copy engine from 192 MiB; for the reductions,
-the one-shot, two-shot and reduce-scatter kernels. NCCL is 2.32.6, with
+the one-shot, two-shot, two-shot with warp specialization and reduce-scatter
+kernels. NCCL is 2.32.6, with
 tensors that are not registered.
 
 | Bytes | all_reduce window | staged | NCCL | reduce_scatter window | staged | NCCL | reduce window | staged | NCCL |
 |---|---|---|---|---|---|---|---|---|---|
-| 4 MiB | 27 | 27 | 33 | 25 | 24 | 24 | 28 | 24 | 24 |
-| 8 MiB | 33 | 32 | 40 | 29 | 26 | 32 | 30 | 31 | 31 |
-| 16 MiB | 44 | 46 | 58 | 33 | 34 | 41 | 41 | 45 | 42 |
-| 32 MiB | 70 | 76 | 83 | 46 | 51 | 58 | 64 | 84 | 66 |
-| 64 MiB | 118 | 138 | 150 | 72 | 97 | 104 | 108 | 150 | 113 |
-| 128 MiB | 217 | 254 | 277 | 124 | 170 | 191 | 195 | 299 | 210 |
-| 256 MiB | 413 | 508 | 515 | 229 | 340 | 352 | 369 | 598 | 399 |
-| 512 MiB | 807 | 1014 | 975 | 431 | 680 | 659 | 715 | 1194 | 775 |
+| 4 MiB | 20 | 19 | 34 | 19 | 17 | 24 | 22 | 22 | 26 |
+| 8 MiB | 26 | 27 | 41 | 23 | 22 | 32 | 25 | 28 | 31 |
+| 12 MiB | 32 | 33 | 53 | 27 | 26 | 39 | 33 | 37 | 37 |
+| 16 MiB | 38 | 42 | 58 | 27 | 30 | 42 | 36 | 42 | 43 |
+| 24 MiB | 51 | 57 | 70 | 35 | 38 | 52 | 47 | 58 | 56 |
+| 32 MiB | 63 | 69 | 84 | 40 | 47 | 60 | 58 | 75 | 66 |
+| 64 MiB | 112 | 116 | 150 | 66 | 87 | 104 | 102 | 141 | 115 |
+| 128 MiB | 211 | 215 | 279 | 117 | 158 | 191 | 190 | 280 | 212 |
+| 256 MiB | 406 | 428 | 517 | 221 | 315 | 353 | 363 | 561 | 402 |
+| 512 MiB | 800 | 856 | 978 | 423 | 629 | 661 | 708 | 1123 | 781 |
 
 | Bytes | all_gather window | staged | NCCL | all_to_all window | staged | NCCL | gather window | staged | NCCL |
 |---|---|---|---|---|---|---|---|---|---|
-| 16 MiB | 38 | 33 | 43 | 39 | 34 | 53 | 38 | 31 | 28 |
-| 32 MiB | 51 | 49 | 58 | 51 | 51 | 77 | 48 | 46 | 42 |
-| 48 MiB | 62 | 67 | 79 | 62 | 80 | 105 | 57 | 61 | 61 |
-| 64 MiB | 73 | 89 | 99 | 74 | 95 | 129 | 67 | 82 | 79 |
-| 128 MiB | 119 | 151 | 175 | 120 | 165 | 225 | 109 | 141 | 144 |
-| 256 MiB | 210 | 261 | 324 | 212 | 289 | 417 | 191 | 235 | 273 |
-| 512 MiB | 393 | 468 | 611 | 393 | 646 | 798 | 352 | 404 | 528 |
+| 16 MiB | 35 | 29 | 43 | 37 | 30 | 53 | 33 | 28 | 29 |
+| 24 MiB | 41 | 36 | 50 | 43 | 38 | 58 | 38 | 36 | 38 |
+| 32 MiB | 47 | 45 | 59 | 48 | 48 | 77 | 43 | 43 | 43 |
+| 48 MiB | 58 | 61 | 80 | 59 | 79 | 105 | 52 | 59 | 61 |
+| 64 MiB | 70 | 78 | 99 | 71 | 82 | 129 | 63 | 73 | 78 |
+| 128 MiB | 116 | 137 | 175 | 117 | 140 | 225 | 104 | 122 | 143 |
+| 256 MiB | 207 | 246 | 323 | 208 | 280 | 418 | 185 | 214 | 273 |
+| 512 MiB | 389 | 461 | 607 | 389 | 523 | 797 | 348 | 399 | 528 |
 
 | Bytes | broadcast window | staged | NCCL | scatter window | staged | NCCL |
 |---|---|---|---|---|---|---|
-| 16 MiB | 52 | 46 | 44 | 40 | 33 | 27 |
-| 24 MiB | 61 | 61 | 57 | 47 | 40 | 35 |
-| 32 MiB | 72 | 82 | 66 | 52 | 49 | 42 |
-| 48 MiB | 93 | 110 | 91 | 61 | 67 | 57 |
-| 64 MiB | 113 | 140 | 116 | 71 | 86 | 77 |
-| 128 MiB | 194 | 239 | 216 | 113 | 154 | 145 |
-| 256 MiB | 356 | 406 | 404 | 194 | 245 | 279 |
-| 512 MiB | 680 | 747 | 786 | 354 | 554 | 545 |
+| 16 MiB | 44 | 43 | 43 | 30 | 28 | 27 |
+| 24 MiB | 56 | 58 | 57 | 42 | 36 | 35 |
+| 32 MiB | 68 | 72 | 66 | 43 | 43 | 42 |
+| 48 MiB | 85 | 97 | 90 | 56 | 58 | 57 |
+| 64 MiB | 105 | 121 | 116 | 68 | 74 | 77 |
+| 128 MiB | 189 | 214 | 216 | 105 | 126 | 146 |
+| 256 MiB | 351 | 401 | 408 | 190 | 239 | 279 |
+| 512 MiB | 673 | 741 | 790 | 350 | 447 | 546 |
 
-The thresholds are the smallest sizes from which the window path is faster
-than the staged path at each measured size. Below them, the fixed cost of
-the two barriers (and of the copy engine, for the exchanges) is larger than
-the cost of the stage copy. Near a threshold, the two paths take almost the
-same time: `all_to_all` at 32 MiB, and `reduce_scatter` at 16 and 24 MiB.
-From 64 MiB, all zero-copy calls are faster than
-NCCL. Below 64 MiB, NCCL is faster for `broadcast` and `scatter`, and below
-48 MiB for `gather`. The thresholds come from two GPUs. They are not
-measured with more GPUs.
+A threshold is the smallest size from which the window path is faster than
+the staged path by 2% or more at each measured size, in two runs. Below
+them, the fixed cost of the two barriers (and of the copy engine, for the
+exchanges) is larger than the cost of the stage copy. Near a threshold, the
+two paths take almost the same time: `all_to_all`, `gather` and `scatter` at
+32 MiB, and `all_reduce` at 8 and 12 MiB (3% faster in one run, 1.5% in the
+other). From 48 MiB, all zero-copy calls are faster than NCCL. Below 48 MiB,
+NCCL is faster for `broadcast`, `gather` and `scatter`. The thresholds come
+from two GPUs. They are not measured with more GPUs.
 
 ### Send and receive
 
@@ -785,20 +885,79 @@ These changes made the kernel faster:
 
 The flag of block `b`, phase `p`, from rank `s` is at index
 `(p * 512 + b) * world_size + s` in the flag area. Phases 0 and 1 are the
-barriers. Phases 2 and 3 are `READY` and `DONE` of point-to-point. Phases 4
-and 5 are the ready and done barriers of a zero-copy call. Phase 6 is the
-entry barrier of a communicator that shares its buffers (see "Groups that
-share resources"). After the flags, the flag area has one 8-byte slot for each
-source rank. A zero-copy call writes its tag there. A rank sets a flag of a peer
-from 0 to 1 (CAS with release, system scope). The peer sets it back to 0 (CAS
-with acquire). Each flag has one writer for each value. A rank cannot set a flag
-again before the peer resets it, so no signal is lost.
+barriers and the data signals of the exchange kernel. Phases 2 and 3 are
+`READY` and `DONE` of point-to-point. Phases 4 and 5 are the ready and done
+barriers of a zero-copy call. Phase 6 is the entry barrier of a communicator
+that shares its buffers (see "Groups that share resources"). Phases 7 and 8
+are the chunk counts of the two-shot with warp specialization (see "Counts in
+place of barriers"). After the flags, the flag area has one 8-byte slot for
+each source rank. A zero-copy call writes its tag there.
+
+A barrier flag is a counter. To signal a peer, one thread of the block does a
+system-scope fence (`fence.acq_rel.sys`) and adds 1 to the flag of the peer
+(`red.add`, system scope). The add does not return a value, so the thread does
+not wait for NVLink. To wait, the thread reads its own flag (load with
+acquire, system scope) until the flag is not 0. Then it adds -1 to the flag. A
+barrier is a signal to each peer and a wait for each peer.
+
+No signal is lost. If a rank signals two times before the peer waits, the
+flag is 2, and the second wait of the peer on that flag passes at once. This is
+correct, because the second signal is for the second wait. Each signal has one
+wait, so the flags go back to 0.
+
+A count above 1 occurs in normal work. A sender of the exchange kernel can
+signal step 1 before the receiver took the signal of step 0. The stage kernel
+of copy engine chunk 1 can signal before the peer took the signal of chunk 0.
+The memory model permits this. Each signal is a release pattern (the fence,
+then the add), and the wait is an acquire load. The adds and the decrements
+are atomic read-modify-write operations on the flag, so they continue the
+release sequence of each signal. Thus an acquire load that reads the value of
+a later add, or of an earlier decrement, still synchronizes with the signal
+that the wait takes. The waiter then sees all writes of the sender block that
+come before that signal.
+
+Barrier 1 at the end of each call is a full barrier. Thus a rank cannot give a
+phase 0 signal of the next call before the peer did its phase 0 waits of the
+current call. After a deadline or an abort, a wait stops and does not
+decrement, so a count can stay above 0. The communicator is then dead: every
+later kernel exits at its start, and `check()` raises before each call. pyccl
+does not use these flags again, because `split` and `shrink` make a new
+communicator with a new buffer.
+
+Point-to-point and the entry barrier use their flags in a different way. A
+rank sets a flag of a peer from 0 to 1 (CAS with release, system scope), and
+the peer sets it back to 0 (CAS with acquire). A rank cannot set a flag again
+before the peer resets it.
+
+Each phase has one protocol. The two-shot with warp specialization writes its
+counts with stores and resets them with a store of 0. A store of 0 to a
+barrier flag deletes a signal that came early. Thus the counts have their own
+phases 7 and 8, and no barrier uses them.
+
+Before, the barriers also used CAS. The CAS to the peer returns a value, so
+the thread waited for a round trip over NVLink before it started to wait. One
+kernel with two barriers and no data took this time (CUDA graph, 2 GB200, us):
+
+| Blocks | CAS | Counter |
+|---|---|---|
+| 1 | 9.4 | 6.0 |
+| 16 | 16.1 | 9.2 |
+| 128 | 17.8 | 13.0 |
+| 512 | 31.0 | 22.0 |
+
+The fence is not the cost. A counter signal with the fence and a relaxed add
+took the same time as a signal with `red.release.sys`. Padding that puts the
+flags of each block in a different 128-byte line did not change the time.
+
+The wait loop has no separate stop variable: a stop sets the read value to
+-1. With a stop variable, the two-shot bf16 kernel used 40 registers in place
+of 32 (`cuobjdump -res-usage`). With 40 registers, only 3 blocks of 512
+threads fit on an SM, so a launch of 512 blocks does not fit on the GPU at one
+time.
 
 The flags reset themselves, and a capture records no sequence number. Thus a
 CUDA graph can replay any number of times, also between eager calls. All
-collectives use the same barrier flags. The two-shot with warp specialization
-uses the flags of phases 0 and 1 as counts, and sets them back to 0 before it
-ends (see "Counts in place of barriers"). This is safe because all ranks make the
+collectives use the same barrier flags. This is safe because all ranks make the
 same calls in the same order. Point-to-point uses two more flag phases, `READY`
 and `DONE`, for each block and each peer.
 
@@ -1081,6 +1240,25 @@ could complete its call with wrong data and no error. With the rules, a
 healthy peer gets correct data or an error. Tests check both cases: a peer
 that arrives after the abort, and a peer that is slow between two barriers.
 
+A copy engine call has a stage barrier and a barrier after the pulls for each
+chunk. If a rank stops in one of these barriers, its later kernels exit at
+the start and give no more signals. A late healthy peer then reads only the
+chunks that the stopped rank staged and signaled. It stops with an error at
+the first barrier that the stopped rank did not reach. It never reads a chunk
+that the stopped rank did not stage, because each pull waits for the stage
+barrier of its chunk, and a stopped rank does not stage again.
+
+For example, in `test_a_healthy_peer_never_gets_wrong_data_after_an_abort`,
+rank 1 is late by 3 s before the barrier after the pulls, and rank 0 has a
+deadline of 2 s. Rank 0 signals that barrier for chunk 0 and stops in it.
+Rank 1 reads chunk 0 with correct data and passes the barrier of chunk 0.
+Then it waits for the signal of rank 0 for chunk 1 (flag phase 1, block 0),
+and it stops with "waited 8 s for a signal from rank 0 (flag phase 1, block
+0)". With one chunk, the barrier of chunk 0 is the last signal of the call,
+so rank 1 finishes with correct data and no error. The case
+`all_gather_chunks` sets `_copy_engine_split_bytes = 0`, so that small calls
+have two chunks, and it checks that rank 1 gets this error.
+
 The slow path of a flag spin loads the control block address from the flag
 table and writes no lock. A first version with the lock made the two-shot
 kernel use 38 registers in place of 32. Then only 3 blocks of 512 threads
@@ -1121,18 +1299,85 @@ the bus bandwidth.
 
 | Size | pyccl eager | NCCL eager | pyccl graph | NCCL graph | pyccl GB/s | NCCL GB/s |
 |---|---|---|---|---|---|---|
-| 4 KiB | 16.0 | 65.2 | 12.2 | 18.0 | 0.3 | 0.2 |
-| 64 KiB | 18.3 | 68.7 | 16.7 | 19.2 | 3.9 | 3.4 |
-| 1 MiB | 24.4 | 64.7 | 20.9 | 22.0 | 50 | 48 |
-| 8 MiB | 34.1 | 65.3 | 31.4 | 44.4 | 268 | 189 |
-| 16 MiB | 48.2 | 72.8 | 43.4 | 61.4 | 387 | 273 |
-| 32 MiB | 73.0 | 79.7 | 68.2 | 87.4 | 492 | 421 |
-| 64 MiB | 121 | 148 | 117 | 154 | 575 | 452 |
-| 128 MiB | 219 | 278 | 216 | 282 | 623 | 483 |
-| 256 MiB | 437 | 515 | 429 | 521 | 625 | 521 |
+| 4 KiB | 15.4 | 73.7 | 8.7 | 18.2 | 0.5 | 0.2 |
+| 64 KiB | 14.6 | 74.9 | 11.1 | 19.5 | 5.9 | 3.4 |
+| 1 MiB | 16.9 | 66.1 | 14.0 | 21.9 | 75 | 48 |
+| 8 MiB | 29.5 | 66.7 | 26.9 | 44.6 | 312 | 188 |
+| 16 MiB | 44.7 | 68.3 | 42.0 | 61.7 | 400 | 272 |
+| 32 MiB | 71.6 | 86.7 | 68.0 | 87.1 | 494 | 387 |
+| 64 MiB | 120 | 148 | 116 | 151 | 580 | 452 |
+| 128 MiB | 219 | 277 | 215 | 282 | 626 | 485 |
+| 256 MiB | 437 | 515 | 428 | 520 | 627 | 521 |
 
-The selection uses one-shot up to 64 KiB, two-shot below 16 MiB, and the
-two-shot with warp specialization from 16 MiB.
+The selection uses one-shot up to 64 KiB, two-shot below 24 MiB, and the
+two-shot with warp specialization from 24 MiB.
+
+The barrier with counters (see "Barriers") changed the graph time of the
+two-shot calls (old and new code alternated in one job, best of 2 runs):
+
+| Size | Before | After |
+|---|---|---|
+| 4 KiB | 12.0 | 8.5 |
+| 1 MiB | 21.3 | 13.0 |
+| 8 MiB | 30.8 | 26.4 |
+| 64 MiB | 136.6 | 123.5 |
+| 128 MiB | 253.6 | 233.2 |
+| 256 MiB | 507.6 | 466.3 |
+
+From 64 MiB, a two-shot launch has 512 blocks, and each block does two
+barriers. The counter barrier costs less with many blocks (see "Barriers"),
+and the two-shot kernel stays at 32 registers, so all 512 blocks fit on the
+GPU at one time.
+
+### Performance of the exchange collectives
+
+Two GB200 GPUs, NCCL 2.32.6, bf16, CUDA graphs, time for each call in us
+(`bench_exchange.py --nccl`). The bytes are the larger tensor. "Before" is
+the code before the counter barrier, the data signals, the two steps and the
+two chunks of the copy engine. The runs of the old and the new code
+alternated in one job, and each value is the median of 6 runs.
+
+| Op         | Bytes   | Before | After | NCCL  |
+|------------|---------|--------|-------|-------|
+| all_gather | 64 KiB  | 17.1   | 10.2  | 14.2  |
+| all_gather | 1 MiB   | 21.9   | 15.0  | 16.5  |
+| all_gather | 16 MiB  | 34.1   | 29.5  | 41.7  |
+| all_gather | 64 MiB  | 90.0   | 78.7  | 96.9  |
+| all_gather | 128 MiB | 150.4  | 136.8 | 173.0 |
+| all_gather | 256 MiB | 260.4  | 246.1 | 320.2 |
+| all_to_all | 64 KiB  | 17.4   | 10.2  | 15.1  |
+| all_to_all | 1 MiB   | 21.9   | 14.8  | 18.7  |
+| all_to_all | 16 MiB  | 35.6   | 29.4  | 50.0  |
+| all_to_all | 64 MiB  | 95.5   | 81.1  | 125.7 |
+| all_to_all | 128 MiB | 164.6  | 139.3 | 221.9 |
+| all_to_all | 256 MiB | 289.0  | 280.9 | 414.8 |
+| broadcast  | 64 KiB  | 16.6   | 10.9  | 10.8  |
+| broadcast  | 1 MiB   | 20.9   | 15.7  | 13.8  |
+| broadcast  | 16 MiB  | 46.0   | 43.0  | 41.0  |
+| broadcast  | 64 MiB  | 140.5  | 121.3 | 114.1 |
+| broadcast  | 128 MiB | 237.9  | 216.1 | 214.8 |
+| broadcast  | 256 MiB | 406.5  | 402.2 | 405.0 |
+| gather     | 64 KiB  | 16.6   | 10.1  | 12.1  |
+| gather     | 1 MiB   | 20.4   | 14.5  | 14.0  |
+| gather     | 16 MiB  | 30.9   | 27.6  | 28.6  |
+| gather     | 64 MiB  | 80.8   | 70.6  | 78.9  |
+| gather     | 128 MiB | 140.1  | 121.3 | 143.6 |
+| gather     | 256 MiB | 234.0  | 213.6 | 274.1 |
+| scatter    | 64 KiB  | 16.5   | 10.6  | 11.1  |
+| scatter    | 1 MiB   | 22.1   | 14.9  | 12.6  |
+| scatter    | 16 MiB  | 33.5   | 28.4  | 27.6  |
+| scatter    | 64 MiB  | 86.3   | 75.3  | 77.8  |
+| scatter    | 128 MiB | 155.3  | 126.4 | 145.9 |
+| scatter    | 256 MiB | 244.6  | 239.2 | 279.9 |
+
+NCCL is still faster for small scatters (14.9 us and 12.6 us at 1 MiB), for
+small broadcasts and gathers, and for broadcasts from 64 MiB to 96 MiB
+(121.3 us and 114.1 us at 64 MiB). In a small scatter, the root of the next
+call waits for barrier 1 of the receiver, because the next call writes the
+same IN region. A different IN
+region for each call needs state on the device, and pyccl does not have it. In
+a broadcast of 64 MiB, the receiver copies the second step after the root
+writes it, and more steps were slower (see "Exchange collectives").
 
 ### Two-shot block count
 
@@ -1926,18 +2171,18 @@ script runs the two in turns and gives the best of 3 rounds.
 
 | Call | Bytes | Own | Shared |
 |---|---|---|---|
-| all_reduce | 4 KiB | 12.5 | 12.4 |
-| all_reduce | 256 KiB | 19.5 | 24.2 |
-| all_reduce | 16 MiB | 45.7 | 50.0 |
-| all_reduce | 256 MiB | 509 | 513 |
-| all_gather | 4 KiB | 11.8 | 17.2 |
-| all_gather | 16 MiB | 32.7 | 37.6 |
-| all_gather | 256 MiB | 261 | 260 |
-| reduce_scatter | 4 KiB | 11.6 | 16.9 |
-| reduce_scatter | 256 MiB | 340 | 346 |
-| send and receive | 4 KiB | 12.3 | 18.0 |
-| send and receive | 16 MiB | 47.4 | 53.1 |
-| send and receive | 256 MiB | 658 | 657 |
+| all_reduce | 4 KiB | 8.9 | 9.0 |
+| all_reduce | 256 KiB | 11.8 | 18.0 |
+| all_reduce | 16 MiB | 41.9 | 45.9 |
+| all_reduce | 256 MiB | 428 | 434 |
+| all_gather | 4 KiB | 8.2 | 13.0 |
+| all_gather | 16 MiB | 28.7 | 32.2 |
+| all_gather | 256 MiB | 244 | 245 |
+| reduce_scatter | 4 KiB | 8.4 | 13.6 |
+| reduce_scatter | 256 MiB | 316 | 320 |
+| send and receive | 4 KiB | 13.1 | 18.7 |
+| send and receive | 16 MiB | 48.2 | 53.5 |
+| send and receive | 256 MiB | 657 | 660 |
 
 The entry barrier costs about 5 us for each call that has it. The one-shot
 all-reduce (64 KiB or less) and the copy engine exchanges (from 192 MiB) have

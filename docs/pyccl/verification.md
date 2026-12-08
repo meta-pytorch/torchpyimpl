@@ -135,12 +135,16 @@ time, because the time window is small. These tests make the window large.
   counts. `test_two_shot_ws_resets_the_counts_before_a_peer_runs_ahead` delays
   only rank 0 before its resets, and makes five calls with no host
   synchronization: the two-shot with warp specialization, then a one-shot, a
-  two-shot or another two-shot with warp specialization, in turns. All results
-  must be exact.
+  two-shot, another two-shot with warp specialization or a `barrier()`, in
+  turns. All results must be exact. The `barrier()` signals phase 1 before it
+  waits, so a count on a barrier flag would lose that signal at the late reset.
 - **Mixed collectives back to back.** The tests make 300 random calls of all
   collectives with no host synchronization, with random delays, and check all
   outputs at the end. A rank that runs ahead into the next call must not change
   data that a slow peer still reads.
+- **Steps.** `test_exchange_steps_with_injected_delays` sets one block and
+  three steps for the exchange kernel, so that small calls have more than one
+  step. On each call, one rank is late before each step that it sends.
 - **Streams and communicators.** Calls on two streams must not overlap. Two
   communicators on one store must not share state.
 
@@ -164,9 +168,11 @@ These rules apply only to virtual ranks:
 
 ## CUDA graphs
 
-The flags reset themselves: a rank sets a flag of a peer from 0 to 1, and the
-peer sets it back to 0. A capture does not record a sequence number. Thus a
-graph can replay any number of times, and you can mix replays with eager calls.
+The flags reset themselves: a barrier adds 1 to a flag of a peer, and the peer
+subtracts 1 after its wait. Point-to-point sets a flag of a peer from 0 to 1,
+and the peer sets it back to 0. A capture does not record a sequence number.
+Thus a graph can replay any number of times, and you can mix replays with
+eager calls.
 The tests capture eleven calls of all collectives, replay the graph with new
 inputs, and make eager calls between some of the replays.
 
@@ -484,7 +490,10 @@ Other tests make rank 0 fail and then check that rank 1, which is healthy,
 gets correct data or an error, and never wrong data with no error. In one
 test rank 1 arrives after the failure. In the other, rank 1 is slow between
 two barriers (an injected delay), so rank 0 fails at its last barrier and
-rank 1 must get the exact result.
+rank 1 must get the exact result. The case `all_gather_chunks` sets
+`_copy_engine_split_bytes = 0`, so that a small copy engine call has two
+chunks. Rank 0 then stops before its last signal of the call, and rank 1 must
+report an error for a signal from rank 0.
 
 Other tests call `abort()` from a second thread while a kernel waits for a
 missing rank. The kernel must stop before half of the timeout. The backend
@@ -518,6 +527,7 @@ python tools/pyccl/mutation_check.py -k p2p
 | Two-shot ws: the reduce does not reset the push count | the tests with injected delays |
 | Two-shot ws: the copy does not reset the reduce count | the tests with injected delays |
 | Two-shot ws: the copy resets the push count after the last reduce count | `test_two_shot_ws_resets_the_counts_before_a_peer_runs_ahead[3-two_shot_ws]` (deadline) |
+| Two-shot ws: the counts use the barrier flags | `test_two_shot_ws_resets_the_counts_before_a_peer_runs_ahead[4-barrier]` (deadline) |
 | Two-shot ws: the push count goes up before all push warps end | the tests with injected delays |
 | Two-shot ws: the reduce count goes up before all reduce warps end | the tests with injected delays |
 | Two-shot ws: the signal warp sends the counts before the warps end | the tests with injected delays |
@@ -536,6 +546,15 @@ python tools/pyccl/mutation_check.py -k p2p
 | Integer `AVG`: floor division | the contract tests |
 | `PREMUL_SUM`: ignore the factor | the contract tests |
 | Barrier: the wait does not wait | the tests with injected delays |
+| Barrier: the wait does not decrement | the tests with injected delays |
+| Barrier: the signal has no fence before the add | `test_large_launches_use_all_flag_blocks` (wrong data at 64 MiB) |
+| p2p flag: the wait does not wait | the tests with injected delays |
+| Exchange: the receivers do not wait for the data | the tests with injected delays |
+| Exchange: wait only in the first step | `test_exchange_steps_with_injected_delays` |
+| Exchange: signal a step before its data | `test_exchange_steps_with_injected_delays` |
+| Copy engine: no own copy of the last chunk | the copy engine contract test |
+| Copy engine: a stopped rank still stages and signals | the healthy-peer test, `all_gather_chunks` |
+| Copy engine: the own copy of a chunk uses the next offset | the copy engine contract test |
 | Communicator: drop the elements after the last full vector | the contract tests |
 | Status: ignore the abort word | the abort test on virtual ranks |
 | Status: no record of the failure | the missing-peer test on virtual ranks |
@@ -672,6 +691,17 @@ it checks the pyccl result against the contract.
 
 ```
 python benchmarks/comms/pyccl/bench_all_reduce.py --graph
+```
+
+`benchmarks/comms/pyccl/bench_exchange.py` measures the exchange collectives
+in CUDA graphs. Before it measures a size, it checks that the pyccl output and
+the NCCL output are equal bit for bit. Each `--variant` sets attributes of the
+communicator for one column, and the runs of the columns alternate in one
+process. Thus a slow period of the fabric changes all columns the same.
+
+```
+python benchmarks/comms/pyccl/bench_exchange.py --nccl --bytes 1M 64M \
+    --variant "sm:_copy_engine_bytes=1099511627776" --variant "ce:_copy_engine_bytes=0"
 ```
 
 ## Not yet verified

@@ -70,6 +70,8 @@ from torchpyimpl.distributed.comms.pyccl.device.sync import (
     P2P_READY,
     WINDOW_DONE,
     WINDOW_READY,
+    WS_PUSHED,
+    WS_REDUCED,
 )
 
 
@@ -79,11 +81,12 @@ SHARED_FLAG_BYTES: int = 2 << 20
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
 COPY_ENGINE_MIN_BYTES: int = 192 << 20
+COPY_ENGINE_SPLIT_BYTES: int = 64 << 20
 WINDOW_MIN_BYTES: dict[str, int] = {
     "all_gather": 48 << 20,
-    "all_to_all": 32 << 20,
+    "all_to_all": 48 << 20,
     "gather": 48 << 20,
-    "broadcast": 32 << 20,
+    "broadcast": 24 << 20,
     "scatter": 48 << 20,
     "all_reduce": 16 << 20,
     "reduce_scatter": 16 << 20,
@@ -91,7 +94,7 @@ WINDOW_MIN_BYTES: dict[str, int] = {
 }
 WINDOW_NUMEL_LIMIT: int = 1 << 31
 ANY_SOURCE_POLL_S: float = 1e-4
-TWO_SHOT_WS_MIN_BYTES: int = 16 << 20
+TWO_SHOT_WS_MIN_BYTES: int = 24 << 20
 ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot", "two_shot_ws")
 PRELOADED: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16, torch.float32)
 _ALIGN: int = 128
@@ -282,10 +285,13 @@ class Communicator:
         self._debug_delay = NO_DELAY
         self._algorithm: str | None = None
         self._copy_engine_bytes = COPY_ENGINE_MIN_BYTES
+        self._copy_engine_split_bytes = COPY_ENGINE_SPLIT_BYTES
         self._window_bytes = dict(WINDOW_MIN_BYTES)
         self._window_blocks: int | None = None
         self._window_tables: dict[int, torch.Tensor] = {}
         self._two_shot_blocks: int | None = None
+        self._exchange_blocks: int | None = None
+        self._exchange_steps: int | None = None
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self._order = StreamOrder(index) if share is None else share.parent._order
         self._family = Family() if share is None else share.parent._family
@@ -747,6 +753,8 @@ class Communicator:
                 )
             if phase == ENTRY:
                 where += ", the entry barrier of a shared communicator"
+            if phase in (WS_PUSHED, WS_REDUCED):
+                where += ", the chunk counts of the two-shot with warp specialization"
             if owner == self.rank:
                 peer = self._rank_names[src]
                 return Finding(
@@ -1066,6 +1074,8 @@ class Communicator:
         dst_ptr = 0 if dst is None else dst.data_ptr()
         for start in range(0, count, slot):
             n = min(slot, count - start)
+            blocks = exchange.blocks(n, self.world_size, self._exchange_blocks)
+            steps = self._exchange_steps or exchange.steps(pattern, n, self.world_size)
             kernel(
                 src_ptr + start * unit,
                 dst_ptr + start * unit,
@@ -1077,9 +1087,10 @@ class Communicator:
                 count * src_slots,
                 count * dst_slots,
                 slot,
+                exchange.step(n, blocks, steps),
                 self._timeout_ns,
                 *self._debug_delay,
-                exchange.blocks(n, self.world_size),
+                blocks,
                 stream,
             )
         if output is not None and dst is not None and dst is not output:
@@ -1097,7 +1108,10 @@ class Communicator:
         w, rank = self.world_size, self.rank
         pieces = w if pattern in _PIECES else 1
         half = self._slot_bytes * w
-        chunk = half // pieces
+        count = -(-nbytes * pieces // half)
+        if nbytes >= self._copy_engine_split_bytes:
+            count = max(2, count)
+        chunk = -(-nbytes // count // VEC_BYTES) * VEC_BYTES
         if pattern in _FROM_ROOT:
             stages = rank == root
             peers = [] if rank == root else [root]
@@ -1182,8 +1196,22 @@ class Communicator:
                 event = torch.cuda.Event()
                 event.record(done)
                 free[h] = event
-                if own and c == min(1, len(starts) - 1):
-                    self._own_copy(copied, pattern, src, output, nbytes, unit, stream)
+                if own and c > 0:
+                    self._own_copy(
+                        copied,
+                        pattern,
+                        src,
+                        output,
+                        nbytes,
+                        unit,
+                        stream,
+                        start - chunk,
+                        chunk,
+                    )
+                if own and c == len(starts) - 1:
+                    self._own_copy(
+                        copied, pattern, src, output, nbytes, unit, stream, start, n
+                    )
         finally:
             main.wait_stream(side)
             main.wait_stream(done)
@@ -1344,21 +1372,25 @@ class Communicator:
         nbytes: int,
         unit: int,
         stream: int,
+        at: int = 0,
+        size: int | None = None,
     ) -> None:
         if src is None or output is None:
             return
         rank = self.rank
+        size = nbytes if size is None else size
         dst = output.data_ptr() + (rank * nbytes if pattern not in _FROM_ROOT else 0)
-        start = src.data_ptr() + (rank * nbytes if pattern in _PIECES else 0)
-        if dst % unit or start % unit:
-            copy_engine.copy(dst, start, nbytes, stream)
+        first = src.data_ptr() + (rank * nbytes if pattern in _PIECES else 0)
+        dst, first = dst + at, first + at
+        if dst % unit or first % unit:
+            copy_engine.copy(dst, first, size, stream)
             return
         kernel(
-            start,
+            first,
             dst,
             self._flag_ptr,
             rank,
-            nbytes // unit,
+            size // unit,
             1,
             0,
             0,
@@ -1424,6 +1456,7 @@ class Communicator:
             0,
             0,
             0,
+            exchange.step(0, 1, 1),
             self._timeout_ns,
             *self._debug_delay,
             1,

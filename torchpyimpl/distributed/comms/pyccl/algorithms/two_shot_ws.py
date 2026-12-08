@@ -41,6 +41,8 @@ from torchpyimpl.distributed.comms.pyccl.device.sync import (
     GMEM,
     peer_base,
     spin_ns,
+    WS_PUSHED,
+    WS_REDUCED,
 )
 
 
@@ -204,7 +206,8 @@ def _wait_peers(
     bidx, _, _ = cute.arch.block_idx()
     stop = Int32(0)
     if t < world_size and t != rank:
-        addr = flag_addr(peer_base(flag_table, rank), phase, bidx, t, world_size)
+        counts = (WS_PUSHED, WS_REDUCED)[phase]
+        addr = flag_addr(peer_base(flag_table, rank), counts, bidx, t, world_size)
         stop = _wait_count(addr, target, deadline, flag_table, world_size, bounded)
         if stop == Int32(0) and reset:
             _delay(3 + phase, True, delay_phase, delay_ns, debug)
@@ -486,10 +489,10 @@ def _signal(
                 if q != rank:
                     flags = peer_base(flag_table, q)
                     if p > pushed:
-                        flag = flag_addr(flags, 0, bidx, rank, world_size)
+                        flag = flag_addr(flags, WS_PUSHED, bidx, rank, world_size)
                         _store_count(flag, p)
                     if r > reduced:
-                        flag = flag_addr(flags, 1, bidx, rank, world_size)
+                        flag = flag_addr(flags, WS_REDUCED, bidx, rank, world_size)
                         _store_count(flag, r)
             pushed = p
             reduced = r

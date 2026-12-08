@@ -25,6 +25,7 @@ TWO = f"{ALGO}/two_shot.py"
 TWO_WS = f"{ALGO}/two_shot_ws.py"
 RS = f"{ALGO}/reduce_scatter.py"
 EXCH = f"{ALGO}/exchange.py"
+STAGE = f"{ALGO}/copy_engine.py"
 P2P = f"{ALGO}/p2p.py"
 A2AV = f"{ALGO}/all_to_allv.py"
 COMMON = f"{ALGO}/_common.py"
@@ -53,6 +54,18 @@ DELAYS = "injected_delays"
 A2AV_SLOW_SENDER = "flags_order_the_copies and sender"
 A2AV_SLOW_RECEIVER = "flags_order_the_copies and receiver"
 A2AV_LOCAL = "all_to_allv_matches and local"
+STEPS = "exchange_steps"
+EXCH_WAIT = (
+    "            if tidx < world_size and tidx != rank:\n"
+    "                if _link(tidx, rank, root, pattern):\n"
+)
+EXCH_NOTIFY = (
+    "            cute.arch.sync_threads()\n"
+    "            if tidx < world_size and tidx != rank:\n"
+    "                if _link(rank, tidx, root, pattern):\n"
+    "                    notify_peer(flag_table, tidx, 0, rank, world_size)\n"
+)
+EXCH_STEP = "            hi = lo + step\n"
 FAILURES = "virtual_rank_reports or stops_a_waiting_virtual"
 VIRTUAL = "virtual_ranks_match"
 VIRTUAL_WS = "each_all_reduce_algorithm and two_shot_ws"
@@ -194,12 +207,21 @@ MUTANTS: tuple[Mutant, ...] = (
                 "        if c + 1 == count and t < world_size and t != rank:\n"
                 "            _delay(3, True, delay_phase, delay_ns, debug)\n"
                 "            _store_count(\n"
-                "                flag_addr(peer_base(flag_table, rank), 0, bidx, t, world_size),\n"
+                "                flag_addr(\n"
+                "                    peer_base(flag_table, rank), WS_PUSHED, bidx, t, world_size\n"
+                "                ),\n"
                 "                Int32(0),\n"
                 "            )\n"
                 "        _leave_group_if(stop, COPY_BARRIER, threads)\n",
             ),
         ),
+    ),
+    Mutant(
+        "two-shot ws: the counts use the barrier flags",
+        SYNC,
+        "WS_PUSHED: int = 7\nWS_REDUCED: int = 8\n",
+        "WS_PUSHED: int = 0\nWS_REDUCED: int = 1\n",
+        "resets_the_counts_before_a_peer_runs_ahead and barrier and 4",
     ),
     Mutant(
         "two-shot ws: the push count goes up before all push warps end",
@@ -245,7 +267,31 @@ MUTANTS: tuple[Mutant, ...] = (
         "        if True:\n",
         VIRTUAL,
     ),
-    Mutant("exchange: no barrier before the copy", EXCH, BARRIER_0, "", DELAYS),
+    Mutant(
+        "exchange: the receivers do not wait for the data",
+        EXCH,
+        EXCH_WAIT + "                    stop = wait_peer(",
+        "            if False:\n"
+        "                if _link(tidx, rank, root, pattern):\n"
+        "                    stop = wait_peer(",
+        DELAYS,
+    ),
+    Mutant(
+        "exchange: wait only in the first step",
+        EXCH,
+        EXCH_WAIT,
+        "            if tidx < world_size and tidx != rank and lo == 0:\n"
+        "                if _link(tidx, rank, root, pattern):\n",
+        STEPS,
+    ),
+    Mutant(
+        "exchange: signal a step before its data",
+        EXCH,
+        EXCH_NOTIFY,
+        "",
+        STEPS,
+        extra=((EXCH_STEP, EXCH_NOTIFY + EXCH_STEP),),
+    ),
     Mutant("exchange: no barrier after the copy", EXCH, BARRIER_1, "", DELAYS),
     Mutant(
         "exchange: the own part is not written",
@@ -285,9 +331,30 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "copy engine: return before the peers end their pulls",
         COMM,
-        "unit, stream)\n        finally:\n            main.wait_stream(side)\n"
-        "            main.wait_stream(done)\n",
-        "unit, stream)\n        finally:\n            main.wait_stream(side)\n",
+        "                    )\n        finally:\n"
+        "            main.wait_stream(side)\n            main.wait_stream(done)\n",
+        "                    )\n        finally:\n            main.wait_stream(side)\n",
+        COPY_ENGINE,
+    ),
+    Mutant(
+        "copy engine: a stopped rank still stages and signals",
+        STAGE,
+        "        enter(flag_table, world_size)\n        start = bidx * bdim + tidx\n",
+        "        start = bidx * bdim + tidx\n",
+        "healthy_peer_never and chunks",
+    ),
+    Mutant(
+        "copy engine: no own copy of the last chunk",
+        COMM,
+        "                if own and c == len(starts) - 1:\n",
+        "                if False:\n",
+        COPY_ENGINE,
+    ),
+    Mutant(
+        "copy engine: the own copy of a chunk uses the next offset",
+        COMM,
+        "                        start - chunk,\n",
+        "                        start,\n",
         COPY_ENGINE,
     ),
     Mutant(
@@ -487,11 +554,32 @@ MUTANTS: tuple[Mutant, ...] = (
         VIRTUAL,
     ),
     Mutant(
-        "barrier: wait does not wait",
+        "p2p flag: the wait does not wait",
         SYNC,
         '    return _spin_cas(addr, 1, 0, "acquire", deadline, flag_table, world_size, bounded)',
         "    return Int32(0)",
         DELAYS,
+    ),
+    Mutant(
+        "barrier: the wait does not wait",
+        SYNC,
+        "    seen = Int32(0)\n    spins = Int32(0)\n",
+        "    seen = Int32(1)\n    spins = Int32(0)\n",
+        DELAYS,
+    ),
+    Mutant(
+        "barrier: the wait does not decrement",
+        SYNC,
+        "flag.llvm_ptr, Int32(-1), op=",
+        "flag.llvm_ptr, Int32(0), op=",
+        DELAYS,
+    ),
+    Mutant(
+        "barrier: the signal has no fence before the add",
+        SYNC,
+        "    cute.arch.fence_acq_rel_sys()\n    cute.arch.red(\n",
+        "    cute.arch.red(\n",
+        f"{DELAYS} or large_launches",
     ),
     Mutant(
         "status: ignore the abort word",
@@ -525,15 +613,15 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "kernel start: ignore the dead word",
         SYNC,
-        "    _leave_if(Int32(S.dead(control) != Int64(0)))\n",
-        "    _leave_if(Int32(0))\n",
+        "    leave_if(Int32(S.dead(control) != Int64(0)))\n",
+        "    leave_if(Int32(0))\n",
         "healthy_peer_never and all_reduce-1",
     ),
     Mutant(
         "barrier: go on after a stopped spin",
         SYNC,
-        "                bounded,\n            )\n    _leave_if(stop)\n\n\n@cute.jit\ndef block_notify(",
-        "                bounded,\n            )\n    _leave_if(Int32(0))\n\n\n@cute.jit\ndef block_notify(",
+        "world_size, bounded)\n    leave_if(stop)\n\n\n@cute.jit\ndef block_notify(",
+        "world_size, bounded)\n    leave_if(Int32(0))\n\n\n@cute.jit\ndef block_notify(",
         "healthy_peer_never and all_reduce-0",
     ),
     Mutant(

@@ -267,6 +267,8 @@ def _collective(comm: Communicator, x: torch.Tensor, kind: str) -> torch.Tensor:
         comm.all_reduce(x)
         return x
     comm._copy_engine_bytes = 0
+    if kind == "all_gather_chunks":
+        comm._copy_engine_split_bytes = 0
     out = torch.empty(2 * x.numel(), device=comm.device)
     comm.all_gather(out, x)
     return out
@@ -316,6 +318,9 @@ def _late_peer_worker(
         ("all_gather_copy_engine", 0),
         ("all_gather_copy_engine", 1),
         ("all_gather_copy_engine", 2),
+        ("all_gather_chunks", 0),
+        ("all_gather_chunks", 1),
+        ("all_gather_chunks", 2),
     ],
 )
 def test_a_healthy_peer_never_gets_wrong_data_after_an_abort(
@@ -324,7 +329,9 @@ def test_a_healthy_peer_never_gets_wrong_data_after_an_abort(
     first, second = _world.run(_late_peer_worker, 2, tmp_path, n, delay, kind)
     want = [3.0] * n if kind.startswith("all_reduce") else [1.0] * n + [2.0] * n
     assert first["failed"]
-    if delay and n < MANY_LAUNCHES:
+    if kind == "all_gather_chunks":
+        assert "for a signal from rank 0" in second["error"], second["error"]
+    elif delay and n < MANY_LAUNCHES:
         assert second["error"] == "", second["error"]
     assert second["error"] or second["value"] == want, second["value"][:8]
 

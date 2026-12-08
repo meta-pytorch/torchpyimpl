@@ -138,6 +138,14 @@ def test_back_to_back_calls_with_injected_delays(tmp_path: pathlib.Path) -> None
         assert not bad, (rank, bad[:3])
 
 
+def _follow(comm: Communicator, algorithm: str, x: torch.Tensor) -> None:
+    if algorithm == "barrier":
+        comm.barrier()
+    else:
+        comm._algorithm = algorithm
+        comm.all_reduce(x)
+
+
 def _run_ahead_worker(
     rank: int, size: int, store: dist.Store, phase: int, follow: str
 ) -> list[Any]:
@@ -150,20 +158,19 @@ def _run_ahead_worker(
     ]
     xs = [_on_device(inputs[rank], rank)[1] for inputs in cases]
     for algorithm in ("two_shot_ws", follow):
-        comm._algorithm = algorithm
-        comm.all_reduce(_on_device(cases[0][rank], rank)[1])
+        _follow(comm, algorithm, _on_device(cases[0][rank], rank)[1])
     torch.cuda.synchronize()
     for x, algorithm in zip(xs, order):
-        comm._algorithm = algorithm
-        comm.all_reduce(x)
+        _follow(comm, algorithm, x)
     torch.cuda.synchronize()
     return [
         _world.compare(x, T.contract(inputs))["mismatch"]
-        for x, inputs in zip(xs, cases)
+        for x, inputs, algorithm in zip(xs, cases, order)
+        if algorithm != "barrier"
     ]
 
 
-@pytest.mark.parametrize("follow", ALGORITHMS)
+@pytest.mark.parametrize("follow", [*ALGORITHMS, "barrier"])
 @pytest.mark.parametrize("phase", [3, 4])
 def test_two_shot_ws_resets_the_counts_before_a_peer_runs_ahead(
     tmp_path: pathlib.Path, phase: int, follow: str
