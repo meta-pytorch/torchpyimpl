@@ -10,9 +10,7 @@ import argparse
 import contextlib
 import logging
 import os
-import socket
 import time
-from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -30,10 +28,8 @@ if TYPE_CHECKING:
 _OPS = ("barrier", "barrier_cas", "put_wait")
 
 
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _store_server() -> dist.TCPStore:
+    return dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
 
 
 def _quantiles(xs: list[float]) -> tuple[float, float, float]:
@@ -89,18 +85,21 @@ def _time(
     return {"issue_us": _quantiles(issue), "total_us": _quantiles(total)}
 
 
-def _worker(rank: int, world_size: int, port: int, args: argparse.Namespace) -> None:
+def _worker(
+    rank: int, world_size: int, store_port: int, args: argparse.Namespace
+) -> None:
     logging.getLogger("torchpyimpl").setLevel(logging.WARNING)
     os.environ.update(
-        MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
         RANK=str(rank),
         WORLD_SIZE=str(world_size),
         LOCAL_RANK=str(rank),
     )
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size, device_id=device)
+    store = dist.TCPStore("127.0.0.1", store_port, world_size, is_master=False)
+    dist.init_process_group(
+        "nccl", store=store, rank=rank, world_size=world_size, device_id=device
+    )
     symm.set_backend(args.backend)
     hdl = symm.rendezvous(symm.empty(64, device=device), dist.group.WORLD)
     one, two = [torch.cuda.Stream()], [torch.cuda.Stream(), torch.cuda.Stream()]
@@ -154,7 +153,8 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=3)
     args = parser.parse_args()
     world_size = args.world_size or min(torch.cuda.device_count(), 8)
-    mp.spawn(_worker, args=(world_size, _free_port(), args), nprocs=world_size)
+    server = _store_server()
+    mp.spawn(_worker, args=(world_size, server.port, args), nprocs=world_size)
 
 
 if __name__ == "__main__":

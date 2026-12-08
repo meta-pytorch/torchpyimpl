@@ -10,11 +10,9 @@ import argparse
 import json
 import logging
 import os
-import socket
 import sys
 import tempfile
 import time
-from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -51,10 +49,8 @@ CACHED_WARMUP_MS = 25
 CACHED_REP_MS = 100
 
 
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _store_server() -> dist.TCPStore:
+    return dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
 
 
 def _quantiles(times_ms: list[float], qs=(0.2, 0.5, 0.8)) -> tuple[float, ...]:
@@ -292,7 +288,7 @@ def _run_cached_sweep(group, device, measure: str, buffer_sizes) -> list[dict]:
 def _bench_worker(
     rank,
     world_size,
-    master_port,
+    store_port,
     result_path,
     measure: str,
     with_alloc_sweeps: bool,
@@ -301,8 +297,6 @@ def _bench_worker(
 ) -> None:
     logging.getLogger("torchpyimpl").setLevel(logging.WARNING)
     os.environ.update(
-        MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(master_port),
         RANK=str(rank),
         WORLD_SIZE=str(world_size),
         LOCAL_RANK=str(rank),
@@ -322,8 +316,9 @@ def _bench_worker(
                 f"torch-native comparison skipped: torch has no {backend} "
                 f"symm-mem backend in this build ({type(e).__name__}: {e})"
             )
+    store = dist.TCPStore("127.0.0.1", store_port, world_size, is_master=False)
     dist.init_process_group(
-        backend="nccl", rank=rank, world_size=world_size, device_id=device
+        backend="nccl", store=store, rank=rank, world_size=world_size, device_id=device
     )
     group = dist.group.WORLD
     if group is None:
@@ -536,11 +531,12 @@ def _run_one(
     with_alloc: bool,
 ) -> tuple[list[dict], str]:
     path = _result_path(backend, measure, with_alloc, world_size)
+    server = _store_server()
     mp.spawn(
         _bench_worker,
         args=(
             world_size,
-            _free_port(),
+            server.port,
             path,
             measure,
             with_alloc,

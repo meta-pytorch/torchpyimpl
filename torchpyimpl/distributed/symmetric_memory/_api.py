@@ -116,6 +116,11 @@ def _check_peer(handle: _symm_mem.SymmMemHandle, peer_rank: int, what: str) -> N
             f"{what}: the handle is not valid; its allocation or peer mappings "
             "were freed. Call rendezvous again."
         )
+    if handle.signal_pad_ptrs[peer_rank] == 0:
+        raise RuntimeError(
+            f"{what}: peer rank {peer_rank} is not in the NVLink (LSA) domain "
+            "of this rank, so this rank has no pointer to its memory."
+        )
 
 
 def _allocation_bytes(handle: _symm_mem.SymmMemHandle) -> int:
@@ -214,6 +219,11 @@ def barrier(
     if handle.world_size <= 1:
         return
     _check_signal_args(handle, handle.rank, channel, "barrier")
+    if 0 in handle.signal_pad_ptrs:
+        raise RuntimeError(
+            "barrier: the group has ranks outside the NVLink (LSA) domain of "
+            "this rank. A barrier needs a pointer to the memory of each rank."
+        )
     timeout = _resolve_timeout(handle, timeout_ms)
     with torch.cuda.device(_handle_device(handle)), group_stream_guard(handle):
         if handle.multicast_signal_pad_ptr:
