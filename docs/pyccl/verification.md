@@ -239,6 +239,29 @@ node for each GPU, so that the transfers use the network of one host.
 and 2x2, local and network peers, with a CUDA graph) and measures the time
 with `--bench`.
 
+## Zero-copy exchange
+
+`test_zero_copy.py` sets the threshold to 0, so that small inputs in a window
+also use the zero-copy path. A counter on the pull function shows that each
+call used the path.
+
+- `all_gather`, `all_to_all` and `gather` (each root) for four dtype and size
+  cases, with parts from 4 bytes to 6 MiB, at the element offsets 0 and 2 in
+  the window. The output must be bitwise equal to the expected output.
+- A CUDA graph with one `all_gather`, replayed 3 times with new data in the
+  window.
+- A late writer: rank 1 queues a kernel of about 0.1 s, then fills its window
+  and calls `all_gather`. Rank 0 must get the new data, not the old data.
+  This fails if the pulls do not wait for the ready barrier.
+- An early overwrite: rank 0 queues a long kernel before the call. Each rank
+  fills its window right after the call, on the same stream. Rank 0 must get
+  the old data. On odd steps, the long kernel is on the side stream of rank
+  0, so that its pulls are late. This fails if the done barrier does not wait
+  for the pulls.
+- Ranks that disagree: one rank gives a tensor out of the window, or a
+  different offset. Both ranks must get an error. The error names the zero-copy
+  call, or the two byte offsets.
+
 ## Failures
 
 Each spin has a deadline. `test_failures.py` leaves out one rank and checks
@@ -344,6 +367,10 @@ python tools/pyccl/mutation_check.py -k p2p
 | One-sided: the wait reads only lane 0 | `test_put_signal_with_a_slow_writer[network]` |
 | One-sided: all lanes add to the counter of lane 0, and the wait reads only it | `test_put_signal_with_a_slow_writer[network]` |
 | One-sided: a network put does not wait for its fetch-adds | `test_reuse_the_source_after_a_put[network]` |
+| Zero-copy: the pulls do not wait for the ready barrier | `test_window_barriers_order_the_pulls` |
+| Zero-copy: the done barrier does not wait for the pulls | `test_window_barriers_order_the_pulls` |
+| Zero-copy: no check of the window and the offset | `test_ranks_that_disagree_get_an_error[offset]` |
+| Zero-copy: `all_to_all` pulls the piece of rank 0 | `test_window_inputs_match_the_contract` |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.
@@ -388,6 +415,7 @@ python benchmarks/comms/pyccl/bench_all_reduce.py --graph
 
 ## Not yet verified
 
-- Real ranks on more than two GPUs. This machine has two GPUs. The virtual
-  ranks test larger W on one GPU.
-- More than one node.
+- Real ranks on more than two GPUs on one node. The test hosts have two GPUs
+  each. The virtual ranks test larger W on one GPU.
+- More than two hosts. On two hosts, `--node-per-rank` makes four network
+  nodes.

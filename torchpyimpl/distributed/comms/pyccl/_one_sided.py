@@ -448,12 +448,18 @@ class OneSided:
     def _counter_offset(self, signal: int) -> int:
         return (self.rank * self.signals + signal) * self.lanes * 8
 
-    def _source(self, src: torch.Tensor) -> tuple[Window, int]:
-        ptr = int(src.data_ptr())
-        end = ptr + _nbytes(src)
+    def covering(self, tensor: torch.Tensor) -> tuple[Window, int] | None:
+        ptr = int(tensor.data_ptr())
+        end = ptr + _nbytes(tensor)
         for window in self._windows:
-            if window.ptr <= ptr and end <= window.ptr + window.nbytes:
+            if window.open and window.ptr <= ptr and end <= window.ptr + window.nbytes:
                 return window, ptr - window.ptr
+        return None
+
+    def _source(self, src: torch.Tensor) -> tuple[Window, int]:
+        found = self.covering(src)
+        if found is not None:
+            return found
         raise ValueError(
             "put_signal: a put to a rank on another node needs a source tensor in "
             "a window of this communicator. Register the source with "

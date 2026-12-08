@@ -33,6 +33,7 @@ NET_PIPE = f"{ALGO}/net_pipeline.py"
 MLX5 = f"{PKG}/device/mlx5.py"
 STATUS = f"{PKG}/device/status.py"
 GROUPS = f"{PKG}/_groups.py"
+WINDOW_KERNEL = f"{ALGO}/window.py"
 BACKEND = "torchpyimpl/distributed/backends/pyccl/_backend.py"
 MULTI = f"{PKG}/_multinode.py"
 BARRIER_0 = (
@@ -613,6 +614,34 @@ MUTANTS: tuple[Mutant, ...] = (
         "        _drain(table, state, row, Int64(0), 0, deadline, control, bounded)\n",
         "",
         "reuse_the_source and network",
+    ),
+    Mutant(
+        "zero-copy: the pulls do not wait for the ready barrier",
+        COMM,
+        "            side.wait_stream(main)\n            if output is not None:\n                for q in range(w):",
+        "            if output is not None:\n                for q in range(w):",
+        "barriers_order",
+    ),
+    Mutant(
+        "zero-copy: the done barrier does not wait for the pulls",
+        COMM,
+        "            done.wait_stream(side)\n            done.wait_stream(main)\n            finish(",
+        "            done.wait_stream(main)\n            finish(",
+        "barriers_order",
+    ),
+    Mutant(
+        "zero-copy: no check of the window and the offset",
+        WINDOW_KERNEL,
+        "                if seen != tag:",
+        "                if seen != seen:",
+        "disagree and offset",
+    ),
+    Mutant(
+        "zero-copy: all_to_all pulls the piece of rank 0",
+        COMM,
+        "        piece = rank * nbytes if pattern == Pattern.ALL_TO_ALL else 0",
+        "        piece = 0",
+        "window_inputs_match",
     ),
 )
 

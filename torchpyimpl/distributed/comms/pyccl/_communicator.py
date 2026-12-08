@@ -45,6 +45,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms import (
     p2p,
     reduce_scatter,
     two_shot,
+    window as zero_copy,
 )
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     copy_unit,
@@ -54,7 +55,12 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
 )
 from torchpyimpl.distributed.comms.pyccl.algorithms.exchange import Pattern
 from torchpyimpl.distributed.comms.pyccl.device import status as S
-from torchpyimpl.distributed.comms.pyccl.device.sync import FLAG_BLOCKS, flag_slots
+from torchpyimpl.distributed.comms.pyccl.device.sync import (
+    FLAG_BLOCKS,
+    flag_slots,
+    WINDOW_DONE,
+    WINDOW_READY,
+)
 
 
 DEFAULT_SCRATCH_BYTES: int = 256 << 20
@@ -62,12 +68,18 @@ MAX_SCRATCH_BYTES: int = 1 << 30
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
 COPY_ENGINE_MIN_BYTES: int = 192 << 20
+WINDOW_MIN_BYTES: int = 48 << 20
 ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot")
 PRELOADED: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16, torch.float32)
 _ALIGN: int = 128
 _ALL: int = -1
 _PIECES: tuple[Pattern, ...] = (Pattern.ALL_TO_ALL, Pattern.SCATTER)
 _FROM_ROOT: tuple[Pattern, ...] = (Pattern.BROADCAST, Pattern.SCATTER)
+_ZERO_COPY: tuple[Pattern, ...] = (
+    Pattern.ALL_GATHER,
+    Pattern.ALL_TO_ALL,
+    Pattern.GATHER,
+)
 _LOADED: dict[tuple[Any, ...], Callable[..., None]] = {}
 
 
@@ -76,7 +88,7 @@ def _round_up(n: int, alignment: int) -> int:
 
 
 def flag_area_bytes(world_size: int) -> int:
-    return _round_up(4 * flag_slots(world_size), _ALIGN)
+    return _round_up(4 * flag_slots(world_size) + 8 * world_size, _ALIGN)
 
 
 def _slot_bytes(scratch_bytes: int, world_size: int) -> int:
@@ -217,6 +229,7 @@ class Communicator:
         self._debug_delay = NO_DELAY
         self._algorithm: str | None = None
         self._copy_engine_bytes = COPY_ENGINE_MIN_BYTES
+        self._window_bytes = WINDOW_MIN_BYTES
         self._two_shot_blocks: int | None = None
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self._order = StreamOrder(index)
@@ -482,6 +495,16 @@ class Communicator:
             raise error
 
     def describe(self, record: Record, timeout: str) -> Finding | None:
+        if record.code == S.WINDOW_MISMATCH:
+            peer = self._rank_names[record.where]
+            theirs, mine = _window_place(record.a), _window_place(record.b)
+            return Finding(
+                f"rank {peer} gave a tensor in window {theirs[0]} at byte offset "
+                f"{theirs[1]}, and this rank gave window {mine[0]} at byte offset "
+                f"{mine[1]}. Give tensors at the same place of the same window on "
+                "all ranks",
+                peer,
+            )
         if record.code != S.FLAG_TIMEOUT:
             return None
         if self._one_sided is not None:
@@ -496,6 +519,11 @@ class Communicator:
             phase, src = divmod(index, w)
             phase, block = divmod(phase, FLAG_BLOCKS)
             where = f"flag phase {phase}, block {block}"
+            if phase in (WINDOW_READY, WINDOW_DONE):
+                where += (
+                    ", a zero-copy call: a rank with a tensor out of a window uses "
+                    "the other path"
+                )
             if owner == self.rank:
                 peer = self._rank_names[src]
                 return Finding(
@@ -734,6 +762,16 @@ class Communicator:
         if nbytes == 0:
             return
         unit = copy_unit(nbytes)
+        if (
+            pattern in _ZERO_COPY
+            and input is not None
+            and self.world_size > 1
+            and nbytes * self.world_size >= self._window_bytes
+        ):
+            found = self._window_of(input)
+            if found is not None:
+                self._pull_window(pattern, found, input, output, nbytes, unit)
+                return
         src = None if input is None else _staged(input, unit)
         if self.world_size > 1 and nbytes * self.world_size >= self._copy_engine_bytes:
             self._pull(pattern, root, src, output, nbytes, unit)
@@ -869,6 +907,63 @@ class Communicator:
             main.wait_stream(side)
             main.wait_stream(done)
 
+    def _window_of(self, tensor: torch.Tensor) -> tuple[Window, int] | None:
+        if self._one_sided is None:
+            return None
+        return self._one_sided.covering(tensor)
+
+    def _pull_window(
+        self,
+        pattern: Pattern,
+        found: tuple[Window, int],
+        input: torch.Tensor,
+        output: torch.Tensor | None,
+        nbytes: int,
+        unit: int,
+    ) -> None:
+        window, offset = found
+        w, rank = self.world_size, self.rank
+        piece = rank * nbytes if pattern == Pattern.ALL_TO_ALL else 0
+        main = torch.cuda.current_stream(self._index)
+        stream = self._stream()
+        side, done = self._side, self._done
+        ready = self._kernel(zero_copy, zero_copy.READY)
+        finish = self._kernel(zero_copy, zero_copy.DONE)
+        copied = self._kernel(copy_engine, unit, copy_engine.OWN)
+        try:
+            ready(
+                self._flag_ptr,
+                rank,
+                zero_copy.tag(window.index, offset),
+                self._timeout_ns,
+                *self._debug_delay,
+                stream,
+            )
+            side.wait_stream(main)
+            if output is not None:
+                for q in range(w):
+                    if q != rank:
+                        copy_engine.copy(
+                            output.data_ptr() + q * nbytes,
+                            window.ptrs[q] + offset + piece,
+                            nbytes,
+                            side.cuda_stream,
+                        )
+                self._own_copy(copied, pattern, input, output, nbytes, unit, stream)
+            done.wait_stream(side)
+            done.wait_stream(main)
+            finish(
+                self._flag_ptr,
+                rank,
+                0,
+                self._timeout_ns,
+                *self._debug_delay,
+                done.cuda_stream,
+            )
+        finally:
+            main.wait_stream(side)
+            main.wait_stream(done)
+
     def _own_copy(
         self,
         kernel: Callable[..., None],
@@ -884,7 +979,7 @@ class Communicator:
         rank = self.rank
         dst = output.data_ptr() + (rank * nbytes if pattern not in _FROM_ROOT else 0)
         start = src.data_ptr() + (rank * nbytes if pattern in _PIECES else 0)
-        if dst % unit:
+        if dst % unit or start % unit:
             copy_engine.copy(dst, start, nbytes, stream)
             return
         kernel(
@@ -1029,6 +1124,10 @@ def _nbytes(t: torch.Tensor) -> int:
 
 def _unit(transfer: _Transfer | None) -> int:
     return copy_unit(0 if transfer is None else _nbytes(transfer.tensor))
+
+
+def _window_place(tag: int) -> tuple[int, int]:
+    return tag >> zero_copy.TAG_SHIFT, tag & ((1 << zero_copy.TAG_SHIFT) - 1)
 
 
 def _staged(t: torch.Tensor, unit: int, *, copy: bool = True) -> torch.Tensor:

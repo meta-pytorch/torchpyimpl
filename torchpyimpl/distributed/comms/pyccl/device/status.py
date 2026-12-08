@@ -24,6 +24,7 @@ CQ_TIMEOUT: int = 1
 CQE_ERROR: int = 2
 LL_TIMEOUT: int = 3
 FLAG_TIMEOUT: int = 4
+WINDOW_MISMATCH: int = 5
 STOPPED: int = -1
 CHECK_EVERY: int = 16
 
