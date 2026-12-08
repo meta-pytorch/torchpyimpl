@@ -192,7 +192,64 @@ with `SHRINK_DEFAULT` and `SHRINK_ABORT`.
 between two hosts, and checks all-reduce, all-gather, reduce-scatter and a
 ring of `batch_p2p` in each child. With more than two ranks, it also leaves
 out the last rank with `shrink` and checks the child. `--groups-only` runs
-only these checks.
+only these checks. `--share` makes the two splits with `share=True`.
+
+### Groups that share resources
+
+`test_groups.py` also checks the shared splits:
+
+- Contract: a shared child with the key `-rank` (`key=rank` between nodes),
+  a shared child of that child, a shared child of one rank, and the parent do
+  all-reduce (one-shot and two-shot, more than the scratch buffer),
+  all-gather, reduce-scatter, a ring of `batch_p2p` and a `put_signal`. All
+  results must be bitwise equal to the contract. On one node, the child must
+  have only a flag area of 2 MiB, and its scratch bases must be the bases of
+  the parent in the order of the child. Between nodes, the child must use the
+  rail transport of the parent, and the family must have one point-to-point
+  link and one one-sided link.
+- Entry barrier: rank 0 runs its child of one rank with an injected delay of
+  300 ms before its writes, and then the parent call. Rank 1 starts an
+  all-reduce, or a send to rank 0, of the parent 50 ms after rank 0. The writes
+  of both go to the same bytes of the scratch of rank 0. The results of the
+  child and of the parent must be correct, and no rank may report an error.
+  Without the entry barrier, the child writes over the data of rank 1, and the
+  parent result on rank 0 is wrong. The check uses the parent result, because
+  the parent reads after a barrier with a system fence. A child of one rank
+  has no barrier fence, and its reads can show its own earlier writes.
+- Stream order: rank 0 enqueues the parent call on the default stream, with
+  an injected delay of 300 ms before its reads, and then the child on a
+  second stream, with a delay of 100 ms before its writes. Rank 1 starts the
+  parent call 50 ms later. The child must wait for the parent, and the parent
+  result must be correct. In the case `side`, the earlier call of the child
+  was on the second stream: with one `StreamOrder` for each member, the child
+  does not wait. In the case `fresh`, the first call of the family was on the
+  default stream: with a `StreamOrder` that does not record the default
+  stream, the child does not wait. Then the child writes while the parent
+  waits, and the parent result is wrong.
+- Close order: the parent closes first, or the child closes first. The other
+  one must still give correct results. After the last close, the family has no
+  links and no transport.
+- Abort: an abort of the child stops the parent, and an abort of the parent
+  stops the child. Both report the abort, and a call raises `PycclError`. A
+  child from a split without `share` and a new communicator still give
+  correct results.
+- Errors: different values of `share` on the ranks, a shrink with `share`
+  of a communicator that does not share, a shrink with `share` and `abort`,
+  a child between nodes with a reversed node order, and a child of one rank
+  between nodes (no communicator on the node). Each one raises `ValueError`
+  on all ranks, and the parent and the other children still work. A shrink
+  with `share` of a shared parent gives a correct child.
+
+### Link plan
+
+- `test_link_plan_*` checks the plan: the defaults for up to 12 peers with
+  2 NICs, the scaled values for 13, 20 and 120 peers (within the budget), the
+  minimum of one queue pair and 64 KiB, and that an explicit setting wins.
+- `test_net_p2p_delivers_bytes[budget]` makes a communicator with a budget of
+  8 queue pairs and 1 MiB. The plan gives 1 queue pair for each NIC and
+  direction and a chunk of 128 KiB. All sizes and dtypes of the point-to-point
+  test must arrive bitwise equal, and the link must have the planned lanes and
+  chunk.
 
 ## Windows and signals
 
@@ -500,6 +557,17 @@ python tools/pyccl/mutation_check.py -k p2p
 | Options: the ranks do not compare the options | `test_ranks_with_different_options_get_an_error` |
 | Window: `put` ignores the element size | `test_c10d_window_calls_map_to_pyccl_windows` |
 | Window: `wait_signal` waits for no signal | `test_c10d_window_calls_map_to_pyccl_windows` |
+| Streams: the first call on the default stream is not recorded | `test_shared_parent_waits_for_the_child[...-fresh]` |
+| Shared: no entry barrier | `test_shared_parent_waits_for_the_child[...-same]` |
+| Shared: the parent keeps no entry barrier after a shared split | `test_shared_parent_waits_for_the_child[...-same]` |
+| Shared: a sender does not wait for its receivers | `test_shared_parent_waits_for_the_child[...-send-same]` |
+| Shared: each member has its own `StreamOrder` | `test_shared_parent_waits_for_the_child[...-side]` |
+| Shared: a child `Communicator` has its own status record | `test_abort_stops_all_shared_communicators[local-...]` |
+| Shared: a child `MultiNodeCommunicator` has its own status record | `test_abort_stops_all_shared_communicators[one_node-...]` |
+| Shared: the first close frees the family | `test_shared_resources_live_until_the_last_close` |
+| Shared: a child with another node order uses the rail transport | `test_shared_split_matches_the_contract[network]` |
+| Link plan: an explicit setting does not win | `test_link_plan_keeps_explicit_settings` |
+| Link plan: the plan ignores the number of peers | `test_link_plan_scales_with_the_peers` |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.

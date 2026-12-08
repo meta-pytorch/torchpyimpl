@@ -17,6 +17,7 @@ torchpyimpl/distributed/comms/pyccl/
   _one_sided.py        windows, put_signal, signal and wait_signal (host side)
   _ops.py              ReduceOp and the accumulation dtypes
   _streams.py          the order of calls across streams
+  _family.py           the members of a group of communicators that share resources
   _jit.py              compile a kernel with TVM-FFI and load it
   algorithms/
     _common.py         dtypes, vector access, reduce ops, debug delays
@@ -26,6 +27,7 @@ torchpyimpl/distributed/comms/pyccl/
     exchange.py        all-gather, all-to-all, broadcast, gather, scatter
     all_to_allv.py     all-to-all with parts of different sizes
     copy_engine.py     stage and barrier kernels for the copy engine exchanges
+    entry.py           entry barrier of a communicator that shares its buffers
     p2p.py             send and receive kernel
     net_p2p.py         send and receive kernel between nodes
     net.py             network kernels: barrier, flush, pipelined and LL all-reduce
@@ -57,7 +59,7 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 
 | Part | Size | Use |
 |---|---|---|
-| flags | `6 * 512 * world_size` int32 and one 8-byte tag slot for each rank, rounded up to 128 bytes | barriers, point-to-point flags, zero-copy flags and tags |
+| flags | `7 * 512 * world_size` int32 and one 8-byte tag slot for each rank, rounded up to 128 bytes | barriers, point-to-point flags, zero-copy flags and tags, entry flags |
 | scratch | `scratch_bytes` (default 256 MiB) | data of the algorithms |
 
 | Method | Semantics |
@@ -77,8 +79,8 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 | `batch_p2p(sends, recvs)` | lists of `(tensor, peer)`; transfers that must occur together |
 | `recv_any(tensor)` | a receive from any rank. Gives the source rank, see [Receive from any source](#receive-from-any-source) |
 | `abort()` | stops the waiting kernels; any thread can call it |
-| `split(color, key=0)` | a new communicator for each color, see [Groups](#groups) |
-| `shrink(exclude, abort=False)` | a new communicator with no excluded ranks, see [Groups](#groups) |
+| `split(color, key=0, share=False)` | a new communicator for each color, see [Groups](#groups) |
+| `shrink(exclude, abort=False, share=False)` | a new communicator with no excluded ranks, see [Groups](#groups) |
 | `error()`, `check()` | give or raise the `PycclError` of a failure |
 
 All calls are on the current stream and do not block the host. The tensors must
@@ -525,7 +527,9 @@ These changes made the kernel faster:
 The flag of block `b`, phase `p`, from rank `s` is at index
 `(p * 512 + b) * world_size + s` in the flag area. Phases 0 and 1 are the
 barriers. Phases 2 and 3 are `READY` and `DONE` of point-to-point. Phases 4
-and 5 are the ready and done barriers of a zero-copy exchange. After the
+and 5 are the ready and done barriers of a zero-copy exchange. Phase 6 is the
+entry barrier of a communicator that shares its buffers (see "Groups that
+share resources"). After the
 flags, the flag area has one 8-byte slot for each source rank. The ready
 kernel of a zero-copy exchange writes its tag there. A rank sets a flag of a peer
 from 0 to 1 (CAS with release, system scope). The peer sets it back to 0 (CAS
@@ -669,8 +673,8 @@ order of the host, as the fetch-add of these NICs does.
 
 The first `register_window` makes one link for each network peer, in the
 order of the pair `(min, max)`, so that the link setup cannot deadlock. A link
-has 4 queue pairs on each NIC (`rma_qps_per_nic`, 1 to 16) and no staging
-buffer. Each
+has 4 queue pairs on each NIC (`rma_qps_per_nic`, 1 to 16, default from the
+link plan in "Cost of the links") and no staging buffer. Each
 window gets one DMA-BUF memory region for each link and NIC. A put to a network
 peer needs a source tensor in a window of the communicator, because the NIC
 needs a key for the source. A put to a rank on the same node accepts any
@@ -683,25 +687,73 @@ when `DEAD` is set, and a stopped rank adds to no counter.
 
 ### Cost of the links
 
-Each network peer gets its own link. Thus the cost grows with the number of
-network peers, `(nodes - 1) * gpus_per_node` for each rank. The table gives
-the cost for each rank, with `K = rma_qps_per_nic * nics` queue pairs for
-each peer. The last column is an example: 16 nodes of 8 GPUs, 2 NICs for
-each GPU and the default `rma_qps_per_nic` of 4, thus 120 network peers.
+Each network peer can get two links: a point-to-point link at the first
+transfer (see "Send and receive between nodes") and a one-sided link at the
+first `register_window`. A rank has `P = world_size - local_size` network
+peers. Thus the cost grows with `P`. With `N` NICs, each peer costs:
 
-| Item | For each network peer | Example |
+| Item | Point-to-point link | One-sided link |
 |---|---|---|
-| Verbs device contexts and protection domains | 1 for each NIC | 240 |
-| Queue pairs | `K` | 960 |
-| Completion queues (256 entries) | `2 * K` | 1920 |
-| Queue and doorbell mappings to the GPU | `K` | 960 |
-| Memory regions for the link | 1 for each NIC | 240 |
-| Memory regions for each window | 1 for each NIC | 240 |
+| Queue pairs | `2 * p2p_qps_per_nic * N` | `rma_qps_per_nic * N` |
+| Completion queues (256 entries) | two for each queue pair | two for each queue pair |
+| Queue and doorbell mappings to the GPU | one for each queue pair | one for each queue pair |
+| Device memory | `8 * p2p_chunk_bytes` (4 slots in 2 areas) | none |
+| Verbs device contexts and protection domains | `N` | `N` |
+| Memory regions | `N`, and `N` for each window | `N`, and `N` for each window |
 
-All ranks of a node share the NICs, so a NIC has the queue pairs of all its
-ranks. A smaller `rma_qps_per_nic` makes the queue pairs and completion
-queues fewer, but large puts are then slower. One shared link for each peer
-node is not done.
+#### The link plan
+
+Two settings of `MultiNodeCommunicator` are budgets for each rank:
+`link_qps` (default 512) for the queue pairs of all links, and `link_bytes`
+(default 512 MiB) for the device memory of all point-to-point links. From the
+budgets, `P` and `N`, the link plan sets the defaults of `p2p_qps_per_nic`,
+`p2p_chunk_bytes` and `rma_qps_per_nic`:
+
+1. `share = link_qps // (P * N)` is the number of queue pairs for each peer
+   and NIC. The default demand is 20: 8 for each direction of a point-to-point
+   link and 4 for a one-sided link.
+2. If `share` is 20 or more, the defaults are 8 and 4. If not, both scale by
+   `share / 20`, rounded down, with a minimum of 1.
+3. `p2p_chunk_bytes = link_bytes // (8 * P)`, rounded down to 64 KiB, in the
+   range from 64 KiB to 4 MiB.
+4. A setting that you give explicitly wins.
+
+All ranks get the same `P` and `N`, so both ends of a link use the same plan.
+A shared child uses the plan of its root, because it uses the links of the
+root. The plan keeps the earlier defaults up to `P = 12` with 2 NICs, for
+example 2 hosts of 8 GPUs. The table gives the cost for each rank with 2 NICs:
+
+| `P` | p2p queue pairs for each NIC and direction | one-sided queue pairs for each NIC | `p2p_chunk_bytes` | Queue pairs | Link memory |
+|---|---|---|---|---|---|
+| 1 (1x1 hosts) | 8 | 4 | 4 MiB | 40 | 32 MiB |
+| 2 (2x2 hosts) | 8 | 4 | 4 MiB | 80 | 64 MiB |
+| 12 | 8 | 4 | 4 MiB | 480 | 384 MiB |
+| 16 | 6 | 3 | 4 MiB | 480 | 512 MiB |
+| 120 (16 nodes of 8 GPUs) | 1 | 1 | 512 KiB | 720 | 480 MiB |
+
+Before the plan, 120 peers used 4800 queue pairs and 3.75 GiB. The minimum is
+3 queue pairs for each peer and NIC, so the plan can use more than `link_qps`
+for very many peers. The rail transport is not in the budget, because it
+already has at most 32 queue pairs.
+
+A smaller plan makes a large transfer to one peer slower, because each queue
+pair is one CTA (lane) and each window moves less data. `batch_p2p` does one
+network transfer in each direction at a time, so the bandwidth of one transfer
+sets the bandwidth of an `all_to_all`. The measured effect is in "Tests
+between nodes".
+
+#### One link for each peer
+
+One link for both kinds of traffic is not done. A link starts at the first
+use, so a merged link would make the queue pairs and the memory of both kinds
+also for a communicator that uses only one kind. The c10d backend uses only
+point-to-point. The one-sided put and the point-to-point kernel also cannot
+share queue pairs: both poll the send completion queue, and the receive queue
+of a point-to-point lane has only one type of completion. The largest
+remaining cost at many peers is the device contexts: `2 * N` for each peer.
+One context and protection domain for each NIC and rank needs one registry of
+host mappings for all transports, because the queues of one context share
+doorbell pages.
 
 ### Performance of the one-sided calls
 
@@ -855,6 +907,9 @@ A call costs about 5 us of host time. These decisions keep it low:
 - `StreamOrder` orders calls on different streams. It records an event only
   when the stream changes, on the previous stream. A capture has its own state.
   It orders the calls when they are enqueued, not when a CUDA graph replays.
+  The default stream has the handle 0, so the state starts with -1. Before,
+  the state started with 0: the first call on the default stream did not
+  record the stream, and a later call on another stream did not wait for it.
 - The launch uses pointers, not tensor views.
 
 ## Between nodes
@@ -1021,6 +1076,8 @@ Each link has 8 queue pairs for each NIC and direction (`p2p_qps_per_nic`).
 Each direction uses its own queue pairs, so that a receive completion is always
 of one type. The link buffer has a send area and a receive area. Each area has
 4 slots of 4 MiB (`p2p_chunk_bytes`), so each peer uses 32 MiB of device memory.
+These are the defaults for up to 12 network peers. With more peers, the link
+plan makes them smaller (see "Cost of the links").
 
 The kernel `algorithms/net_p2p.py` does one send and one receive. Each queue
 pair is a lane with its own CTA:
@@ -1055,9 +1112,10 @@ writes and credits, then waits for all ranks, then destroys the queue pairs.
 | `PYCCL_NET_GID_INDEX`, then `NCCL_IB_GID_INDEX` | The GID index. The default is the RoCE v2 GID that is not link-local. |
 | `PYCCL_NET_QPS_PER_NIC` | The queue pairs for each NIC and peer node. |
 | `net_chunk_bytes`, `net_lag`, `ll_bytes` | Arguments of `MultiNodeCommunicator` for the collectives. |
-| `p2p_chunk_bytes`, `p2p_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the links. |
+| `p2p_chunk_bytes`, `p2p_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the links. The default comes from the link plan. |
+| `link_qps`, `link_bytes` | Arguments of `MultiNodeCommunicator`: the budgets of the link plan for each rank (default 512 queue pairs and 512 MiB). |
 | `part_bytes` | Argument of `MultiNodeCommunicator`: the minimum size of a part of `all_reduce`, `gather` and `scatter` (default 32 MiB). |
-| `signals`, `rma_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the one-sided calls: the signal indices (default 64) and the queue pairs for each NIC and network peer (default 4, 1 to 16). |
+| `signals`, `rma_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the one-sided calls: the signal indices (default 64) and the queue pairs for each NIC and network peer (1 to 16, default from the link plan). |
 
 pyccl reads the NCCL names from the environment and then from
 `/etc/nccl.conf`. The c10d backend takes the arguments in
@@ -1127,6 +1185,26 @@ the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
 | 256 MiB | 2846 | 5957 | 1508 | 3055 | 1731 | 1802 |
 
 A send and receive of 256 MiB moves 94 GB/s in each direction on the two NICs.
+
+The effect of the link plan (`bench_multinode.py --graph --against QPS BYTES`,
+which runs the two communicators in turns and gives the best of 3 rounds).
+"Default" is the default plan of these hosts: 8 queue pairs for each NIC and
+direction and 4 MiB chunks, the same values as before the plan. "Minimum" is
+the plan of 120 or more peers: 1 queue pair for each NIC and direction and
+512 KiB chunks (`--against 8 4194304` on 1x1, `--against 16 8388608` on 2x2).
+Time in us:
+
+| Bytes | 1x1 send/recv default | minimum | 1x1 all_to_all default | minimum | 2x2 send/recv default | minimum | 2x2 all_to_all default | minimum |
+|---|---|---|---|---|---|---|---|---|
+| 4 KiB | 50 | 47 | 47 | 46 | 48 | 47 | 111 | 106 |
+| 1 MiB | 78 | 86 | 66 | 77 | 76 | 87 | 147 | 157 |
+| 16 MiB | 248 | 825 | 157 | 417 | 241 | 830 | 261 | 465 |
+| 256 MiB | 2843 | 13212 | 1493 | 6673 | 2827 | 13238 | 1756 | 7010 |
+
+With the default plan, the times are the same as in the table above. The
+minimum plan has 2 lanes in each direction in place of 16, so one large
+transfer moves about 20 GB/s in place of 94 GB/s. Small transfers cost the
+same.
 
 `all_to_allv` on 2x2 hosts, with 13/16 of the input of each rank to rank 0
 and 1/16 to each other rank (bf16, CUDA graphs, time in us; the bytes are the
@@ -1387,7 +1465,8 @@ A new communicator gets its own scratch buffer, network transport and links.
 It does not share them with its parent, so the two can run at the same time on
 different streams. This is like `ncclCommSplit` with `splitShare=0`. It uses
 the settings of its parent: the node name, the buffer sizes, the network
-settings and the timeout.
+settings and the timeout. With `share=True`, the child uses the buffers of its
+parent (see "Groups that share resources").
 
 Each split uses a store prefix with a split counter of the parent. All ranks
 call a split, so this counter has the same value on all ranks. A shrink uses a
@@ -1425,6 +1504,160 @@ watchdog stops the process at the first kernel failure. The store must stay
 available. Rank 0 of the default group usually has the `TCPStore` server, so a
 failure of rank 0 stops the store too.
 
+### Groups that share resources
+
+`split(color, key, share=True)` makes a child that uses the buffers of its
+parent. This is like `ncclCommSplit` with `splitShare=1`. A shared child
+allocates no scratch buffer, no rail transport and no links, so many groups
+use the memory of one communicator. All ranks of the parent must give the same
+`share`. If not, all ranks get a `ValueError`.
+
+```python
+world = Communicator(store, rank, world_size, device)
+pairs = world.split(rank // 2, share=True)
+evens = world.split(rank % 2, share=True)
+```
+
+The parent and its shared children (and their shared children) are a family.
+The first communicator of the family is the root.
+
+| Item | Shared in the family | Reason |
+|---|---|---|
+| scratch buffer | yes, the buffer of the root | it is the large item (256 MiB by default) |
+| flag area | no. Each member has its own flag area in a symmetric segment of 2 MiB | the flag index uses the world size and the rank. With its own flags, each flag has one meaning |
+| `StreamOrder` | yes, one for the node level and one for the network level | the calls of the family run one after the other on each rank |
+| status record | yes | one failure or `abort()` stops all members |
+| rail transport | yes, if the child has the same rail in the same node order | the layout of the transport uses the node index and the number of nodes |
+| point-to-point and one-sided links | yes, keyed by the ranks of the root | a link connects two processes and keeps its state between calls |
+| windows and signal counters | no | they belong to one member |
+
+#### The entry barrier
+
+The scratch layout depends on the world size. Region `s` of each half is
+written only by rank `s` of the communicator, and a region has
+`scratch_bytes / 2 / world_size` bytes. A child has other ranks and other
+regions in the same memory. Thus the rule of "The scratch layout" (a rank
+writes a region only after the owner has read the previous data in it) does
+not hold for the family. For example, rank 0 runs its child of one rank, and
+the child uses the full IN half. Rank 1 starts the next all-reduce of the
+parent and writes region 1 of the IN half of rank 0 before barrier 0. This
+write changes the data of the child on rank 0. The test
+`test_shared_parent_waits_for_the_child` makes this occur.
+
+Thus a call of a shared communicator that writes to a peer before its first
+barrier starts with an entry barrier on flag phase 6. These calls are the
+two-shot all-reduce, `reduce`, `reduce_scatter` and the exchange kernel. In
+`batch_p2p` and `all_to_allv`, each receiver signals its senders, and each
+sender waits for the signals of its receivers. A rank thus writes to a peer
+only after the peer
+started the same call. On each rank, the calls of the family run one after the
+other, so the peer completed all its earlier calls of the family. Two layouts
+thus never overlap in time, and the child can use the full scratch buffer with
+its own region size.
+
+The other calls do not need the entry barrier. The one-shot all-reduce and the
+copy engine exchanges write only to the own scratch before their first
+barrier, and the peers read it only after a barrier. The zero-copy exchange and
+`barrier` do not use the scratch. The network kernels do not use the scratch
+either: a link connects two ranks, and only members with the same rail share a
+rail transport, so the calls on it are in the same order on all its ranks.
+
+After the first shared split, the parent also uses the entry barrier, because
+a child can run on a peer. A communicator with no shared split has no entry
+barrier, and its calls cost the same as before.
+
+#### The order of the calls
+
+On each rank, the calls of the family run in the order that the host enqueued
+them. The family has one `StreamOrder` for the node level and one for the
+network level. When a call of any member uses a new stream, the new stream
+waits for an event of the previous stream. Thus you can use the parent and a
+child on different streams, but they do not run at the same time. Each pair
+of ranks must make their calls of the family in the same order, as for the
+calls of one communicator.
+
+`StreamOrder` does not order the replay of a CUDA graph. Thus do not replay a
+graph with calls of a member while calls of a member of the same family run
+on a different stream. Do not replay two such graphs at the same time.
+
+#### Status, abort and close
+
+The family has one status record. A failure or an `abort()` of any member
+stops all members, because the shared buffers and links are then in an
+unknown state. The error tells the member that failed. After a failure, make a
+new communicator. A child from a split without `share` has its own status
+record and continues to work.
+
+The shared resources of a `MultiNodeCommunicator` family stay until the last
+member on the rank closes. `close()` of a member that is not the last one only
+marks the member closed. Its windows close, and it frees nothing. The last
+`close()` on a rank waits for the network, then waits until all ranks of the
+root closed their last member, and then frees the rail transport, the links and
+the memory regions of all windows. Thus you can close the parent and the
+children in any order. Close all children: a child that is not closed keeps
+the resources of the family. A `Communicator` frees its memory when Python
+frees it, and a child keeps a reference to the buffer of its parent.
+
+#### Shrink
+
+`shrink(exclude, share=True)` makes a shared child only if the communicator
+already uses the entry barrier: a shared child, or a communicator after a
+shared split. The excluded ranks do not call `shrink`, so they cannot start to
+use the entry barrier at that time. With `abort=True`, `share=True` gives an
+error. The abort stops the status record of the family, and a shared child
+uses that record.
+
+#### Between nodes
+
+A shared child of a `MultiNodeCommunicator` shares these items:
+
+- The `Communicator` of its node is a shared child of the `Communicator` of the
+  node of the parent.
+- The rail transport, if the rail of each rank in the child is its rail in the
+  parent, in the same node order. Then the layout, the node index and the order
+  of the sums are the same. A split by local rank has this property. A split
+  by node has one node and no rail transport.
+- All links. The family keeps the links by the ranks of the root, so a child
+  and its parent use the same link between two processes. The link plan of the
+  root applies (see "Cost of the links").
+
+If a rank of the child cannot share the rail transport, or if the child needs a
+`Communicator` on the node and the parent has none, all ranks get a
+`ValueError` that names the rank and the cause. The ranks exchange the cause
+through the store before they allocate memory. For such a child, use
+`share=False`.
+
+#### Cost
+
+Two GB200 GPUs, bf16, CUDA graphs, time in us
+(`benchmarks/comms/pyccl/bench_share.py`). "Own" is a child from `split(0)`,
+with its own buffer. "Shared" is a child from `split(0, share=True)`. The
+script runs the two in turns and gives the best of 3 rounds.
+
+| Call | Bytes | Own | Shared |
+|---|---|---|---|
+| all_reduce | 4 KiB | 12.5 | 12.4 |
+| all_reduce | 256 KiB | 19.5 | 24.2 |
+| all_reduce | 16 MiB | 45.7 | 50.0 |
+| all_reduce | 256 MiB | 509 | 513 |
+| all_gather | 4 KiB | 11.8 | 17.2 |
+| all_gather | 16 MiB | 32.7 | 37.6 |
+| all_gather | 256 MiB | 261 | 260 |
+| reduce_scatter | 4 KiB | 11.6 | 16.9 |
+| reduce_scatter | 256 MiB | 340 | 346 |
+| send and receive | 4 KiB | 12.3 | 18.0 |
+| send and receive | 16 MiB | 47.4 | 53.1 |
+| send and receive | 256 MiB | 658 | 657 |
+
+The entry barrier costs about 5 us for each call that has it. The one-shot
+all-reduce (64 KiB or less) and the copy engine exchanges (from 192 MiB) have
+no entry barrier and cost the same. The own child allocates 256 MiB of
+symmetric memory, and the shared child allocates 2 MiB. Between nodes, a
+shared child also allocates no rail transport (143 MiB with 2 nodes) and no
+links. A `MultiNodeCommunicator` call that uses the `Communicator` of the node
+two times (for example the local reduce-scatter and all-gather of an
+all-reduce) has two entry barriers.
+
 ## Not yet in pyccl
 
 - `all_to_allv` on the copy engine. Large parts use the SM kernel. A pull
@@ -1438,10 +1671,14 @@ failure of rank 0 stops the store too.
   timeout or wrong data.
 - Between nodes: `batch_p2p` does the local transfers before the network
   transfers, and does one network transfer in each direction at a time.
-- Links for many peers: each peer uses 32 MiB and 32 queue pairs. A large
-  `all_to_all` on many nodes needs a smaller `p2p_chunk_bytes`.
+- Links for many peers: the link plan limits the queue pairs and the memory,
+  but each link still opens one device context and protection domain for each
+  NIC. One context for each NIC and rank needs one registry of host mappings
+  for all transports (see "Cost of the links").
 - A two-shot with warp specialization, so that the push, the reduce and the copy
   overlap.
+- More than one CTA (lane) for each queue pair of a point-to-point link. A small
+  link plan then keeps the bandwidth of one large transfer.
 - Zero-copy for `broadcast`, `scatter` and the reductions, and between nodes.
   Only `all_gather`, `all_to_all` and `gather` on one node read a window
   directly. A zero-copy all-reduce needs a two-shot that reads the windows of
@@ -1450,14 +1687,15 @@ failure of rank 0 stops the store too.
   network receive with no source needs links to all peers before the
   first send.
 - Backend: `shrink_group` with settings that are different from the parent.
-- Split with shared resources (`splitShare=1`), to use less memory for many
-  groups.
-- One-sided calls between nodes: a small put takes one round trip more than
-  `send`, because the signal is a fetch-add. A put needs a source tensor in a
-  window. Each network peer gets its own link with 8 queue pairs, so the
-  links grow with the number of nodes (see "Cost of the links").
 - `dist._new_window` for pyccl. c10d has no Python trampoline for `Window`, so
   a Python backend cannot give a window to `ProcessGroup.new_window`. Use
   `new_window` of the pyccl backend package.
+- Shared groups: a child with a subset of the nodes of its parent, or with
+  other rail peers, cannot share the rail transport, because the transport
+  layout uses the node index and the number of nodes. `shrink` with `abort`
+  cannot share. The c10d backend has no option for `share`.
+- One-sided calls between nodes: a small put takes one round trip more than
+  `send`, because the signal is a fetch-add. A put needs a source tensor in a
+  window. Each network peer gets its own link (see "Cost of the links").
 - A host-side timeout for the setup of a point-to-point link. The setup uses
   the store, and waits until the store timeout if the peer is not there.

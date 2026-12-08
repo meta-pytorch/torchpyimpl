@@ -614,9 +614,14 @@ P2P_SIZES: tuple[int, ...] = (0, 1, 7, 4096, 65537, 300_001, 3 << 20)
 P2P_DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16, torch.uint8, torch.int64)
 
 
+BUDGET_QPS: int = 8
+BUDGET_BYTES: int = 1 << 20
+
+
 def _p2p_comm(
-    rank: int, size: int, store: dist.Store, chunk: int
+    rank: int, size: int, store: dist.Store, chunk: int | None
 ) -> MultiNodeCommunicator:
+    budget = {} if chunk else {"link_qps": BUDGET_QPS, "link_bytes": BUDGET_BYTES}
     return MultiNodeCommunicator(
         store,
         rank,
@@ -626,15 +631,27 @@ def _p2p_comm(
         net_chunk_bytes=CHUNK_BYTES,
         p2p_chunk_bytes=chunk,
         timeout=timedelta(seconds=60),
+        **budget,
     )
 
 
 def _p2p_cases(
-    rank: int, size: int, store: dist.Store, chunk: int
+    rank: int, size: int, store: dist.Store, chunk: int | None
 ) -> list[dict[str, Any]]:
     comm = _p2p_comm(rank, size, store, chunk)
     peer = 1 - rank
     results = []
+    if chunk is None:
+        link = comm._link(peer)
+        results.append(
+            {
+                "case": "planned link",
+                "equal": (comm.link_plan().p2p_chunk_bytes, link.layout.lanes)
+                == (BUDGET_BYTES // 8, link.transport.qps_per_peer // 2)
+                and link.layout.lanes == len(link.transport.nics),
+                "guards": True,
+            }
+        )
     for dtype in P2P_DTYPES:
         for n in P2P_SIZES:
             for offset in (0, 1):
@@ -672,8 +689,11 @@ def _p2p_cases(
 
 
 @needs_net
-@pytest.mark.parametrize("chunk", [64 << 10, DEFAULT_P2P_CHUNK_BYTES])
-def test_net_p2p_delivers_bytes(tmp_path: pathlib.Path, chunk: int) -> None:
+@pytest.mark.parametrize(
+    "chunk",
+    [64 << 10, DEFAULT_P2P_CHUNK_BYTES, pytest.param(None, id="budget")],
+)
+def test_net_p2p_delivers_bytes(tmp_path: pathlib.Path, chunk: int | None) -> None:
     ranks = _world.run(_p2p_cases, 2, tmp_path, chunk)
     for case in zip(*ranks):
         assert all(c["equal"] and c["guards"] for c in case), case

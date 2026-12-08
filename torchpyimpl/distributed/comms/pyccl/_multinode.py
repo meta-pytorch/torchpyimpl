@@ -33,8 +33,12 @@ from torchpyimpl.distributed.comms.pyccl._communicator import (
     overlaps,
     p2p_rounds,
     part_bytes,
+    Share,
 )
+from torchpyimpl.distributed.comms.pyccl._family import Family, family_parts, Named
 from torchpyimpl.distributed.comms.pyccl._groups import (
+    check_color,
+    check_shrink_share,
     shrink_tag,
     split_members,
     survivors,
@@ -58,10 +62,47 @@ DEFAULT_LL_BYTES: int = 256 << 10
 DEFAULT_NET_LAG: int = 4
 DEFAULT_P2P_CHUNK_BYTES: int = 4 << 20
 DEFAULT_P2P_QPS_PER_NIC: int = 8
+DEFAULT_LINK_QPS: int = 512
+DEFAULT_LINK_BYTES: int = 512 << 20
+LINK_CHUNK_UNIT: int = 64 << 10
 BLOCK_BYTES: int = 32 << 20
 LL_EXCHANGE_BYTES: int = 64 << 10
 PART_BYTES: int = 32 << 20
 MAX_PARTS: int = 4
+
+
+class LinkPlan(NamedTuple):
+    p2p_qps_per_nic: int
+    p2p_chunk_bytes: int
+    rma_qps_per_nic: int
+
+
+def link_plan(
+    peers: int,
+    nics: int,
+    *,
+    link_qps: int,
+    link_bytes: int,
+    p2p_qps_per_nic: int | None = None,
+    p2p_chunk_bytes: int | None = None,
+    rma_qps_per_nic: int | None = None,
+) -> LinkPlan:
+    peers = max(1, peers)
+    share = link_qps // (peers * max(1, nics))
+    demand = 2 * DEFAULT_P2P_QPS_PER_NIC + DEFAULT_RMA_QPS_PER_NIC
+
+    def scaled(default: int) -> int:
+        return max(1, min(default, share * default // demand))
+
+    chunk = link_bytes // (peers * 2 * net_p2p.SLOTS)
+    chunk = max(LINK_CHUNK_UNIT, chunk // LINK_CHUNK_UNIT * LINK_CHUNK_UNIT)
+    return LinkPlan(
+        scaled(DEFAULT_P2P_QPS_PER_NIC) if p2p_qps_per_nic is None else p2p_qps_per_nic,
+        min(DEFAULT_P2P_CHUNK_BYTES, chunk)
+        if p2p_chunk_bytes is None
+        else p2p_chunk_bytes,
+        scaled(DEFAULT_RMA_QPS_PER_NIC) if rma_qps_per_nic is None else rma_qps_per_nic,
+    )
 
 
 @dataclass(frozen=True)
@@ -153,6 +194,62 @@ class _Side(NamedTuple):
     unit: int
 
 
+class NetShare(NamedTuple):
+    parent: MultiNodeCommunicator
+    members: list[int]
+
+
+class _NetFamily:
+    def __init__(self, root: MultiNodeCommunicator, settings: dict[str, Any]) -> None:
+        self.name = root.name
+        self.store = root._store
+        self.rank = root.rank
+        self.world_size = root.world_size
+        self.status = root._status
+        self.peers = root.world_size - root.local_size
+        self.settings = settings
+        self.plan: LinkPlan | None = None
+        self.links: dict[int, _Link] = {}
+        self.rma: dict[int, Any] = {}
+        self.transports: list[Any] = []
+        self.engines: list[OneSided] = []
+        self.members = Family()
+        self.open = 0
+
+
+def _share_problem(
+    parent: MultiNodeCommunicator, members: list[int], topo: Topology
+) -> str:
+    if topo.local_size > 1 or len(topo.nodes) == 1:
+        if parent.local is None:
+            return (
+                f"the parent has no NVLink communicator on the node of rank "
+                f"{parent.rank}, but the child needs one"
+            )
+    if len(topo.nodes) > 1:
+        rail = tuple(members[r] for r in topo.rail)
+        if parent.transport is None or rail != parent.topology.rail:
+            return (
+                f"its rail in the child is {rail} (ranks of the parent), and its "
+                f"rail in the parent is {parent.topology.rail}. A child can use "
+                f"the network transport of the parent only with the same rail in "
+                f"the same node order"
+            )
+    return ""
+
+
+def _agree(store: dist.Store, prefix: str, rank: int, size: int, problem: str) -> None:
+    store.set(f"{prefix}/{rank}", problem or "-")
+    values = store.multi_get([f"{prefix}/{r}" for r in range(size)])
+    for r, value in enumerate(values):
+        text = value.decode()
+        if text != "-":
+            raise ValueError(
+                f"pyccl: share=True cannot share the resources of the parent. "
+                f"Rank {r} of the child found that {text}"
+            )
+
+
 _NO_SIDE = _Side((0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0), VEC_BYTES)
 
 
@@ -170,20 +267,33 @@ class MultiNodeCommunicator:
         net_chunk_bytes: int = DEFAULT_NET_CHUNK_BYTES,
         ll_bytes: int = DEFAULT_LL_BYTES,
         net_lag: int = DEFAULT_NET_LAG,
-        p2p_chunk_bytes: int = DEFAULT_P2P_CHUNK_BYTES,
-        p2p_qps_per_nic: int = DEFAULT_P2P_QPS_PER_NIC,
+        p2p_chunk_bytes: int | None = None,
+        p2p_qps_per_nic: int | None = None,
         part_bytes: int = PART_BYTES,
         timeout: timedelta = DEFAULT_TIMEOUT,
         signals: int = DEFAULT_SIGNALS,
-        rma_qps_per_nic: int = DEFAULT_RMA_QPS_PER_NIC,
+        rma_qps_per_nic: int | None = None,
+        link_qps: int = DEFAULT_LINK_QPS,
+        link_bytes: int = DEFAULT_LINK_BYTES,
+        share: NetShare | None = None,
     ) -> None:
         if part_bytes <= 0:
             raise ValueError(f"part_bytes must be positive, got {part_bytes}")
-        if not 1 <= rma_qps_per_nic <= MAX_RMA_QPS_PER_NIC:
+        if rma_qps_per_nic is not None and not (
+            1 <= rma_qps_per_nic <= MAX_RMA_QPS_PER_NIC
+        ):
             raise ValueError(
                 f"rma_qps_per_nic must be in the range [1, {MAX_RMA_QPS_PER_NIC}], "
                 f"got {rma_qps_per_nic}"
             )
+        for setting, value in (
+            ("p2p_qps_per_nic", p2p_qps_per_nic),
+            ("p2p_chunk_bytes", p2p_chunk_bytes),
+            ("link_qps", link_qps),
+            ("link_bytes", link_bytes),
+        ):
+            if value is not None and value <= 0:
+                raise ValueError(f"{setting} must be positive, got {value}")
         index = _device_index(device)
         node = node or os.environ.get("PYCCL_NODE") or socket.gethostname()
         self.name = name
@@ -200,16 +310,15 @@ class MultiNodeCommunicator:
             "timeout": timeout,
             "signals": signals,
             "rma_qps_per_nic": rma_qps_per_nic,
+            "link_qps": link_qps,
+            "link_bytes": link_bytes,
         }
         self.splits = 0
         self.shrinks = 0
-        self._p2p_chunk_bytes = p2p_chunk_bytes
-        self._p2p_qps_per_nic = p2p_qps_per_nic
         self._part_bytes = part_bytes
-        self._links: dict[int, _Link] = {}
         self._signal_count = signals
-        self._rma_qps_per_nic = rma_qps_per_nic
         self._one_sided: OneSided | None = None
+        self._closed = False
         self.rank = rank
         self.world_size = world_size
         self.device = torch.device("cuda", index)
@@ -219,14 +328,36 @@ class MultiNodeCommunicator:
         self.nodes = len(topo.nodes)
         self.local_size = topo.local_size
         self._timeout_ns = int(timeout.total_seconds() * 1e9)
-        self._status = Status(self.device)
+        parent = None if share is None else share.parent
+        if share is not None and parent is not None:
+            _agree(
+                store,
+                f"{name}/share",
+                rank,
+                world_size,
+                _share_problem(parent, share.members, topo),
+            )
+        self._shared = parent is not None
+        self._status = Status(self.device) if parent is None else parent._status
+        self._order = StreamOrder(index) if parent is None else parent._order
+        self._roots = (
+            list(range(world_size))
+            if share is None or parent is None
+            else [parent._roots[m] for m in share.members]
+        )
         self._lag = net_lag
         self._bounded = self._timeout_ns > 0
-        self._order = StreamOrder(index)
         self._net_stream = torch.cuda.Stream(device=self.device)
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self.local: Communicator | None = None
         if self.local_size > 1 or self.nodes == 1:
+            local_share = None
+            if share is not None and parent is not None:
+                mine = parent.topology.nodes[parent.topology.node]
+                local_share = Share(
+                    parent._local(),
+                    [mine.index(share.members[r]) for r in topo.nodes[topo.node]],
+                )
             self.local = Communicator(
                 dist.PrefixStore(f"{name}/local{topo.node}", store),
                 topo.local_rank,
@@ -237,11 +368,16 @@ class MultiNodeCommunicator:
                 timeout=timeout,
                 status=self._status,
                 rank_names=topo.nodes[topo.node],
+                share=local_share,
             )
             self.local.error_parts = self._error_parts
         self.transport: Any = None
         self.layout: net.Layout | None = None
-        if self.nodes > 1:
+        if self.nodes > 1 and parent is not None:
+            self.layout = parent.layout
+            self.transport = parent.transport
+            self._region = self.transport.region.tensor
+        elif self.nodes > 1:
             from torchpyimpl.distributed.comms.pyccl.net._transport import Transport
 
             self.layout = net.layout(self.nodes, net_chunk_bytes, ll_bytes, net_lag)
@@ -258,6 +394,14 @@ class MultiNodeCommunicator:
                 topo.nodes[m][topo.local_rank] for m in range(self.nodes)
             ]
             self._region = self.transport.region.tensor
+        if parent is None:
+            self._family = _NetFamily(self, self._settings)
+            if self.transport is not None:
+                self._family.transports.append(self.transport)
+        else:
+            self._family = parent._family
+        self._family.members.add(self)
+        self._family.open += 1
         self._contiguous = all(
             ranks == tuple(range(m * self.local_size, (m + 1) * self.local_size))
             for m, ranks in enumerate(topo.nodes)
@@ -282,13 +426,27 @@ class MultiNodeCommunicator:
             f"local_size={self.local_size}, device={self.device})"
         )
 
-    def split(self, color: int | None, key: int = 0) -> MultiNodeCommunicator | None:
+    def split(
+        self, color: int | None, key: int = 0, *, share: bool = False
+    ) -> MultiNodeCommunicator | None:
+        if share and self.local is not None:
+            self.local._check_share("split")
         child = self.splits
         self.splits += 1
         prefix = f"{self.name}/split{child}"
+        negative = color is not None and color < 0
         members = split_members(
-            self._store, prefix, self.rank, self.world_size, color, key
+            self._store,
+            prefix,
+            self.rank,
+            self.world_size,
+            None if negative else color,
+            key,
+            share=share,
         )
+        if share:
+            self._share_mode()
+        check_color(color)
         if color is None:
             return None
         return MultiNodeCommunicator(
@@ -298,12 +456,15 @@ class MultiNodeCommunicator:
             self._index,
             name=f"{self.name}.split{child}.{color}",
             **self._settings,
+            share=NetShare(self, members) if share else None,
         )
 
     def shrink(
-        self, exclude: Sequence[int], *, abort: bool = False
+        self, exclude: Sequence[int], *, abort: bool = False, share: bool = False
     ) -> MultiNodeCommunicator:
         ranks = survivors(self.world_size, self.rank, exclude)
+        if share:
+            check_shrink_share(abort, self._shared)
         if abort:
             self.abort()
         child = f"shrink{self.shrinks}.{shrink_tag(ranks)}"
@@ -315,15 +476,22 @@ class MultiNodeCommunicator:
             self._index,
             name=f"{self.name}.{child}",
             **self._settings,
+            share=NetShare(self, ranks) if share else None,
         )
         if abort:
             self.close()
         return comm
 
+    def _share_mode(self) -> None:
+        if self.local is not None:
+            self.local._share_mode()
+        self._shared = True
+
     def abort(self) -> None:
         self._status.abort()
+        family = self._family
         try:
-            self._store.set(f"{self.name}/closed/{self.rank}", "1")
+            family.store.set(f"{family.name}/closed/{family.rank}", "1")
         except Exception:
             logger.warning(
                 "pyccl %s: rank %d could not tell the peers about the abort",
@@ -340,11 +508,17 @@ class MultiNodeCommunicator:
         )
 
     def _error_parts(self) -> list[Any]:
-        parts: list[Any] = [link.transport for link in list(self._links.values())]
+        family = self._family
+        net: list[Any] = [link.transport for link in list(family.links.values())]
+        net += [*family.rma.values(), *family.transports]
+        if self._roots != list(range(self.world_size)):
+            net = [Named(part, family.name) for part in net]
+        return family_parts(self, [*self.own_parts(), *net], family.members.members())
+
+    def own_parts(self) -> list[Any]:
+        parts: list[Any] = []
         if self._one_sided is not None:
-            parts += self._one_sided.parts()
-        if self.transport is not None:
-            parts.append(self.transport)
+            parts.append(self._one_sided)
         if self.local is not None:
             parts.append(self.local)
         return parts
@@ -355,10 +529,21 @@ class MultiNodeCommunicator:
             raise error
 
     def close(self) -> None:
-        transports = [link.transport for link in self._links.values()]
-        if self.transport is not None:
-            transports.append(self.transport)
-        rma = [] if self._one_sided is None else list(self._one_sided.links.values())
+        if self._closed:
+            return
+        self._closed = True
+        family = self._family
+        if self._one_sided is not None:
+            self._one_sided.shut()
+        family.open -= 1
+        if family.open == 0:
+            self._close_family()
+
+    def _close_family(self) -> None:
+        family = self._family
+        transports = [link.transport for link in family.links.values()]
+        transports += family.transports
+        rma = list(family.rma.values())
         if (transports or rma) and not self._status.stopped:
             flush = self._kernel(net.flush_kernel, self._bounded)
             with torch.cuda.device(self._index):
@@ -373,17 +558,19 @@ class MultiNodeCommunicator:
                         stream,
                     )
                 torch.cuda.synchronize()
-        self._store.set(f"{self.name}/closed/{self.rank}", "1")
+        family.store.set(f"{family.name}/closed/{family.rank}", "1")
         if not self._status.stopped:
-            self._store.wait(
-                [f"{self.name}/closed/{r}" for r in range(self.world_size)]
+            family.store.wait(
+                [f"{family.name}/closed/{r}" for r in range(family.world_size)]
             )
         torch.cuda.synchronize(self._index)
         for t in transports:
             t.close()
-        if self._one_sided is not None:
-            self._one_sided.close()
-        self._links = {}
+        for engine in family.engines:
+            engine.close()
+        for t in rma:
+            t.close()
+        family.links, family.rma, family.transports, family.engines = {}, {}, [], []
         self.transport = None
 
     def all_reduce(
@@ -1157,7 +1344,8 @@ class MultiNodeCommunicator:
         return (b - a) % self.nodes * self.local_size + (j - i) % self.local_size
 
     def _link(self, peer: int) -> _Link:
-        link = self._links.get(peer)
+        family = self._family
+        link = family.links.get(self._roots[peer])
         if link is not None:
             return link
         if torch.cuda.is_current_stream_capturing():
@@ -1169,17 +1357,18 @@ class MultiNodeCommunicator:
         from torchpyimpl.distributed.comms.pyccl.net._nic import load_config
         from torchpyimpl.distributed.comms.pyccl.net._transport import Transport
 
-        low, high = sorted((self.rank, peer))
-        side = int(self.rank == high)
+        plan = self.link_plan()
+        low, high = sorted((self._roots[self.rank], self._roots[peer]))
+        side = int(self._roots[self.rank] == high)
         transport = Transport(
-            self._store,
-            f"{self.name}/p2p/{low}-{high}",
+            family.store,
+            f"{family.name}/p2p/{low}-{high}",
             side,
             2,
             self._index,
-            net_p2p.region_bytes(self._p2p_chunk_bytes),
+            net_p2p.region_bytes(plan.p2p_chunk_bytes),
             config=dataclasses.replace(
-                load_config(), qps_per_nic=2 * self._p2p_qps_per_nic
+                load_config(), qps_per_nic=2 * plan.p2p_qps_per_nic
             ),
             status=self._status,
         )
@@ -1187,12 +1376,35 @@ class MultiNodeCommunicator:
         lanes = transport.qps_per_peer // 2
         link = _Link(
             transport,
-            net_p2p.link_layout(self._p2p_chunk_bytes, lanes),
+            net_p2p.link_layout(plan.p2p_chunk_bytes, lanes),
             side * lanes,
             (1 - side) * lanes,
         )
-        self._links[peer] = link
+        family.links[self._roots[peer]] = link
         return link
+
+    def link_plan(self) -> LinkPlan:
+        family = self._family
+        if family.plan is None:
+            from torchpyimpl.distributed.comms.pyccl.net._nic import (
+                list_nics,
+                load_config,
+                select_nics,
+            )
+            from torchpyimpl.distributed.comms.pyccl.net._transport import _ibverbs
+
+            nics = select_nics(list_nics(_ibverbs()), self._index, load_config())
+            s = family.settings
+            family.plan = link_plan(
+                family.peers,
+                len(nics),
+                link_qps=s["link_qps"],
+                link_bytes=s["link_bytes"],
+                p2p_qps_per_nic=s["p2p_qps_per_nic"],
+                p2p_chunk_bytes=s["p2p_chunk_bytes"],
+                rma_qps_per_nic=s["rma_qps_per_nic"],
+            )
+        return family.plan
 
     def register_window(self, tensor: torch.Tensor) -> Window:
         self.check()
@@ -1246,6 +1458,7 @@ class MultiNodeCommunicator:
                 stream=self._stream,
                 make_link=self._rma_link,
             )
+            self._family.engines.append(self._one_sided)
         return self._one_sided
 
     def _rma_link(self, peer: int) -> Any:
@@ -1253,21 +1466,27 @@ class MultiNodeCommunicator:
         from torchpyimpl.distributed.comms.pyccl.net._nic import load_config
         from torchpyimpl.distributed.comms.pyccl.net._transport import Transport
 
-        low, high = sorted((self.rank, peer))
+        family = self._family
+        root = self._roots[peer]
+        transport = family.rma.get(root)
+        if transport is not None:
+            return transport
+        low, high = sorted((self._roots[self.rank], root))
         transport = Transport(
-            self._store,
-            f"{self.name}/rma/{low}-{high}",
-            int(self.rank == high),
+            family.store,
+            f"{family.name}/rma/{low}-{high}",
+            int(self._roots[self.rank] == high),
             2,
             self._index,
             PAGE,
             config=dataclasses.replace(
-                load_config(), qps_per_nic=self._rma_qps_per_nic
+                load_config(), qps_per_nic=self.link_plan().rma_qps_per_nic
             ),
             status=self._status,
             atomics=True,
         )
         transport.peer_names = [low, high]
+        family.rma[root] = transport
         return transport
 
     def _check_root(self, name: str, root: int) -> None:
