@@ -582,6 +582,7 @@ python tools/pyccl/mutation_check.py -k p2p
 | One-sided: a network put does not wait for its fetch-adds | `test_reuse_the_source_after_a_put[network]` |
 | Zero-copy: the pulls do not wait for the ready barrier | `test_window_barriers_order_the_pulls` |
 | Zero-copy: the done barrier does not wait for the pulls | `test_window_barriers_order_the_pulls` |
+| Zero-copy: return before the peers end their pulls | `test_window_barriers_order_the_pulls` |
 | Zero-copy: no check of the window and the offset | `test_ranks_that_disagree_get_an_error[*-offset]` |
 | Zero-copy: `all_to_all` and `scatter` pull the piece of rank 0 | `test_window_inputs_match_the_contract` |
 | Zero-copy: `broadcast` and `scatter` pull from rank 0 | `test_window_inputs_match_the_contract` (root 1) |

@@ -285,8 +285,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "copy engine: return before the peers end their pulls",
         COMM,
-        "            main.wait_stream(side)\n            main.wait_stream(done)\n",
-        "            main.wait_stream(side)\n",
+        "unit, stream)\n        finally:\n            main.wait_stream(side)\n"
+        "            main.wait_stream(done)\n",
+        "unit, stream)\n        finally:\n            main.wait_stream(side)\n",
         COPY_ENGINE,
     ),
     Mutant(
@@ -847,6 +848,15 @@ MUTANTS: tuple[Mutant, ...] = (
         COMM,
         "            done.wait_stream(side)\n            done.wait_stream(main)\n            finish(",
         "            done.wait_stream(main)\n            finish(",
+        "barriers_order",
+    ),
+    Mutant(
+        "zero-copy: return before the peers end their pulls",
+        COMM,
+        "                done.cuda_stream,\n            )\n        finally:\n"
+        "            main.wait_stream(side)\n            main.wait_stream(done)\n",
+        "                done.cuda_stream,\n            )\n        finally:\n"
+        "            main.wait_stream(side)\n",
         "barriers_order",
     ),
     Mutant(
