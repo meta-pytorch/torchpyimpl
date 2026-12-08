@@ -21,6 +21,8 @@ from torchpyimpl.distributed.comms.pyccl.net import _fields as F
 
 OP_RDMA_WRITE: int = 0x08
 OP_RDMA_WRITE_IMM: int = 0x09
+OP_ATOMIC_FA: int = 0x12
+ATOMIC_BYTES: int = 8
 CQ_UPDATE: int = 0x08
 CQE_INVALID: int = 0xF
 CQE_REQ_ERR: int = 13
@@ -201,6 +203,29 @@ def post_write(
     st_u64(wqe + Int64(24), be32(rkey))
     st_u64(wqe + Int64(32), (be32(lkey) << Int64(32)) | be32(nbytes))
     st_u64(wqe + Int64(40), be64(local))
+
+
+@cute.jit
+def post_fetch_add(
+    sq: Int64,
+    sq_mask: Int64,
+    index: Int64,
+    qpn: Int64,
+    flags: Int64,
+    remote: Int64,
+    rkey: Int64,
+    local: Int64,
+    lkey: Int64,
+    add: Int64,
+) -> None:
+    wqe = sq + ((index & sq_mask) << Int64(6))
+    _ctrl(wqe, index, qpn, OP_ATOMIC_FA, Int64(4), flags, Int64(0))
+    st_u64(wqe + Int64(16), be64(remote))
+    st_u64(wqe + Int64(24), be32(rkey))
+    st_u64(wqe + Int64(32), be64(add))
+    st_u64(wqe + Int64(40), Int64(0))
+    st_u64(wqe + Int64(48), (be32(lkey) << Int64(32)) | be32(Int64(ATOMIC_BYTES)))
+    st_u64(wqe + Int64(56), be64(local))
 
 
 @cute.jit

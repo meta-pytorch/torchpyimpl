@@ -40,6 +40,24 @@ class _ArrayView:
         }
 
 
+def register_range(pd: Any, ptr: int, nbytes: int, access: int) -> Any:
+    lo = ptr // PAGE * PAGE
+    hi = -(-(ptr + max(nbytes, 1)) // PAGE) * PAGE
+    fd = check(
+        driver.cuMemGetHandleForAddressRange(
+            lo,
+            hi - lo,
+            driver.CUmemRangeHandleType.CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+            0,
+        ),
+        "cuMemGetHandleForAddressRange",
+    )
+    try:
+        return pd.reg_dmabuf_mr(0, hi - lo, lo, int(fd), access)
+    finally:
+        os.close(int(fd))
+
+
 class DeviceBuffer:
     def __init__(self, nbytes: int, device: int) -> None:
         prop = driver.CUmemAllocationProp()

@@ -194,6 +194,51 @@ ring of `batch_p2p` in each child. With more than two ranks, it also leaves
 out the last rank with `shrink` and checks the child. `--groups-only` runs
 only these checks.
 
+## Windows and signals
+
+`test_one_sided.py` runs each test in three ways: on one node
+(`Communicator`), on one node through `MultiNodeCommunicator`, and with one
+node for each GPU, so that the transfers use the network of one host.
+
+- `put_signal` in a ring and to all peers, from 1 byte to 9 MiB, at the
+  offsets 0 and 3. The receiver copies the window right after the wait, on the
+  same stream. Thus a signal that comes before the data gives a wrong copy.
+- A slow writer: the put kernel waits 1 ms before its copy (an injected
+  delay). Between nodes, lane 1 waits 1 ms before its writes. One rank puts
+  and the next rank waits, so the wait is on the device before the data
+  comes. A put and a wait with no delay load the kernels before. The
+  receiver must still get all the data.
+- A busy receiver: rank 0 queues a kernel of about 1 s and then calls
+  `window_empty`, or fills a new tensor on a second stream after the same
+  kernel and then calls `register_window`. Rank 1 puts at once. Rank 0 must
+  get the data, not zeros. The test loads the fill kernel before, because the
+  first launch of a kernel loads its module, and the load waits for the
+  running kernel. That wait would hide a register that does not wait.
+- A source that changes: a put of 16 MiB, then a fill of the source on the
+  same stream at once, with lane 1 late by 1 ms. The receiver must get the
+  old data. The fill kernel is loaded before the first put. After `close()`,
+  a put with a window raises `ValueError`.
+- A wait with the same `(peer, signal)` three times adds the counts on the
+  host: the wait gets one descriptor with the count 3, and the expected value
+  is 3 after the wait. A sum of counts that is too large raises `ValueError`.
+- Symmetry: windows of different sizes, and a cached rendezvous that maps
+  a different tensor of the peer, raise `ValueError` on all ranks. A
+  deregister of different windows raises on all ranks. Then correct
+  windows work.
+- 64 puts in flight on 8 signal indices, 12 signal indices with 2 signals
+  each, and waits with more than 8 entries (more than one wait kernel).
+- A CUDA graph with a put and a wait, replayed 5 times with new data.
+- `abort()` from a second thread stops a waiting `wait_signal` before half of
+  the timeout. A missing signal gives a `PycclError` that names the signal
+  and the rank.
+- Errors: a tensor that is not in symmetric memory, a window of another
+  communicator, a closed window, an offset out of the window, a signal index
+  out of range, a bad peer and a bad count.
+
+`tools/pyccl/one_sided_check.py` does the data tests between two hosts (1x1
+and 2x2, local and network peers, with a CUDA graph) and measures the time
+with `--bench`.
+
 ## Failures
 
 Each spin has a deadline. `test_failures.py` leaves out one rank and checks
@@ -285,6 +330,20 @@ python tools/pyccl/mutation_check.py -k p2p
 | Groups: backend split counts only on members | `test_split_group_and_new_group_split_the_communicator` (hang) |
 | Groups: shrink uses the split counter | `test_shrink_leaves_out_a_missing_peer[network-False]` |
 | Groups: nodes of different sizes keep their layout | `test_nodes_of_different_sizes_use_one_node_for_each_rank` |
+| One-sided: the last block signals before the copy | `test_put_signal_with_a_slow_writer` |
+| One-sided: the network fetch-add comes before the data | `test_put_signal_moves_the_bytes[network]` |
+| One-sided: the wait does not update the expected value | `test_put_signal_moves_the_bytes[local]` |
+| One-sided: the wait ignores the abort word | `test_abort_stops_a_waiting_wait_signal[local]` |
+| One-sided: a put on the node ignores the offset | `test_put_signal_moves_the_bytes[local]` |
+| One-sided: a network put ignores the offset | `test_put_signal_moves_the_bytes[network]` |
+| One-sided: every block adds to the counter | `test_put_signal_moves_the_bytes[local]` |
+| One-sided: register does not wait for the device | `test_register_waits_for_pending_writes` |
+| One-sided: register does not check the mappings of the peers | `test_register_checks_that_the_windows_match` |
+| One-sided: close leaves the windows open | `test_reuse_the_source_after_a_put[one_node]` |
+| One-sided: the wait does not merge repeated pairs | `test_wait_signal_merges_repeated_pairs` |
+| One-sided: the wait reads only lane 0 | `test_put_signal_with_a_slow_writer[network]` |
+| One-sided: all lanes add to the counter of lane 0, and the wait reads only it | `test_put_signal_with_a_slow_writer[network]` |
+| One-sided: a network put does not wait for its fetch-adds | `test_reuse_the_source_after_a_put[network]` |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.

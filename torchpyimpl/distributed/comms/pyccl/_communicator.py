@@ -24,6 +24,11 @@ from torchpyimpl.distributed.comms.pyccl._groups import (
     split_members,
     survivors,
 )
+from torchpyimpl.distributed.comms.pyccl._one_sided import (
+    DEFAULT_SIGNALS,
+    OneSided,
+    Window,
+)
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 from torchpyimpl.distributed.comms.pyccl._status import (
     Finding,
@@ -120,6 +125,8 @@ def p2p_rounds(
 
 
 class Communicator:
+    _group: symm_mem.StoreGroup | None
+
     def __init__(
         self,
         store: dist.Store,
@@ -132,6 +139,7 @@ class Communicator:
         timeout: timedelta = DEFAULT_TIMEOUT,
         status: Status | None = None,
         rank_names: Sequence[int] | None = None,
+        signals: int = DEFAULT_SIGNALS,
     ) -> None:
         index = _device_index(device)
         _slot_bytes(scratch_bytes, world_size)
@@ -156,6 +164,8 @@ class Communicator:
         self._setup(
             name, rank, world_size, index, bases, scratch_bytes, timeout, status
         )
+        self._group = group
+        self._signal_count = signals
         if rank_names is not None:
             self._rank_names = list(rank_names)
         group.barrier()
@@ -213,6 +223,9 @@ class Communicator:
         self._bases = list(bases)
         self._rank_names = list(range(world_size))
         self._status = status or Status(self.device)
+        self._group = None
+        self._signal_count = DEFAULT_SIGNALS
+        self._one_sided: OneSided | None = None
         self.error_parts: Callable[[], Sequence[Part]] = lambda: [self]
         flag_bytes = flag_area_bytes(world_size)
         with torch.cuda.device(index):
@@ -397,7 +410,60 @@ class Communicator:
             name=name,
             scratch_bytes=self._scratch_bytes,
             timeout=self._timeout,
+            signals=self._signal_count,
         )
+
+    def register_window(self, tensor: torch.Tensor) -> Window:
+        self.check()
+        with torch.cuda.device(self._index):
+            return self._engine().register(tensor)
+
+    def window_empty(self, numel: int, dtype: torch.dtype = torch.float32) -> Window:
+        with torch.cuda.device(self._index):
+            tensor = symm_mem.empty(numel, dtype=dtype, device=self.device)
+            tensor.zero_()
+        return self.register_window(tensor)
+
+    def deregister_window(self, window: Window) -> None:
+        self._run(self._engine().deregister, window)
+
+    def put_signal(
+        self,
+        src: torch.Tensor,
+        peer: int,
+        window: Window,
+        offset: int = 0,
+        signal: int = 0,
+    ) -> None:
+        self._run(self._engine().put_signal, src, peer, window, offset, signal)
+
+    def signal(self, peer: int, signal: int = 0) -> None:
+        self._run(self._engine().signal, peer, signal)
+
+    def wait_signal(self, waits: Sequence[tuple[int, int, int]]) -> None:
+        self._run(self._engine().wait_signal, list(waits))
+
+    def _engine(self) -> OneSided:
+        if self._one_sided is None:
+            if self._group is None:
+                raise RuntimeError(
+                    "pyccl: a communicator on virtual ranks has no windows"
+                )
+            self._one_sided = OneSided(
+                name=self.name,
+                rank=self.rank,
+                world_size=self.world_size,
+                device=self._index,
+                status=self._status,
+                timeout_ns=self._timeout_ns,
+                signals=self._signal_count,
+                store=self._group.store,
+                local_ranks=range(self.world_size),
+                group=self._group,
+                stream=self._stream,
+                rank_name=lambda r: self._rank_names[r],
+            )
+        return self._one_sided
 
     def abort(self) -> None:
         self._status.abort()
@@ -418,6 +484,10 @@ class Communicator:
     def describe(self, record: Record, timeout: str) -> Finding | None:
         if record.code != S.FLAG_TIMEOUT:
             return None
+        if self._one_sided is not None:
+            found = self._one_sided.describe(record, timeout)
+            if found is not None:
+                return found
         w = self.world_size
         for owner, base in enumerate(self._bases):
             index, rest = divmod(record.where - base, 4)
