@@ -396,10 +396,15 @@ class PycclBackend(BackendBase):
                 [output],
                 keep=[input],
             )
-        outs = _split_rows(output, output_split_sizes, self.size())
-        ins = _split_rows(input, input_split_sizes, self.size())
+        out_splits = _element_splits(output, output_split_sizes, self.size())
+        in_splits = _element_splits(input, input_split_sizes, self.size())
         return self._launch(
-            opts.asyncOp, lambda: self._exchange(outs, ins), [output], keep=[input]
+            opts.asyncOp,
+            lambda: self._comm.all_to_allv(
+                flat(output), flat(input), out_splits, in_splits
+            ),
+            [output],
+            keep=[input],
         )
 
     def alltoall(
@@ -415,7 +420,12 @@ class PycclBackend(BackendBase):
         self._check(*output_tensors, *input_tensors, op="all_to_all")
         outs, ins = list(output_tensors), list(input_tensors)
         return self._launch(
-            opts.asyncOp, lambda: self._exchange(outs, ins), outs, keep=ins
+            opts.asyncOp,
+            lambda: self._comm.all_to_allv_list(
+                [_bytes(t) for t in outs], [_bytes(t) for t in ins]
+            ),
+            outs,
+            keep=ins,
         )
 
     def gather(
@@ -542,14 +552,6 @@ class PycclBackend(BackendBase):
         window.works.append(work)
         return work
 
-    def _exchange(self, outs: list[torch.Tensor], ins: list[torch.Tensor]) -> None:
-        peers = [p for p in range(self.size()) if p != self.rank()]
-        self._comm.batch_p2p(
-            [(flat(ins[p]), p) for p in peers if ins[p].numel()],
-            [(flat(outs[p]), p) for p in peers if outs[p].numel()],
-        )
-        outs[self.rank()].copy_(ins[self.rank()])
-
     _allgather_base = all_gather_single
     allgather_into_tensor_coalesced = all_gather_single_coalesced
     _reduce_scatter_base = reduce_scatter_single
@@ -614,17 +616,23 @@ class PycclBackend(BackendBase):
             check_tensor(t, self._device, op)
 
 
-def _split_rows(
+def _element_splits(
     tensor: torch.Tensor, sizes: list[int], world_size: int
-) -> list[torch.Tensor]:
-    if not sizes:
-        return list(tensor.chunk(world_size))
-    if len(sizes) != world_size or sum(sizes) != tensor.shape[0]:
+) -> list[int]:
+    rows = tensor.shape[0] if tensor.dim() else 1
+    if not sizes and rows % world_size == 0:
+        sizes = [rows // world_size] * world_size
+    if len(sizes) != world_size or sum(sizes) != rows:
         raise ValueError(
             f"pyccl all_to_all_single: split sizes {sizes} do not match "
-            f"{tensor.shape[0]} rows and {world_size} ranks"
+            f"{rows} rows and {world_size} ranks"
         )
-    return list(tensor.split(sizes))
+    per_row = flat(tensor).numel() // rows if rows else 0
+    return [n * per_row for n in sizes]
+
+
+def _bytes(tensor: torch.Tensor) -> torch.Tensor:
+    return flat(tensor).view(torch.uint8)
 
 
 def resolve_device(opts: _DistributedBackendOptions) -> torch.device:

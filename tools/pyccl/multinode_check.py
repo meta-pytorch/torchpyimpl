@@ -125,6 +125,77 @@ def point_to_point(c: Checker, sizes: tuple[int, ...]) -> None:
                 )
 
 
+def split_matrix(n: int, w: int, seed: int) -> list[list[int]]:
+    gen = random.Random(seed)
+    choices = (0, 1, n, 2 * n + 3)
+    return [
+        [gen.choice(choices) + gen.randrange(n + 1) for _ in range(w)] for _ in range(w)
+    ]
+
+
+def uneven_parts(
+    matrix: list[list[int]], inputs: list[torch.Tensor], rank: int
+) -> torch.Tensor:
+    return torch.cat(
+        [x[sum(row[:rank]) :][: row[rank]] for x, row in zip(inputs, matrix)]
+    )
+
+
+def uneven(c: Checker, sizes: tuple[int, ...]) -> None:
+    comm = c.comm
+    rank, w = comm.rank, comm.world_size
+    for dtype in (torch.bfloat16, torch.uint8):
+        for n in (0, *sizes):
+            matrix = split_matrix(n, w, 17 * n + w)
+            if n == 0:
+                matrix = [[0] * w for _ in range(w)]
+            inputs = [
+                make(s + 50, sum(row), dtype, ReduceOp.SUM)
+                for s, row in enumerate(matrix)
+            ]
+            recv = [matrix[p][rank] for p in range(w)]
+            expect = uneven_parts(matrix, inputs, rank)
+            shift = (rank + n) % 3
+            buf = torch.zeros(sum(matrix[rank]) + 3, dtype=dtype, device=comm.device)
+            src = buf[shift : shift + sum(matrix[rank])]
+            src.copy_(inputs[rank])
+            out = torch.zeros(sum(recv) + 3, dtype=dtype, device=comm.device)
+            out = out[shift : shift + sum(recv)]
+            comm.all_to_allv(out, src, recv, matrix[rank])
+            c.check(f"all_to_allv/{dtype}/{n}/{rank}", out, expect)
+            outs = [torch.zeros(k, dtype=dtype, device=comm.device) for k in recv]
+            ins = list(inputs[rank].cuda().split(matrix[rank]))
+            comm.all_to_allv_list(outs, ins)
+            c.check(f"all_to_allv_list/{dtype}/{n}/{rank}", torch.cat(outs), expect)
+
+
+def uneven_graph(c: Checker) -> None:
+    comm = c.comm
+    rank, w = comm.rank, comm.world_size
+    matrix = split_matrix(3 << 20, w, 5)
+    recv = [matrix[p][rank] for p in range(w)]
+    x = torch.zeros(sum(matrix[rank]), dtype=torch.bfloat16, device=comm.device)
+    out = torch.zeros(sum(recv), dtype=torch.bfloat16, device=comm.device)
+    comm.all_to_allv(out, x, recv, matrix[rank])
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        comm.all_to_allv(out, x, recv, matrix[rank])
+    torch.cuda.synchronize()
+    for step in range(3):
+        inputs = [
+            make(s + 10 * step, sum(row), torch.bfloat16, ReduceOp.SUM)
+            for s, row in enumerate(matrix)
+        ]
+        x.copy_(inputs[rank])
+        graph.replay()
+        c.check(
+            f"graph all_to_allv/{step}/{rank}", out, uneven_parts(matrix, inputs, rank)
+        )
+
+
 def graphs(c: Checker) -> None:
     comm = c.comm
     rank, w = comm.rank, comm.world_size
@@ -301,6 +372,9 @@ def main() -> int:
     parser.add_argument(
         "--groups-only", action="store_true", help="check only split and shrink"
     )
+    parser.add_argument(
+        "--uneven-only", action="store_true", help="check only all_to_allv"
+    )
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
@@ -326,7 +400,10 @@ def main() -> int:
         print(f"{comm}; nodes {groups}", flush=True)
     c = Checker(comm, store)
     w = world_size
-    if not args.groups_only:
+    if args.uneven_only:
+        uneven(c, P2P_SIZES)
+        uneven_graph(c)
+    elif not args.groups_only:
         for dtype, op in reductions():
             for n in args.sizes:
                 inputs = [make(r, n, dtype, op) for r in range(w)]
@@ -435,9 +512,12 @@ def main() -> int:
             comm.scatter(part, whole.cuda() if rank == root else None, root)
             c.check(f"large scatter/{n}/{root}", part, whole[rank * n : (rank + 1) * n])
         point_to_point(c, P2P_SIZES)
+        uneven(c, P2P_SIZES)
         graphs(c)
+        uneven_graph(c)
         part_graphs(c)
-    group_phase(c)
+    if not args.uneven_only:
+        group_phase(c)
     comm.barrier()
     torch.cuda.synchronize()
     store.set(f"failures/{rank}", str(c.failures))

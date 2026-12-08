@@ -109,6 +109,16 @@ def _ops(
         return _rooted(op, comm, x)
     if op == "broadcast":
         return lambda: comm.broadcast(x, 0), lambda: dist.broadcast(y, 0)
+    if op == "all_to_allv":
+        send = [n // size // 4] * size
+        send[0] = n - sum(send[1:])
+        recv = [send[rank]] * size
+        out = torch.empty(sum(recv), dtype=dtype, device=comm.device)
+        ref = torch.empty_like(out)
+        return (
+            lambda: comm.all_to_allv(out, x, recv, send),
+            lambda: dist.all_to_all_single(ref, y, recv, send),
+        )
     out, ref = torch.empty_like(x), torch.empty_like(x)
     if op == "all_to_all":
         return (
@@ -151,6 +161,7 @@ def main() -> None:
         choices=[
             "all_reduce",
             "all_to_all",
+            "all_to_allv",
             "sendrecv",
             "reduce_scatter",
             "reduce_scatter_wide",
