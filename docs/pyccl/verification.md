@@ -127,7 +127,16 @@ time, because the time window is small. These tests make the window large.
 - **Fault injection.** Each kernel has a debug variant with a delay at a
   phase. The phase and the length are kernel arguments, so ranks can use
   different phases in one call. The production variant has no delay code. Set
-  the delay with `Communicator._debug_delay = (phase, ns)`.
+  the delay with `Communicator._debug_delay = (phase, ns)`. In the two-shot
+  with warp specialization, phases 0, 1 and 2 delay the push, reduce and copy
+  warps before the last chunk of each block. The delay does not apply to warp
+  0 of the push and reduce warps, so a count that thread 0 sends too early
+  gives wrong data. Phases 3 and 4 delay the reset of the push and reduce
+  counts. `test_two_shot_ws_resets_the_counts_before_a_peer_runs_ahead` delays
+  only rank 0 before its resets, and makes five calls with no host
+  synchronization: the two-shot with warp specialization, then a one-shot, a
+  two-shot or another two-shot with warp specialization, in turns. All results
+  must be exact.
 - **Mixed collectives back to back.** The tests make 300 random calls of all
   collectives with no host synchronization, with random delays, and check all
   outputs at the end. A rank that runs ahead into the next call must not change
@@ -466,8 +475,8 @@ these items on the other rank:
 - All ranks make a new communicator in the same process and get a correct
   all-reduce.
 
-The tests do this for a one-shot and a two-shot all-reduce, a reduce-scatter
-and a receive. They also do it on virtual ranks, so that one GPU is
+The tests do this for a one-shot all-reduce, a two-shot all-reduce with and
+without warp specialization, a reduce-scatter and a receive. They also do it on virtual ranks, so that one GPU is
 sufficient. Between nodes, the tests do it for an LL all-reduce, a large
 all-reduce and a receive. Then `close()` must return before the deadline.
 
@@ -503,6 +512,17 @@ python tools/pyccl/mutation_check.py -k p2p
 | One-shot: reduce in the reverse rank order | virtual ranks, W >= 3 |
 | Two-shot: the result area in the IN half | the tests with injected delays |
 | Two-shot: segments do not stop at the end of the data | the guard bands |
+| Two-shot ws: the reduce does not wait for the push | the tests with injected delays |
+| Two-shot ws: the reduce waits for one chunk less | the tests with injected delays |
+| Two-shot ws: the copy waits for one chunk less | the tests with injected delays |
+| Two-shot ws: the reduce does not reset the push count | the tests with injected delays |
+| Two-shot ws: the copy does not reset the reduce count | the tests with injected delays |
+| Two-shot ws: the copy resets the push count after the last reduce count | `test_two_shot_ws_resets_the_counts_before_a_peer_runs_ahead[3-two_shot_ws]` (deadline) |
+| Two-shot ws: the push count goes up before all push warps end | the tests with injected delays |
+| Two-shot ws: the reduce count goes up before all reduce warps end | the tests with injected delays |
+| Two-shot ws: the signal warp sends the counts before the warps end | the tests with injected delays |
+| Two-shot ws: the reduce reads its own segment from the IN half | virtual ranks |
+| Two-shot ws: the signal warp ignores a stop | the missing-peer test on virtual ranks (hang) |
 | Reduce: each rank writes the result | the contract tests |
 | Exchange: the own part is not written | virtual ranks |
 | Exchange: copy the own IN region too | virtual ranks |

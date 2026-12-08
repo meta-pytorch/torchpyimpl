@@ -22,6 +22,7 @@ BACKEND_TESTS = "tests/distributed/backends/pyccl"
 ALGO = f"{PKG}/algorithms"
 ONE = f"{ALGO}/one_shot.py"
 TWO = f"{ALGO}/two_shot.py"
+TWO_WS = f"{ALGO}/two_shot_ws.py"
 RS = f"{ALGO}/reduce_scatter.py"
 EXCH = f"{ALGO}/exchange.py"
 P2P = f"{ALGO}/p2p.py"
@@ -54,6 +55,9 @@ A2AV_SLOW_RECEIVER = "flags_order_the_copies and receiver"
 A2AV_LOCAL = "all_to_allv_matches and local"
 FAILURES = "virtual_rank_reports or stops_a_waiting_virtual"
 VIRTUAL = "virtual_ranks_match"
+VIRTUAL_WS = "each_all_reduce_algorithm and two_shot_ws"
+FAILURES_WS = "virtual_rank_reports and two_shot_ws"
+RUN_AHEAD = "resets_the_counts_before_a_peer_runs_ahead and 3"
 NET_RS = "net_reduce_scatter or net_mixed"
 COPY_ENGINE = "copy_engine"
 ONE_SIDED = f"{ALGO}/one_sided.py"
@@ -142,6 +146,95 @@ MUTANTS: tuple[Mutant, ...] = (
         "    return cutlass.min(cutlass.max(n_vec - q * seg, Int32(0)), seg)",
         "    return seg",
         VIRTUAL,
+    ),
+    Mutant(
+        "two-shot ws: the reduce does not wait for the push",
+        TWO_WS,
+        "        stop = _wait_peers(\n            0,\n            c + 1,\n",
+        "        stop = _wait_peers(\n            0,\n            Int32(0),\n",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the reduce waits for one chunk less",
+        TWO_WS,
+        "            0,\n            c + 1,\n",
+        "            0,\n            c,\n",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the copy waits for one chunk less",
+        TWO_WS,
+        "            1,\n            c + 1,\n",
+        "            1,\n            c,\n",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the reduce does not reset the push count",
+        TWO_WS,
+        "            0,\n            c + 1,\n            c + 1 == count,\n",
+        "            0,\n            c + 1,\n            False,\n",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the copy does not reset the reduce count",
+        TWO_WS,
+        "            1,\n            c + 1,\n            c + 1 == count,\n",
+        "            1,\n            c + 1,\n            False,\n",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the copy resets the push count after the last reduce count",
+        TWO_WS,
+        "            0,\n            c + 1,\n            c + 1 == count,\n",
+        "            0,\n            c + 1,\n            False,\n",
+        RUN_AHEAD,
+        extra=(
+            (
+                "        _leave_group_if(stop, COPY_BARRIER, threads)\n",
+                "        if c + 1 == count and t < world_size and t != rank:\n"
+                "            _delay(3, True, delay_phase, delay_ns, debug)\n"
+                "            _store_count(\n"
+                "                flag_addr(peer_base(flag_table, rank), 0, bidx, t, world_size),\n"
+                "                Int32(0),\n"
+                "            )\n"
+                "        _leave_group_if(stop, COPY_BARRIER, threads)\n",
+            ),
+        ),
+    ),
+    Mutant(
+        "two-shot ws: the push count goes up before all push warps end",
+        TWO_WS,
+        "        cute.arch.barrier(barrier_id=PUSH_BARRIER, number_of_threads=threads)\n",
+        "",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the reduce count goes up before all reduce warps end",
+        TWO_WS,
+        "        cute.arch.barrier(barrier_id=REDUCE_BARRIER, number_of_threads=threads)\n",
+        "",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the signal warp sends the counts before the warps end",
+        TWO_WS,
+        "        p = _smem_load_acquire(done + PUSHED)\n",
+        "        p = count\n",
+        DELAYS,
+    ),
+    Mutant(
+        "two-shot ws: the reduce reads its own segment from the IN half",
+        TWO_WS,
+        "            held = src + Int64(rank * seg) * nbytes\n",
+        "            held = mine + Int64(rank * slot) * nbytes\n",
+        VIRTUAL_WS,
+    ),
+    Mutant(
+        "two-shot ws: the signal warp ignores a stop",
+        TWO_WS,
+        "                if S.stopped(control):\n                    S.exit_block()\n",
+        "                pass\n",
+        FAILURES_WS,
     ),
     Mutant("reduce-scatter: no barrier before the reduce", RS, BARRIER_0, "", DELAYS),
     Mutant("reduce-scatter: no barrier after the reduce", RS, BARRIER_1, "", DELAYS),
@@ -877,6 +970,13 @@ MUTANTS: tuple[Mutant, ...] = (
         "            entry.mask({s.peer for s, _ in rounds if s is not None}),\n",
         "            entry.mask(set()),\n",
         "shared_parent_waits and send and same",
+    ),
+    Mutant(
+        "shared: the two-shot with warp specialization has no entry barrier",
+        COMM,
+        "                self._enter(stream)\n                self._two_shot_ws(",
+        "                self._two_shot_ws(",
+        "shared_parent_waits and all_reduce_ws and same",
     ),
     Mutant(
         "shared: an all_to_allv sender does not wait for its receivers",

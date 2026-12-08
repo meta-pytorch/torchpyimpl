@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 
 from torchpyimpl.distributed.comms.pyccl import Communicator, testing as T
+from torchpyimpl.distributed.comms.pyccl._communicator import ALGORITHMS
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 from torchpyimpl.distributed.comms.pyccl.algorithms import exchange, reduce_scatter
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import SMALL_LAUNCH_BLOCKS
@@ -93,7 +94,7 @@ def _stress_worker(
     torch.cuda.synchronize()
     for i, (case, _, b) in enumerate(plan):
         comm._debug_delay = (rng.choice([-1, 0, 1, 2]), rng.randrange(0, 200_000))
-        comm._algorithm = ("one_shot", "two_shot", None)[i % 3]
+        comm._algorithm = (*ALGORITHMS, None)[i % (len(ALGORITHMS) + 1)]
         _cases.run(comm, case, b)
     torch.cuda.synchronize()
     return [_cases.check(case, rank, size, xs, b)["mismatch"] for case, xs, b in plan]

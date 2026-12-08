@@ -337,8 +337,11 @@ def _race_worker(
     got = torch.empty(n, device=comm.device)
     splits = [n // size] * (size - 1) + [n - n // size * (size - 1)]
 
+    if op == "all_reduce_ws":
+        whole._algorithm = "two_shot_ws"
+
     def parent() -> None:
-        if op == "all_reduce":
+        if op in ("all_reduce", "all_reduce_ws"):
             comm.all_reduce(x)
         elif op == "all_to_allv":
             comm.all_to_allv(got, x, splits, splits)
@@ -374,7 +377,7 @@ def _race_worker(
         parent()
     torch.cuda.synchronize()
     result = {"child": torch.equal(y.cpu(), mine), "clean": comm.error() is None}
-    if op == "all_reduce":
+    if op in ("all_reduce", "all_reduce_ws"):
         result["parent"] = T.first_bitwise_mismatch(x.cpu(), T.contract(inputs)) is None
     elif op == "all_to_allv":
         start = sum(splits[:rank])
@@ -389,7 +392,7 @@ def _race_worker(
 @pytest.mark.gpu
 @pytest.mark.multi_gpu
 @pytest.mark.parametrize("streams", ["same", "side", "fresh"])
-@pytest.mark.parametrize("op", ["all_reduce", "send", "all_to_allv"])
+@pytest.mark.parametrize("op", ["all_reduce", "all_reduce_ws", "send", "all_to_allv"])
 @pytest.mark.parametrize("kind", ["local", "one_node"])
 def test_shared_parent_waits_for_the_child(
     kind: str, op: str, streams: str, tmp_path: pathlib.Path

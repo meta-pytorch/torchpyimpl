@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import socket
+import statistics
 from contextlib import closing
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -21,7 +23,10 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from torchpyimpl.distributed.comms.pyccl import Communicator, testing as T
-from torchpyimpl.distributed.comms.pyccl._communicator import DEFAULT_SCRATCH_BYTES
+from torchpyimpl.distributed.comms.pyccl._communicator import (
+    ALGORITHMS,
+    DEFAULT_SCRATCH_BYTES,
+)
 
 
 _DTYPES = {
@@ -108,6 +113,10 @@ def _worker(rank: int, size: int, port: int, args: argparse.Namespace) -> None:
     if args.two_shot_blocks:
         comm._two_shot_blocks = args.two_shot_blocks
     dtype = _DTYPES[args.dtype]
+    if args.ab:
+        _ab(comm, rank, size, args, dtype)
+        dist.destroy_process_group()
+        return
     rows = []
     nbytes = args.min_bytes
     while nbytes <= args.max_bytes:
@@ -127,6 +136,37 @@ def _worker(rank: int, size: int, port: int, args: argparse.Namespace) -> None:
     if rank == 0:
         _print(rows, size, args.graph)
     dist.destroy_process_group()
+
+
+def _ab(
+    comm: Communicator,
+    rank: int,
+    size: int,
+    args: argparse.Namespace,
+    dtype: torch.dtype,
+) -> None:
+    algorithms = [None if a == "auto" else a for a in args.ab.split(",")]
+    if rank == 0:
+        print(f"{'bytes':>10} " + " ".join(f"{a or 'auto':>12}" for a in algorithms))
+    for mib in args.sizes:
+        nbytes = int(mib * (1 << 20))
+        n = nbytes // dtype.itemsize
+        for algorithm in algorithms:
+            comm._algorithm = algorithm
+            _check(comm, rank, size, n, dtype)
+        op = functools.partial(
+            comm.all_reduce, torch.zeros(n, dtype=dtype, device=comm.device)
+        )
+        times: list[list[float]] = [[] for _ in algorithms]
+        for _ in range(args.rounds):
+            for i, algorithm in enumerate(algorithms):
+                comm._algorithm = algorithm
+                times[i].append(_graph_us(op, args.iters))
+        if rank == 0:
+            print(
+                f"{nbytes:>10} "
+                + " ".join(f"{statistics.median(t):>12.2f}" for t in times)
+            )
 
 
 def _busbw(nbytes: int, us: float, size: int) -> float:
@@ -163,8 +203,11 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--two-shot-blocks", type=int, default=0)
+    parser.add_argument("--algorithm", choices=["auto", *ALGORITHMS], default="auto")
+    parser.add_argument("--ab", default="")
+    parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument(
-        "--algorithm", choices=["auto", "one_shot", "two_shot"], default="auto"
+        "--sizes", type=float, nargs="+", default=[8, 16, 32, 64, 128, 256]
     )
     args = parser.parse_args()
     mp.spawn(
