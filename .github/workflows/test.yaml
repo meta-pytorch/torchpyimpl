@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '.github/CODEOWNERS'
   pull_request:
 
 permissions:
@@ -11,7 +13,8 @@ permissions:
 
 jobs:
   cpu-test:
-    if: github.repository_owner == 'meta-pytorch'
+    needs: changes
+    if: ${{ !cancelled() && github.repository_owner == 'meta-pytorch' && needs.changes.outputs.run_ci != 'false' }}
     name: CPU tests (Python ${{ matrix.python }})
     runs-on: mt-l-x86iavx512-16-128
     container:
@@ -38,7 +41,8 @@ jobs:
         run: uv run pytest tests/ -v -m "not gpu and not multi_gpu"
 
   wheel:
-    if: github.repository_owner == 'meta-pytorch'
+    needs: changes
+    if: ${{ !cancelled() && github.repository_owner == 'meta-pytorch' && needs.changes.outputs.run_ci != 'false' }}
     name: Wheel install
     runs-on: mt-l-x86iavx512-16-128
     container:
@@ -72,9 +76,9 @@ jobs:
           "
 
   cpu-tests:
-    if: always() && github.repository_owner == 'meta-pytorch'
+    if: ${{ always() && github.repository_owner == 'meta-pytorch' && needs.changes.outputs.run_ci != 'false' }}
     name: CPU tests
-    needs: [cpu-test, wheel]
+    needs: [changes, cpu-test, wheel]
     runs-on: mt-l-x86iavx512-16-128
     container:
       image: pytorch/almalinux-builder:cpu
@@ -87,46 +91,13 @@ jobs:
         run: test "$CPU_TEST" = success && test "$WHEEL" = success
 
   changes:
-    if: github.repository_owner == 'meta-pytorch'
+    if: github.repository_owner == 'meta-pytorch' && github.event_name == 'pull_request'
     name: Changed files
-    runs-on: mt-l-x86iavx512-16-128
-    container:
-      image: pytorch/almalinux-builder:cpu
-    timeout-minutes: 10
-    outputs:
-      code: ${{ steps.filter.outputs.code }}
-    steps:
-      - name: Install git
-        run: command -v git || dnf install -y git
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Find changes outside the documentation
-        id: filter
-        env:
-          EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [ "$EVENT" != pull_request ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          changed=$(git diff --name-only "$BASE...$HEAD")
-          printf '%s\n' "$changed"
-          docs='^(docs/|LICENSE$|\.github/ISSUE_TEMPLATE/|\.github/PULL_REQUEST_TEMPLATE\.md$)|\.md$'
-          if printf '%s\n' "$changed" | grep -qvE "$docs"; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
+    uses: ./.github/workflows/ci-paths.yaml
 
   gpu-test:
     needs: changes
-    if: ${{ !cancelled() && github.repository_owner == 'meta-pytorch' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && github.repository_owner == 'meta-pytorch' && needs.changes.outputs.run_gpu != 'false' }}
     name: GPU tests
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@415810dbc9fba1846c86594464a1afc36f361618
     permissions:
@@ -146,7 +117,7 @@ jobs:
 
   gpu-test-h100:
     needs: changes
-    if: ${{ !cancelled() && github.repository_owner == 'meta-pytorch' && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && github.repository_owner == 'meta-pytorch' && needs.changes.outputs.run_gpu != 'false' }}
     name: GPU tests (4x H100)
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@a1a8f075de6859c2130f960ed710871b5f99ac19
     permissions:
