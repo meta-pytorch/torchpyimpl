@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import nccl.core as nccl
@@ -39,7 +41,7 @@ from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from datetime import timedelta
 
     from torch._C._distributed_c10d import (
@@ -59,6 +61,19 @@ if TYPE_CHECKING:
 
 
 logger: logging.Logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _Batch:
+    streams: list[torch.cuda.Stream] = field(default_factory=list)
+    ops: list[str] = field(default_factory=list)
+    tensors: list[torch.Tensor] = field(default_factory=list)
+    reduce_ops: list[NcclReduceOp] = field(default_factory=list)
+    results: list[torch.Tensor] = field(default_factory=list)
+    epilogues: list[tuple[torch.cuda.Stream, Callable[[], None]]] = field(
+        default_factory=list
+    )
+    works: list[NCCLWork] = field(default_factory=list)
 
 
 def _raw(tensor: torch.Tensor) -> torch.Tensor:
@@ -105,6 +120,7 @@ class NCCLBackend(BackendBase):
             self._failure, self._describe, device.index, self._async_error
         )
         self._seq = 0
+        self._batch: _Batch | None = None
 
     def __repr__(self) -> str:
         return (
@@ -246,24 +262,163 @@ class NCCLBackend(BackendBase):
         result: list[torch.Tensor] | None = None,
         sync_host: bool = False,
         timeout: timedelta | None = None,
+        epilogue: Callable[[], None] | None = None,
     ) -> NCCLWork:
         self._failure.check()
+        reduce_ops = [reduce_op] if reduce_op is not None else []
+        epilogues = [epilogue] if epilogue is not None else []
+        if self._batch is not None:
+            return self._add_to_batch(
+                self._batch,
+                op,
+                async_op,
+                enqueue,
+                tensors,
+                reduce_ops,
+                result,
+                epilogues,
+            )
         if timeout is None or timeout.total_seconds() <= 0:
             timeout = self._options._timeout
-        self._seq += 1
-        seq = self._seq
+        seq = self._next_seq()
+        stream = self._op_stream(async_op)
+        with self._comm_lock, self._launching(op, seq, stream, reduce_ops):
+            with self._free_lock:
+                self._check_comm()
+                enqueue(stream.cuda_stream)
+            self._wait_ready(timeout)
+            for e in epilogues:
+                e()
+        return self._complete(
+            op, seq, stream, tensors, reduce_ops, result, sync_host, timeout
+        )
+
+    @property
+    def supports_coalescing(self) -> bool:
+        return True
+
+    def start_coalescing(self) -> None:
+        self._failure.check()
+        if self._batch is not None:
+            raise RuntimeError("pynccl: start_coalescing called twice")
+        nccl.group_start()
+        self._comm_lock.acquire()
+        self._free_lock.acquire()
+        self._batch = _Batch()
+
+    def end_coalescing(self) -> NCCLWork:
+        batch = self._batch
+        if batch is None:
+            raise RuntimeError("pynccl: end_coalescing without start_coalescing")
+        self._batch = None
+        seq = self._next_seq()
+        op = f"coalesced[{', '.join(batch.ops)}]"
+        stream = self._stream
+        timeout = self._options._timeout
+        try:
+            with self._launching(op, seq, stream, batch.reduce_ops):
+                self._end_group()
+                self._wait_ready(timeout)
+                for s, e in batch.epilogues:
+                    with torch.cuda.stream(s):
+                        e()
+                for s in batch.streams:
+                    stream.wait_stream(s)
+        except BaseException as e:
+            for pending in batch.works:
+                pending._failed(e)
+            raise
+        finally:
+            self._comm_lock.release()
+        work = self._complete(
+            op,
+            seq,
+            stream,
+            batch.tensors,
+            batch.reduce_ops,
+            batch.results,
+            False,
+            timeout,
+        )
+        for pending in batch.works:
+            pending._launched(work._recorded(), stream)
+        return work
+
+    def _add_to_batch(
+        self,
+        batch: _Batch,
+        op: str,
+        async_op: bool,
+        enqueue: Callable[[int], None],
+        tensors: Sequence[torch.Tensor],
+        reduce_ops: list[NcclReduceOp],
+        result: list[torch.Tensor] | None,
+        epilogues: list[Callable[[], None]],
+    ) -> NCCLWork:
         stream = self._op_stream(async_op)
         try:
-            with (
-                self._comm_lock,
-                torch.cuda.device(self._device),
-                torch.cuda.stream(stream),
-            ):
-                with self._free_lock:
-                    self._check_comm()
-                    enqueue(stream.cuda_stream)
-                if not self._blocking:
-                    wait_ready(self._comm, timeout, abort=False, lock=self._free_lock)
+            self._check_comm()
+            with torch.cuda.device(self._device), torch.cuda.stream(stream):
+                enqueue(stream.cuda_stream)
+        except BaseException as e:
+            self._batch = None
+            with contextlib.suppress(NCCLError):
+                self._end_group()
+            self._comm_lock.release()
+            with self._free_lock:
+                for r in (*batch.reduce_ops, *reduce_ops):
+                    r.close()
+            msg = f"pynccl {op} failed in a coalescing batch: {e}"
+            self._failure.fail(ErrorType.COMM_ERROR, msg)
+            error = dist.DistBackendError(msg) if isinstance(e, NCCLError) else e
+            for pending in batch.works:
+                pending._failed(error)
+            if error is e:
+                raise
+            raise error from e
+        if stream not in batch.streams:
+            batch.streams.append(stream)
+        batch.ops.append(op)
+        batch.tensors += tensors
+        batch.reduce_ops += reduce_ops
+        batch.results += result or []
+        batch.epilogues += [(stream, e) for e in epilogues]
+        work = NCCLWork(
+            self._device,
+            stream,
+            None,
+            result or [],
+            self._failure.check,
+            stream_ordered=not async_op,
+        )
+        batch.works.append(work)
+        return work
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _end_group(self) -> None:
+        try:
+            nccl.group_end()
+        finally:
+            self._free_lock.release()
+
+    def _wait_ready(self, timeout: timedelta) -> None:
+        if not self._blocking:
+            wait_ready(self._comm, timeout, abort=False, lock=self._free_lock)
+
+    @contextlib.contextmanager
+    def _launching(
+        self,
+        op: str,
+        seq: int,
+        stream: torch.cuda.Stream,
+        reduce_ops: list[NcclReduceOp],
+    ) -> Iterator[None]:
+        try:
+            with torch.cuda.device(self._device), torch.cuda.stream(stream):
+                yield
         except NCCLError as e:
             msg = f"{self._describe(op, seq)} failed: {e}"
             if e.status not in (Result.InvalidArgument, Result.InvalidUsage):
@@ -275,24 +430,41 @@ class NCCLBackend(BackendBase):
             self._failure.fail(ErrorType.COMM_ERROR, str(e))
             raise
         finally:
-            if reduce_op is not None:
+            if reduce_ops:
                 with self._free_lock:
-                    reduce_op.close()
+                    for r in reduce_ops:
+                        r.close()
+
+    def _complete(
+        self,
+        op: str,
+        seq: int,
+        stream: torch.cuda.Stream,
+        tensors: Sequence[torch.Tensor],
+        reduce_ops: list[NcclReduceOp],
+        result: list[torch.Tensor] | None,
+        sync_host: bool,
+        timeout: timedelta,
+    ) -> NCCLWork:
         if stream is self._stream:
             for t in tensors:
                 t.record_stream(stream)
-            if reduce_op is not None and reduce_op.scalar is not None:
-                reduce_op.scalar.record_stream(stream)
-        work = NCCLWork(
+            for r in reduce_ops:
+                if r.scalar is not None:
+                    r.scalar.record_stream(stream)
+        with torch.cuda.device(self._device), torch.cuda.stream(stream):
+            event = torch.cuda.Event()
+            event.record(stream)
+        if not stream.is_capturing():
+            self._watch.add(event, stream.cuda_stream, timeout, op, seq)
+        return NCCLWork(
             self._device,
             stream,
+            event,
             result if result is not None else [],
             self._failure.check,
             sync_host=sync_host,
         )
-        if not stream.is_capturing():
-            self._watch.add(work._event, stream.cuda_stream, timeout, op, seq)
-        return work
 
     def _describe(self, op: str, seq: int) -> str:
         return (
@@ -350,17 +522,22 @@ class NCCLBackend(BackendBase):
         inp = self._single(input_tensors, "allgather")
         outputs = self._per_rank_list(output_tensors, inp, "allgather", any_device=True)
         local = [o for o in outputs if o.device == self._device]
+        epilogue = None
         if all(o.numel() == inp.numel() for o in outputs):
+            flat: list[torch.Tensor] = []
 
             def enqueue(s: int) -> None:
-                flat = torch.empty(
+                buf = torch.empty(
                     self.size(),
                     _raw(inp).numel(),
                     dtype=_raw(inp).dtype,
                     device=self._device,
                 )
-                self._comm.allgather(_raw(inp), flat, stream=s)
-                for out, chunk in zip(outputs, flat):
+                self._comm.allgather(_raw(inp), buf, stream=s)
+                flat.append(buf)
+
+            def epilogue() -> None:
+                for out, chunk in zip(outputs, flat.pop()):
                     _raw(out).copy_(chunk)
         elif len(local) < len(outputs):
             raise ValueError(
@@ -383,6 +560,7 @@ class NCCLBackend(BackendBase):
             (inp, *local),
             result=outputs,
             timeout=opts.timeout,
+            epilogue=epilogue,
         )
 
     def reduce_scatter_single(
@@ -422,11 +600,15 @@ class NCCLBackend(BackendBase):
             raise ValueError("pynccl reduce_scatter expects one input tensor list")
         inputs = self._per_rank_list(input_tensors, out, "reduce_scatter")
         op = self._reduce_op(opts.reduceOp, out)
+        epilogue = None
         if all(t.numel() == out.numel() for t in inputs):
+            flat: list[torch.Tensor] = []
 
             def enqueue(s: int) -> None:
-                flat = torch.cat([_raw(t) for t in inputs])
-                self._reduce_scatter(flat, _raw(out), op.op, s)
+                flat.append(torch.cat([_raw(t) for t in inputs]))
+                self._reduce_scatter(flat[0], _raw(out), op.op, s)
+
+            epilogue = flat.clear
         else:
 
             def enqueue(s: int) -> None:
@@ -445,6 +627,7 @@ class NCCLBackend(BackendBase):
             reduce_op=op,
             result=[out],
             timeout=opts.timeout,
+            epilogue=epilogue,
         )
 
     def _check_sharded(self, full: torch.Tensor, shard: torch.Tensor, op: str) -> None:
