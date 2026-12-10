@@ -1,0 +1,51 @@
+name: CI paths
+
+on:
+  workflow_call:
+    outputs:
+      run_ci:
+        value: ${{ jobs.changes.outputs.run_ci }}
+      run_gpu:
+        value: ${{ jobs.changes.outputs.run_gpu }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Compare changed files
+    runs-on: mt-l-x86iavx512-16-128
+    container:
+      image: pytorch/almalinux-builder:cpu
+    timeout-minutes: 10
+    outputs:
+      run_ci: ${{ steps.filter.outputs.run_ci }}
+      run_gpu: ${{ steps.filter.outputs.run_gpu }}
+    steps:
+      - name: Install git
+        run: command -v git || dnf install -y git
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check which jobs to run
+        id: filter
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          changed=$(git diff --name-only "$BASE...$HEAD")
+          printf '%s\n' "$changed"
+          if printf '%s\n' "$changed" | grep -qvxF '.github/CODEOWNERS'; then
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_ci=false" >> "$GITHUB_OUTPUT"
+          fi
+          skip_gpu='^(docs/|LICENSE$|\.github/CODEOWNERS$|\.github/ISSUE_TEMPLATE/|\.github/PULL_REQUEST_TEMPLATE\.md$)|\.md$'
+          if printf '%s\n' "$changed" | grep -qvE "$skip_gpu"; then
+            echo "run_gpu=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_gpu=false" >> "$GITHUB_OUTPUT"
+          fi
