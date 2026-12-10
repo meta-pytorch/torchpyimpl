@@ -23,8 +23,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker, store_path
 from cuda.bindings import driver, runtime
+from tests.distributed._dist_worker import dist_worker, store_path
 
 import torchpyimpl.distributed.symmetric_memory as symm
 from torchpyimpl.distributed.symmetric_memory import _stream_order

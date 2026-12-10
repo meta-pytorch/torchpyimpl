@@ -14,7 +14,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from _dist_worker import dist_worker, store_path
+
+from tests.distributed._dist_worker import dist_worker, store_path
 
 from torchpyimpl.distributed.symmetric_memory._comm import (
     _synthetic_group_id,
