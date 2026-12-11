@@ -39,6 +39,31 @@ _PREMUL_DTYPES: dict[torch.dtype, nccl.NcclDataType] = {
 }
 _SAME_WIDTH_INT = {2: torch.int16, 4: torch.int32, 8: torch.int64}
 
+_SUPPORTED_DTYPES = frozenset(
+    {
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.int8,
+        torch.uint8,
+        torch.int32,
+        torch.uint32,
+        torch.int64,
+        torch.uint64,
+        torch.bool,
+        torch.complex32,
+        torch.complex64,
+        torch.complex128,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2fnuz,
+        torch.float8_e8m0fnu,
+        torch.float4_e2m1fn_x2,
+    }
+)
+
 _DENSE_FORMATS = (
     torch.contiguous_format,
     torch.channels_last,
@@ -62,6 +87,8 @@ def check_tensor(tensor: torch.Tensor, device: torch.device) -> None:
         raise ValueError(f"pynccl expects dense tensors, got {tensor.layout}")
     if not any(tensor.is_contiguous(memory_format=f) for f in _DENSE_FORMATS):
         raise ValueError("pynccl: Tensors must be contiguous")
+    if tensor.dtype not in _SUPPORTED_DTYPES:
+        raise RuntimeError(f"Unsupported tensor data type for NCCL: {tensor.dtype}")
 
 
 def _is_byte_float8(dtype: torch.dtype) -> bool:
@@ -102,7 +129,7 @@ def to_nccl_reduce_op(
             f"Unsupported {kind} type for NCCL reduction: {tensor.dtype}"
         )
     if tensor.is_complex() and op not in _COMPLEX_OPS:
-        raise ValueError(f"pynccl does not support {op} on complex tensors")
+        raise RuntimeError(f"pynccl does not support {op} on complex tensors")
     if tensor.dtype == torch.bool:
         if op == dist.ReduceOp.SUM:
             return NcclReduceOp(nccl.MAX)
@@ -122,7 +149,7 @@ def _pre_mul_sum(
 ) -> NcclReduceOp:
     datatype = _PREMUL_DTYPES.get(tensor.dtype)
     if datatype is None:
-        raise TypeError(
+        raise RuntimeError(
             "PreMulSum data type must be half, float, bfloat16 or double, got "
             f"{tensor.dtype}"
         )
