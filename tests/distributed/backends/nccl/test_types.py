@@ -110,7 +110,7 @@ def test_float8_reductions() -> None:
 @pytest.mark.parametrize("op", ["MIN", "MAX", "PRODUCT"])
 def test_complex_rejects_non_linear_ops(op: str) -> None:
     t = torch.zeros(1, dtype=torch.complex64)
-    with pytest.raises(ValueError, match="complex"):
+    with pytest.raises(RuntimeError, match="complex"):
         _translate(dist.ReduceOp(getattr(dist.ReduceOp, op)), t)
     assert _translate(dist.ReduceOp(dist.ReduceOp.SUM), t).op == nccl.SUM
 
@@ -157,7 +157,7 @@ def test_pre_mul_sum_tensor_factor() -> None:
 
 
 def test_pre_mul_sum_rejects_integer() -> None:
-    with pytest.raises(TypeError, match="PreMulSum data type"):
+    with pytest.raises(RuntimeError, match="PreMulSum data type"):
         _translate(
             dist._make_nccl_premul_sum(2.0),
             torch.zeros(1, dtype=torch.int32),
@@ -179,6 +179,11 @@ def test_check_tensor() -> None:
         check_tensor(torch.zeros(4), device)
     with pytest.raises(ValueError, match="dense tensors"):
         check_tensor(torch.zeros(4, 4, device=device).to_sparse(), device)
+    for dtype in (torch.uint32, torch.uint64, torch.float8_e8m0fnu):
+        check_tensor(torch.zeros(4, device=device).to(dtype), device)
+    for dtype in (torch.int16, torch.uint16):
+        with pytest.raises(RuntimeError, match="Unsupported tensor data type for NCCL"):
+            check_tensor(torch.zeros(4, dtype=dtype, device=device), device)
     if torch.cuda.device_count() > 1:
         with pytest.raises(ValueError, match="Expected tensor on cuda:0"):
             check_tensor(torch.zeros(4, device="cuda:1"), device)
