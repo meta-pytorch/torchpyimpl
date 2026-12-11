@@ -66,6 +66,26 @@ if TYPE_CHECKING:
 logger: logging.Logger = logging.getLogger(__name__)
 
 
+@contextlib.contextmanager
+def _on_stream(device: int, stream: torch.cuda.Stream) -> Iterator[None]:
+    prev_device = torch.cuda.current_device()
+    if prev_device != device:
+        torch.cuda.set_device(device)
+    try:
+        prev_stream = torch.cuda.current_stream(device)
+        switch = prev_stream != stream
+        if switch:
+            torch.cuda.set_stream(stream)
+        try:
+            yield
+        finally:
+            if switch:
+                torch.cuda.set_stream(prev_stream)
+    finally:
+        if prev_device != device:
+            torch.cuda.set_device(prev_device)
+
+
 @dataclass
 class _Batch:
     streams: list[torch.cuda.Stream] = field(default_factory=list)
@@ -271,7 +291,7 @@ class NCCLBackend(BackendBase):
         return list(tensors)
 
     def _op_stream(self, async_op: bool) -> torch.cuda.Stream:
-        current = torch.cuda.current_stream(self._device)
+        current = torch.cuda.current_stream(self._device.index)
         if not async_op:
             return current
         self._stream.wait_stream(current)
@@ -346,7 +366,7 @@ class NCCLBackend(BackendBase):
                 self._end_group()
                 self._wait_ready(timeout)
                 for s, e in batch.epilogues:
-                    with torch.cuda.stream(s):
+                    with _on_stream(self._device.index, s):
                         e()
                 for s in batch.streams:
                     stream.wait_stream(s)
@@ -384,7 +404,7 @@ class NCCLBackend(BackendBase):
         stream = self._op_stream(async_op)
         try:
             self._check_comm()
-            with torch.cuda.device(self._device), torch.cuda.stream(stream):
+            with _on_stream(self._device.index, stream):
                 enqueue(stream.cuda_stream)
         except BaseException as e:
             self._batch = None
@@ -450,7 +470,7 @@ class NCCLBackend(BackendBase):
         reduce_ops: list[NcclReduceOp],
     ) -> Iterator[None]:
         try:
-            with torch.cuda.device(self._device), torch.cuda.stream(stream):
+            with _on_stream(self._device.index, stream):
                 yield
         except NCCLError as e:
             msg = f"{self._describe(op, seq)} failed: {e}"
@@ -485,9 +505,8 @@ class NCCLBackend(BackendBase):
             for r in reduce_ops:
                 if r.scalar is not None:
                     r.scalar.record_stream(stream)
-        with torch.cuda.device(self._device), torch.cuda.stream(stream):
-            event = torch.cuda.Event()
-            event.record(stream)
+        event = torch.cuda.Event()
+        event.record(stream)
         if not stream.is_capturing():
             self._watch.add(event, stream.cuda_stream, timeout, op, seq)
         return NCCLWork(
