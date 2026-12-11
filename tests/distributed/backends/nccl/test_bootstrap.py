@@ -141,6 +141,58 @@ def test_wait_ready_times_out() -> None:
     assert comm.aborted
 
 
+def test_wait_ready_leaves_the_abort_to_the_caller() -> None:
+    comm = _FakeComm([Result.RemoteError])
+    with pytest.raises(dist.DistBackendError, match="remote peer went away"):
+        # pyrefly: ignore [bad-argument-type]
+        wait_ready(comm, timedelta(seconds=5), abort=False)
+    assert not comm.aborted
+
+
+class _CountingLock:
+    def __init__(self) -> None:
+        self.depth = 0
+        self.entries = 0
+
+    def __enter__(self) -> None:
+        self.depth += 1
+        self.entries += 1
+
+    def __exit__(self, *exc: object) -> None:
+        self.depth -= 1
+
+
+def test_wait_ready_takes_the_lock_for_each_poll() -> None:
+    lock = _CountingLock()
+    comm = _FakeComm([Result.InProgress, Result.InProgress, Result.Success])
+    poll = comm.get_async_error
+    depths: list[int] = []
+
+    def get_async_error() -> Any:
+        depths.append(lock.depth)
+        return poll()
+
+    comm.get_async_error = get_async_error  # type: ignore[method-assign]
+    # pyrefly: ignore [bad-argument-type]
+    wait_ready(comm, timedelta(seconds=5), abort=False, lock=lock)
+    assert depths == [1, 1, 1] and lock.entries == 3 and lock.depth == 0
+
+
+def test_wait_ready_raises_after_an_abort_between_polls() -> None:
+    comm = _FakeComm([Result.InProgress])
+    poll = comm.get_async_error
+
+    def get_async_error() -> Any:
+        state = poll()
+        comm.is_valid = False
+        return state
+
+    comm.get_async_error = get_async_error  # type: ignore[method-assign]
+    with pytest.raises(dist.DistBackendError, match="aborted or destroyed"):
+        # pyrefly: ignore [bad-argument-type]
+        wait_ready(comm, timedelta(seconds=5), abort=False, lock=_CountingLock())
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     ("state", "failed", "calls"),

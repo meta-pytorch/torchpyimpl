@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from typing import TYPE_CHECKING
 
 import nccl.core as nccl
 import torch
 import torch.distributed as dist
-from nccl.bindings.nccl import NCCLError
+from nccl.bindings.nccl import NCCLError, Result
+from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends._compat import BackendBase
 from torchpyimpl.distributed.backends.nccl._bootstrap import (
@@ -31,19 +34,43 @@ from torchpyimpl.distributed.backends.nccl._types import (
     single_tensor,
     to_nccl_reduce_op,
 )
+from torchpyimpl.distributed.backends.nccl._watchdog import Failure, OpWatch
 from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from datetime import timedelta
 
     from torch._C._distributed_c10d import (
         _DistributedBackendOptions,
+        AllgatherOptions,
         AllreduceOptions,
+        AllToAllOptions,
         BarrierOptions,
+        BroadcastOptions,
+        GatherOptions,
+        ReduceOptions,
+        ReduceScatterOptions,
+        ScatterOptions,
     )
 
     from torchpyimpl.distributed.backends.nccl._types import NcclReduceOp
+
+
+logger: logging.Logger = logging.getLogger(__name__)
+
+
+def _raw(tensor: torch.Tensor) -> torch.Tensor:
+    view = nccl_view(tensor)
+    return view.as_strided((view.numel(),), (1,))
+
+
+def _rows(tensor: torch.Tensor) -> torch.Tensor:
+    view = nccl_view(tensor)
+    rows = tensor.size(0) if tensor.dim() else 1
+    per_row = view.numel() // rows if rows else 0
+    return view.as_strided((rows, per_row), (per_row, 1))
 
 
 class NCCLBackend(BackendBase):
@@ -65,12 +92,19 @@ class NCCLBackend(BackendBase):
                 store, rank, size, device, options.config, options._timeout
             )
         self._comm = comm
+        self._comm_lock = threading.RLock()
+        self._free_lock = threading.RLock()
         blocking = None if options.config is None else options.config.blocking
         self._blocking = blocking is None or bool(blocking)
         self._stream = torch.cuda.Stream(
             device=device, priority=-1 if options.is_high_priority_stream else 0
         )
         self._barrier_buf = torch.zeros(1, device=device)
+        self._failure = Failure(self._abort_comm, self._try_abort_comm)
+        self._watch = OpWatch(
+            self._failure, self._describe, device.index, self._async_error
+        )
+        self._seq = 0
 
     def __repr__(self) -> str:
         return (
@@ -98,17 +132,101 @@ class NCCLBackend(BackendBase):
         return self._comm.ptr
 
     def shutdown(self) -> None:
-        destroy_communicator(self._comm, self._device, self._options._timeout)
+        failed = self._failure.kind != ErrorType.SUCCESS
+        try:
+            with self._comm_lock, self._free_lock:
+                destroy_communicator(
+                    self._comm, self._device, self._options._timeout, failed=failed
+                )
+        finally:
+            self._watch.close()
 
     def abort(self) -> None:
-        if self._comm.is_valid:
-            with torch.cuda.device(self._device):
-                self._comm.abort()
+        self._failure.mark(
+            ErrorType.COMM_ERROR, f"pynccl: the communicator of {self} was aborted"
+        )
+        self._abort_comm()
+
+    def _abort_comm(self) -> None:
+        with self._free_lock:
+            if self._comm.is_valid:
+                with torch.cuda.device(self._device):
+                    self._comm.abort()
+
+    def _try_abort_comm(self) -> None:
+        if not self._free_lock.acquire(blocking=False):
+            logger.error(
+                "pynccl: an NCCL call on %s is in progress; the process stops "
+                "without an abort",
+                self,
+            )
+            return
+        try:
+            self._abort_comm()
+        finally:
+            self._free_lock.release()
+
+    def _check_comm(self) -> None:
+        if not self._comm.is_valid:
+            self._failure.check()
+            raise dist.DistBackendError(
+                f"pynccl: the communicator of {self} is shut down"
+            )
+
+    def _reduce_op(
+        self, reduce_op: dist.ReduceOp | dist.ReduceOp.RedOpType, tensor: torch.Tensor
+    ) -> NcclReduceOp:
+        with self._free_lock:
+            self._check_comm()
+            return to_nccl_reduce_op(self._comm, reduce_op, tensor)
+
+    def _async_error(self) -> tuple[ErrorType, str] | None:
+        if not self._comm_lock.acquire(blocking=False):
+            return None
+        try:
+            with self._free_lock:
+                if not self._comm.is_valid:
+                    return None
+                state = self._comm.get_async_error()
+                if state in (Result.Success, Result.InProgress):
+                    return None
+                reason = self._comm.get_last_error()
+        finally:
+            self._comm_lock.release()
+        kind = (
+            ErrorType.REMOTE_ERROR
+            if state == Result.RemoteError
+            else ErrorType.COMM_ERROR
+        )
+        return kind, f"pynccl: NCCL reported {state} on {self}: {reason}"
+
+    def get_error(self) -> ErrorType:
+        return self._failure.kind
+
+    def set_timeout(self, timeout: timedelta) -> None:
+        self._options._timeout = timeout
 
     def _single(self, tensors: Sequence[torch.Tensor], op: str) -> torch.Tensor:
         tensor = single_tensor(tensors, op)
         check_tensor(tensor, self._device)
         return tensor
+
+    def _peer_tensors(
+        self, tensors: Sequence[torch.Tensor], like: torch.Tensor, op: str
+    ) -> list[torch.Tensor]:
+        if len(tensors) != self.size():
+            raise ValueError(
+                f"pynccl {op} expects {self.size()} tensors, one per rank, got "
+                f"{len(tensors)}"
+            )
+        for t in tensors:
+            check_tensor(t, self._device)
+            if t.dtype != like.dtype or t.numel() != like.numel():
+                raise ValueError(
+                    f"pynccl {op}: every tensor must match the {like.dtype} input "
+                    f"of {like.numel()} elements, got {t.dtype} with {t.numel()}"
+                )
+        return list(tensors)
 
     def _op_stream(self, async_op: bool) -> torch.cuda.Stream:
         current = torch.cuda.current_stream(self._device)
@@ -127,28 +245,59 @@ class NCCLBackend(BackendBase):
         reduce_op: NcclReduceOp | None = None,
         result: list[torch.Tensor] | None = None,
         sync_host: bool = False,
+        timeout: timedelta | None = None,
     ) -> NCCLWork:
+        self._failure.check()
+        if timeout is None or timeout.total_seconds() <= 0:
+            timeout = self._options._timeout
+        self._seq += 1
+        seq = self._seq
         stream = self._op_stream(async_op)
         try:
-            with torch.cuda.device(self._device), torch.cuda.stream(stream):
-                enqueue(stream.cuda_stream)
+            with (
+                self._comm_lock,
+                torch.cuda.device(self._device),
+                torch.cuda.stream(stream),
+            ):
+                with self._free_lock:
+                    self._check_comm()
+                    enqueue(stream.cuda_stream)
                 if not self._blocking:
-                    wait_ready(self._comm, self._options._timeout)
+                    wait_ready(self._comm, timeout, abort=False, lock=self._free_lock)
         except NCCLError as e:
-            raise dist.DistBackendError(f"pynccl {op} failed: {e}") from e
+            msg = f"{self._describe(op, seq)} failed: {e}"
+            if e.status not in (Result.InvalidArgument, Result.InvalidUsage):
+                remote = e.status == Result.RemoteError
+                kind = ErrorType.REMOTE_ERROR if remote else ErrorType.COMM_ERROR
+                self._failure.fail(kind, msg)
+            raise dist.DistBackendError(msg) from e
+        except dist.DistBackendError as e:
+            self._failure.fail(ErrorType.COMM_ERROR, str(e))
+            raise
         finally:
             if reduce_op is not None:
-                reduce_op.close()
+                with self._free_lock:
+                    reduce_op.close()
         if stream is self._stream:
             for t in tensors:
                 t.record_stream(stream)
             if reduce_op is not None and reduce_op.scalar is not None:
                 reduce_op.scalar.record_stream(stream)
-        return NCCLWork(
+        work = NCCLWork(
             self._device,
             stream,
             result if result is not None else [],
+            self._failure.check,
             sync_host=sync_host,
+        )
+        if not stream.is_capturing():
+            self._watch.add(work._event, stream.cuda_stream, timeout, op, seq)
+        return work
+
+    def _describe(self, op: str, seq: int) -> str:
+        return (
+            f"pynccl {op} #{seq} on rank {self.rank()} of group "
+            f"{self._options.group_name!r}"
         )
 
     def allreduce(
@@ -156,7 +305,7 @@ class NCCLBackend(BackendBase):
     ) -> NCCLWork:
         tensor = self._single(tensors, "allreduce")
         buf = nccl_view(tensor)
-        op = to_nccl_reduce_op(self._comm, opts.reduceOp, tensor)
+        op = self._reduce_op(opts.reduceOp, tensor)
         return self._launch(
             "allreduce",
             opts.asyncOp,
@@ -164,6 +313,7 @@ class NCCLBackend(BackendBase):
             (tensor,),
             reduce_op=op,
             result=[tensor],
+            timeout=opts.timeout,
         )
 
     def barrier(self, opts: BarrierOptions) -> NCCLWork:
@@ -174,7 +324,435 @@ class NCCLBackend(BackendBase):
             lambda s: self._comm.allreduce(buf, buf, nccl.SUM, stream=s),
             (buf,),
             sync_host=True,
+            timeout=opts.timeout,
         )
+
+    def all_gather_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: AllgatherOptions
+    ) -> NCCLWork:
+        self._check_sharded(output, input, "all_gather_single")
+        send, recv = nccl_view(input), nccl_view(output)
+        return self._launch(
+            "all_gather_single",
+            opts.asyncOp,
+            lambda s: self._comm.allgather(send, recv, stream=s),
+            (input, output),
+            result=[output],
+            timeout=opts.timeout,
+        )
+
+    def allgather(
+        self,
+        output_tensors: Sequence[Sequence[torch.Tensor]],
+        input_tensors: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> NCCLWork:
+        inp = self._single(input_tensors, "allgather")
+        outputs = self._per_rank_list(output_tensors, inp, "allgather", any_device=True)
+        local = [o for o in outputs if o.device == self._device]
+        if all(o.numel() == inp.numel() for o in outputs):
+
+            def enqueue(s: int) -> None:
+                flat = torch.empty(
+                    self.size(),
+                    _raw(inp).numel(),
+                    dtype=_raw(inp).dtype,
+                    device=self._device,
+                )
+                self._comm.allgather(_raw(inp), flat, stream=s)
+                for out, chunk in zip(outputs, flat):
+                    _raw(out).copy_(chunk)
+        elif len(local) < len(outputs):
+            raise ValueError(
+                f"pynccl allgather: uneven outputs must all be on {self._device}"
+            )
+        else:
+
+            def enqueue(s: int) -> None:
+                with nccl.group():
+                    for root, out in enumerate(outputs):
+                        send = inp if root == self.rank() else out
+                        self._comm.broadcast(
+                            nccl_view(send), nccl_view(out), root, stream=s
+                        )
+
+        return self._launch(
+            "allgather",
+            opts.asyncOp,
+            enqueue,
+            (inp, *local),
+            result=outputs,
+            timeout=opts.timeout,
+        )
+
+    def reduce_scatter_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: ReduceScatterOptions
+    ) -> NCCLWork:
+        self._check_sharded(input, output, "reduce_scatter_single")
+        send, recv = nccl_view(input), nccl_view(output)
+        op = self._reduce_op(opts.reduceOp, output)
+        return self._launch(
+            "reduce_scatter_single",
+            opts.asyncOp,
+            lambda s: self._reduce_scatter(send, recv, op.op, s),
+            (input, output),
+            reduce_op=op,
+            result=[output],
+            timeout=opts.timeout,
+        )
+
+    def _reduce_scatter(
+        self,
+        send: torch.Tensor,
+        recv: torch.Tensor,
+        op: nccl.NcclRedOp | nccl.CustomRedOp,
+        stream: int,
+    ) -> None:
+        if recv.numel():
+            self._comm.reduce_scatter(send, recv, op, stream=stream)
+
+    def reduce_scatter(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[Sequence[torch.Tensor]],
+        opts: ReduceScatterOptions,
+    ) -> NCCLWork:
+        out = self._single(output_tensors, "reduce_scatter")
+        if len(input_tensors) != 1:
+            raise ValueError("pynccl reduce_scatter expects one input tensor list")
+        inputs = self._per_rank_list(input_tensors, out, "reduce_scatter")
+        op = self._reduce_op(opts.reduceOp, out)
+        if all(t.numel() == out.numel() for t in inputs):
+
+            def enqueue(s: int) -> None:
+                flat = torch.cat([_raw(t) for t in inputs])
+                self._reduce_scatter(flat, _raw(out), op.op, s)
+        else:
+
+            def enqueue(s: int) -> None:
+                with nccl.group():
+                    for root, t in enumerate(inputs):
+                        recv = out if root == self.rank() else t
+                        self._comm.reduce(
+                            nccl_view(t), nccl_view(recv), op.op, root=root, stream=s
+                        )
+
+        return self._launch(
+            "reduce_scatter",
+            opts.asyncOp,
+            enqueue,
+            (out, *inputs),
+            reduce_op=op,
+            result=[out],
+            timeout=opts.timeout,
+        )
+
+    def _check_sharded(self, full: torch.Tensor, shard: torch.Tensor, op: str) -> None:
+        check_tensor(full, self._device)
+        check_tensor(shard, self._device)
+        if op.startswith("all_gather"):
+            same_type = "output tensor must have the same type as input tensor"
+            same_size = (
+                "output tensor size must be equal to world_size times input tensor size"
+            )
+        else:
+            same_type = "input tensor must be the same type as the output tensor"
+            same_size = (
+                "input tensor must be the same size as output size times world size"
+            )
+        if full.dtype != shard.dtype:
+            raise TypeError(
+                f"pynccl {op}: {same_type}, got {full.dtype} and {shard.dtype}"
+            )
+        if full.numel() != self.size() * shard.numel():
+            raise ValueError(
+                f"pynccl {op}: {same_size}, got {full.numel()} and {shard.numel()} "
+                "elements"
+            )
+
+    def _per_rank_list(
+        self,
+        lists: Sequence[Sequence[torch.Tensor]],
+        own: torch.Tensor,
+        op: str,
+        *,
+        any_device: bool = False,
+    ) -> list[torch.Tensor]:
+        if len(lists) != 1 or len(lists[0]) != self.size():
+            raise ValueError(f"pynccl {op} expects one list of {self.size()} tensors")
+        tensors = list(lists[0])
+        for t in tensors:
+            check_tensor(t, t.device if any_device and t.is_cuda else self._device)
+            if t.dtype != own.dtype:
+                raise ValueError(f"pynccl {op}: every tensor must be {own.dtype}")
+        if tensors[self.rank()].numel() != own.numel():
+            raise ValueError(
+                f"pynccl {op}: this rank's entry must have {own.numel()} elements"
+            )
+        return tensors
+
+    def broadcast(
+        self, tensors: Sequence[torch.Tensor], opts: BroadcastOptions
+    ) -> NCCLWork:
+        tensor = self._single(tensors, "broadcast")
+        buf, root = nccl_view(tensor), opts.rootRank
+        return self._launch(
+            "broadcast",
+            opts.asyncOp,
+            lambda s: self._comm.broadcast(buf, buf, root, stream=s),
+            (tensor,),
+            result=[tensor],
+            timeout=opts.timeout,
+        )
+
+    def reduce(self, tensors: Sequence[torch.Tensor], opts: ReduceOptions) -> NCCLWork:
+        tensor = self._single(tensors, "reduce")
+        buf, root = nccl_view(tensor), opts.rootRank
+        op = self._reduce_op(opts.reduceOp, tensor)
+        return self._launch(
+            "reduce",
+            opts.asyncOp,
+            lambda s: self._comm.reduce(buf, buf, op.op, root=root, stream=s),
+            (tensor,),
+            reduce_op=op,
+            result=[tensor],
+            timeout=opts.timeout,
+        )
+
+    def gather(
+        self,
+        output_tensors: Sequence[Sequence[torch.Tensor]],
+        input_tensors: Sequence[torch.Tensor],
+        opts: GatherOptions,
+    ) -> NCCLWork:
+        inp = self._single(input_tensors, "gather")
+        root = opts.rootRank
+        outputs = self._root_tensors(output_tensors, inp, root, "gather")
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                if self.rank() != root:
+                    self._comm.send(nccl_view(inp), root, stream=s)
+                    return
+                for peer, out in enumerate(outputs):
+                    if peer == root:
+                        self._comm.send(nccl_view(inp), root, stream=s)
+                    self._comm.recv(nccl_view(out), peer, stream=s)
+
+        return self._launch(
+            "gather",
+            opts.asyncOp,
+            enqueue,
+            (inp, *outputs),
+            result=outputs,
+            timeout=opts.timeout,
+        )
+
+    def gather_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: GatherOptions
+    ) -> NCCLWork:
+        check_tensor(input, self._device)
+        root = opts.rootRank
+        is_root = self.rank() == root
+        if is_root:
+            check_tensor(output, self._device)
+            if (
+                output.dtype != input.dtype
+                or output.numel() != self.size() * input.numel()
+            ):
+                raise ValueError(
+                    "pynccl gather_single: output must have the input's dtype and "
+                    "world_size times its elements"
+                )
+        send = nccl_view(input)
+        recv = nccl_view(output) if is_root else None
+        return self._launch(
+            "gather_single",
+            opts.asyncOp,
+            lambda s: self._comm.gather(send, recv, root=root, stream=s),
+            (input, output) if is_root else (input,),
+            result=[output],
+            timeout=opts.timeout,
+        )
+
+    def scatter(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[Sequence[torch.Tensor]],
+        opts: ScatterOptions,
+    ) -> NCCLWork:
+        out = self._single(output_tensors, "scatter")
+        root = opts.rootRank
+        inputs = self._root_tensors(input_tensors, out, root, "scatter")
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                if self.rank() != root:
+                    self._comm.recv(nccl_view(out), root, stream=s)
+                    return
+                for peer, t in enumerate(inputs):
+                    self._comm.send(nccl_view(t), peer, stream=s)
+                    if peer == root:
+                        self._comm.recv(nccl_view(out), root, stream=s)
+
+        return self._launch(
+            "scatter",
+            opts.asyncOp,
+            enqueue,
+            (out, *inputs),
+            result=[out],
+            timeout=opts.timeout,
+        )
+
+    def _root_tensors(
+        self,
+        lists: Sequence[Sequence[torch.Tensor]],
+        like: torch.Tensor,
+        root: int,
+        op: str,
+    ) -> list[torch.Tensor]:
+        if self.rank() != root:
+            if any(lists):
+                raise ValueError(f"pynccl {op}: only the root rank takes a tensor list")
+            return []
+        if len(lists) != 1:
+            raise ValueError(f"pynccl {op} expects one tensor list on the root rank")
+        return self._peer_tensors(lists[0], like, op)
+
+    def send(self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int) -> NCCLWork:
+        tensor = self._single(tensors, "send")
+        buf = nccl_view(tensor)
+        return self._launch(
+            "send", True, lambda s: self._comm.send(buf, dstRank, stream=s), (tensor,)
+        )
+
+    def recv(self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int) -> NCCLWork:
+        tensor = self._single(tensors, "recv")
+        buf = nccl_view(tensor)
+        return self._launch(
+            "recv",
+            True,
+            lambda s: self._comm.recv(buf, srcRank, stream=s),
+            (tensor,),
+            result=[tensor],
+        )
+
+    def alltoall(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[torch.Tensor],
+        opts: AllToAllOptions,
+    ) -> NCCLWork:
+        if len(input_tensors) != self.size() or len(output_tensors) != self.size():
+            raise ValueError(
+                f"pynccl alltoall expects {self.size()} inputs and outputs"
+            )
+        for t in (*input_tensors, *output_tensors):
+            check_tensor(t, self._device)
+            if t.dtype != input_tensors[0].dtype:
+                raise ValueError("pynccl alltoall: all tensors must share a dtype")
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                for peer, (out, inp) in enumerate(zip(output_tensors, input_tensors)):
+                    self._comm.send(nccl_view(inp), peer, stream=s)
+                    self._comm.recv(nccl_view(out), peer, stream=s)
+
+        return self._launch(
+            "alltoall",
+            opts.asyncOp,
+            enqueue,
+            (*input_tensors, *output_tensors),
+            result=list(output_tensors),
+            timeout=opts.timeout,
+        )
+
+    def all_to_all_single(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: Sequence[int],
+        input_split_sizes: Sequence[int],
+        opts: AllToAllOptions,
+    ) -> NCCLWork:
+        check_tensor(input, self._device)
+        check_tensor(output, self._device)
+        if input.dtype != output.dtype:
+            raise ValueError("pynccl all_to_all_single: input and output dtypes differ")
+        if not output_split_sizes and not input_split_sizes:
+            enqueue = self._even_all_to_all(output, input)
+        else:
+            enqueue = self._uneven_all_to_all(
+                output, input, output_split_sizes, input_split_sizes
+            )
+        return self._launch(
+            "all_to_all_single",
+            opts.asyncOp,
+            enqueue,
+            (input, output),
+            result=[output],
+            timeout=opts.timeout,
+        )
+
+    def _even_all_to_all(
+        self, output: torch.Tensor, input: torch.Tensor
+    ) -> Callable[[int], None]:
+        if input.numel() != output.numel():
+            raise RuntimeError(
+                "pynccl all_to_all_single: input and output need the same number "
+                "of elements"
+            )
+        for name, t in (("input", input), ("output", output)):
+            self._check_divisible(t.size(0) if t.dim() else 1, name)
+        send, recv = nccl_view(input), nccl_view(output)
+        if send.numel() == 0:
+            return lambda s: None
+        return lambda s: self._comm.alltoall(send, recv, stream=s)
+
+    def _uneven_all_to_all(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: Sequence[int],
+        input_split_sizes: Sequence[int],
+    ) -> Callable[[int], None]:
+        send_rows, recv_rows = _rows(input), _rows(output)
+        send_splits = self._splits(input_split_sizes, send_rows, "input")
+        recv_splits = self._splits(output_split_sizes, recv_rows, "output")
+        send_chunks = send_rows.split(send_splits)
+        recv_chunks = recv_rows.split(recv_splits)
+
+        def enqueue(s: int) -> None:
+            with nccl.group():
+                for peer in range(self.size()):
+                    if send_splits[peer]:
+                        self._comm.send(send_chunks[peer], peer, stream=s)
+                    if recv_splits[peer]:
+                        self._comm.recv(recv_chunks[peer], peer, stream=s)
+
+        return enqueue
+
+    def _splits(self, sizes: Sequence[int], rows: torch.Tensor, name: str) -> list[int]:
+        if not sizes:
+            self._check_divisible(rows.size(0), name)
+            return [rows.size(0) // self.size()] * self.size()
+        if (
+            len(sizes) != self.size()
+            or any(s < 0 for s in sizes)
+            or sum(sizes) != rows.size(0)
+        ):
+            raise RuntimeError(
+                f"pynccl all_to_all_single: {name} split sizes {list(sizes)} must "
+                f"be one non-negative entry per rank summing to {rows.size(0)} rows"
+            )
+        return list(sizes)
+
+    def _check_divisible(self, rows: int, name: str) -> None:
+        if rows % self.size():
+            raise RuntimeError(
+                f"pynccl all_to_all_single: {name} dim 0 ({rows}) does not divide "
+                f"equally across group size {self.size()}"
+            )
 
 
 def _backend_options(
