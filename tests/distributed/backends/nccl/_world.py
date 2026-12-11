@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch
@@ -17,6 +18,17 @@ BACKEND: str = "pynccl"
 
 def world_size() -> int:
     return torch.cuda.device_count()
+
+
+def held_elsewhere(lock: Any) -> bool:
+    def probe() -> bool:
+        if not lock.acquire(blocking=False):
+            return True
+        lock.release()
+        return False
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(probe).result()
 
 
 def py_work_overrides() -> bool:
