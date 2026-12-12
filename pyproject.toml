@@ -13,9 +13,9 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     "torch>=2.16.0.dev20261011",
     "triton; sys_platform == 'linux'",
-    "cuda-python>=13.3,<14",
-    "nccl4py>=0.5",
-    "nvidia-cutlass-dsl==4.6.1",
+    "cuda-python>=13.5,<14",
+    "nccl4py>=0.7",
+    "nvidia-cutlass-dsl==4.9.0",
 ]
 
 [dependency-groups]
@@ -43,6 +43,7 @@ environments = [
     "sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 prerelease = "if-necessary-or-explicit"
+override-dependencies = ["nvidia-nccl-cu13>=2.32.6"]
 
 [[tool.uv.index]]
 name = "pytorch-nightly-cu132"

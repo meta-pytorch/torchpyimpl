@@ -20,7 +20,9 @@ import torchpyimpl.distributed.symmetric_memory._symm_mem as sm
 from torchpyimpl.distributed.symmetric_memory import _api as api, _signal
 
 
-_SYM = re.compile(r"kernel_cutlass__[A-Za-z0-9_]+")
+_SYM = re.compile(
+    r"kernel_cutlass__\w+?(?=_canImplement|_lir_name|_queryDeviceWorkspace|\b)"
+)
 
 
 def _dummy_handle(world_size: int) -> sm.SymmMemHandle:

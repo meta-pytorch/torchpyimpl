@@ -21,7 +21,7 @@ from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 
 
-AddressSpace = cute.AddressSpace
+AddressSpace = cutlass.AddressSpace
 
 _WARP: int = 32
 

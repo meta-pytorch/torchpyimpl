@@ -24,7 +24,9 @@ import torchpyimpl.distributed.symmetric_memory as symm
 from torchpyimpl.distributed.symmetric_memory import _multimem, _signal
 
 
-_SYM = re.compile(r"kernel_cutlass__[A-Za-z0-9_]+")
+_SYM = re.compile(
+    r"kernel_cutlass__\w+?(?=_canImplement|_lir_name|_queryDeviceWorkspace|\b)"
+)
 _N_ELEMS = 64
 _ROUNDS = 5
 _CHANNELS = 4

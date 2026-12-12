@@ -14,42 +14,45 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cuda.bindings import driver as cuda_driver
-from cutlass import Int32, Int64
-from cutlass._mlir.dialects import llvm
+from cutlass import Float32, Int32, Int64, Vector
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm, nvvm
+from cutlass.cutlass_dsl import T
 
 
-AddressSpace = cute.AddressSpace
+AddressSpace = cutlass.AddressSpace
 
 _VEC: int = 4
 _THREADS: int = 128
 _INT32_MAX: int = 2**31 - 1
 
-_ST_V4_PTX: str = "multimem.st.relaxed.sys.global.v4.f32 [$0], {$1, $2, $3, $4};"
 
-_RED_ADD1_PTX: str = "multimem.red.release.sys.global.add.u32 [$0], 1;"
+def _attr(text: str) -> Any:
+    # pyrefly: ignore [missing-attribute]
+    return ir.Attribute.parse(text)
 
 
 @cute.jit
 def _multimem_st_v4(ptr: cute.Pointer, bits: Int32) -> None:
-    llvm.inline_asm(
-        None,
-        [ptr.toint().ir_value()] + [bits.ir_value()] * 4,
-        _ST_V4_PTX,
-        "l,r,r,r,r",
-        has_side_effects=True,
-        asm_dialect=0,
+    values = Vector.from_elements((bits, bits, bits, bits), Int32).bitcast(Float32)
+    nvvm.multimem_st(
+        values.ir_value(),
+        ptr.llvm_ptr,
+        _attr("#nvvm.mem_order<relaxed>"),
+        _attr("#nvvm.mem_scope<sys>"),
+        T.f32(),
     )
 
 
 @cute.jit
 def _multimem_red_add1(ptr: cute.Pointer) -> None:
-    llvm.inline_asm(
-        None,
-        [ptr.toint().ir_value()],
-        _RED_ADD1_PTX,
-        "l",
-        has_side_effects=True,
-        asm_dialect=0,
+    nvvm.multimem_red(
+        Int32(1).ir_value(),
+        ptr.llvm_ptr,
+        _attr("#nvvm.mem_order<release>"),
+        _attr("#nvvm.mem_scope<sys>"),
+        _attr("#nvvm.red_op<add>"),
+        T.ui32(),
     )
 
 
