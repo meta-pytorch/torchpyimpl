@@ -105,7 +105,10 @@ Behavior follows ProcessGroupNCCL unless noted.
   inside the batch is a no-op for synchronous ops and an error for
   asynchronous ones. The `get_future()` of an op in a batch completes when
   the batch launches. A `*_coalesced` op in a batch returns one work for
-  all of its tensors.
+  all of its tensors. If an op in a batch fails, `end_coalescing` raises
+  the error, as in ProcessGroupNCCL. The ops before it run, and the works of
+  the batch fail. Only an NCCL error, not an invalid argument, fails the
+  communicator.
 - **Subgroups.** `new_group` under a default `pynccl` group with a bound
   device, and `split_group`, use `ncclCommSplit`. `shrink_group` uses
   `ncclCommShrink`; to drop failed ranks, shrink with `SHRINK_ABORT` before

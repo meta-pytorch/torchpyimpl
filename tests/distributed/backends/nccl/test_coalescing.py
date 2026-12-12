@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from nccl.bindings.nccl import NCCLError, Result
 
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import BACKEND, held_elsewhere, world_size
@@ -155,23 +156,108 @@ def _sync_ops_run_on_their_stream(rank: int, ws: int) -> None:
         _sync_batch(rank, ws, None)
 
 
+def _ring_ok(pg: dist.ProcessGroup, ws: int) -> None:
+    t = torch.ones(4, device="cuda")
+    dist.all_reduce(t, group=pg)
+    assert torch.all(t == ws)
+
+
 @dist_worker(backend=BACKEND)
-def _failure_inside_batch(rank: int, ws: int) -> None:
-    pg = dist.new_group(backend="pynccl")
+def _caller_error_inside_batch(rank: int, ws: int) -> None:
+    pg = dist.new_group(backend=BACKEND)
     backend = dist.get_backend_impl(pg)
     bad = c10d.BroadcastOptions()
     bad.rootRank = ws
     backend.start_coalescing()
     first = backend.allreduce([torch.ones(4, device="cuda")], c10d.AllreduceOptions())
     fut = first.get_future()
-    with pytest.raises(dist.DistBackendError):
-        backend.broadcast([torch.ones(4, device="cuda")], bad)
+    backend.broadcast([torch.ones(4, device="cuda")], bad)
+    assert not fut.done()
+    with pytest.raises(dist.DistBackendError, match="broadcast failed in a coalescing"):
+        backend.end_coalescing()
     assert fut.done()
     with pytest.raises(dist.DistBackendError, match="coalescing batch"):
         fut.wait()
+    assert backend.get_error() == ErrorType.SUCCESS
+    _ring_ok(pg, ws)
+    dist.destroy_process_group(pg)
+
+
+@dist_worker(backend=BACKEND)
+def _nccl_error_inside_batch(rank: int, ws: int) -> None:
+    pg = dist.new_group(backend=BACKEND)
+    backend = dist.get_backend_impl(pg)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise NCCLError(Result.InternalError)
+
+    backend.start_coalescing()
+    first = backend.allreduce([torch.ones(4, device="cuda")], c10d.AllreduceOptions())
+    backend._comm.broadcast = fail
+    backend.broadcast([torch.ones(4, device="cuda")], c10d.BroadcastOptions())
+    with pytest.raises(dist.DistBackendError, match="broadcast failed in a coalescing"):
+        backend.end_coalescing()
+    with pytest.raises(dist.DistBackendError, match="coalescing batch"):
+        first.wait()
     assert backend.get_error() == ErrorType.COMM_ERROR
     with pytest.raises(dist.DistBackendError, match="coalescing batch"):
         dist.all_reduce(torch.ones(4, device="cuda"), group=pg)
+    dist.destroy_process_group(pg)
+
+
+@dist_worker(backend=BACKEND)
+def _rejected_dtype_in_manual_batch(rank: int, ws: int) -> None:
+    pg = dist.new_group(backend=BACKEND)
+    backend = dist.get_backend_impl(pg)
+    good = torch.ones(4, device="cuda")
+    opts = c10d.AllreduceOptions()
+    backend.start_coalescing()
+    first = backend.allreduce([good], opts)
+    backend.allreduce([torch.ones(4, dtype=torch.int16, device="cuda")], opts)
+    later = backend.allreduce([torch.ones(4, device="cuda")], opts)
+    with pytest.raises(RuntimeError, match="Unsupported tensor data type for NCCL"):
+        backend.end_coalescing()
+    torch.cuda.synchronize()
+    assert torch.all(good == ws)
+    for work in (first, later):
+        with pytest.raises(RuntimeError, match="Unsupported tensor data type"):
+            work.wait()
+    assert backend._batch is None and not held_elsewhere(backend._comm_lock)
+    assert backend.get_error() == ErrorType.SUCCESS
+    _ring_ok(pg, ws)
+    dist.destroy_process_group(pg)
+
+
+@dist_worker(backend=BACKEND)
+def _rejected_dtype_in_batch_isend_irecv(rank: int, ws: int) -> None:
+    pg = dist.new_group(backend=BACKEND)
+    out = torch.empty(4, dtype=torch.int16, device="cuda")
+    send = torch.ones(4, dtype=torch.int16, device="cuda")
+    ops = [
+        dist.P2POp(dist.isend, send, (rank + 1) % ws, group=pg),
+        dist.P2POp(dist.irecv, out, (rank - 1) % ws, group=pg),
+    ]
+    with pytest.raises(RuntimeError, match="Unsupported tensor data type for NCCL"):
+        dist.batch_isend_irecv(ops)
+    assert pg not in dist.distributed_c10d._world.pg_coalesce_state
+    assert dist.get_backend_impl(pg).get_error() == ErrorType.SUCCESS
+    _ring_ok(pg, ws)
+    dist.destroy_process_group(pg)
+
+
+@dist_worker(backend=BACKEND)
+def _rejected_dtype_in_coalescing_manager(rank: int, ws: int) -> None:
+    pg = dist.new_group(backend=BACKEND)
+    bad = torch.ones(4, dtype=torch.int16, device="cuda")
+
+    def run() -> None:
+        with dist._coalescing_manager(group=pg, device=bad.device):
+            dist.all_reduce(bad, group=pg)
+
+    with pytest.raises(RuntimeError, match="Unsupported tensor data type for NCCL"):
+        run()
+    assert pg not in dist.distributed_c10d._world.pg_coalesce_state
+    _ring_ok(pg, ws)
     dist.destroy_process_group(pg)
 
 
@@ -289,9 +375,28 @@ def test_sync_ops_in_batch_run_on_their_stream() -> None:
     mp.spawn(_sync_ops_run_on_their_stream, args=(ws, store_path()), nprocs=ws)
 
 
-def test_failure_inside_batch_fails_comm() -> None:
+def test_caller_error_inside_batch_raises_at_the_end() -> None:
     ws = world_size()
-    mp.spawn(_failure_inside_batch, args=(ws, store_path()), nprocs=ws)
+    mp.spawn(_caller_error_inside_batch, args=(ws, store_path()), nprocs=ws)
+
+
+def test_nccl_error_inside_batch_fails_comm() -> None:
+    ws = world_size()
+    mp.spawn(_nccl_error_inside_batch, args=(ws, store_path()), nprocs=ws)
+
+
+@pytest.mark.parametrize(
+    "worker",
+    [
+        _rejected_dtype_in_manual_batch,
+        _rejected_dtype_in_batch_isend_irecv,
+        _rejected_dtype_in_coalescing_manager,
+    ],
+    ids=lambda w: w.__name__.removeprefix("_rejected_dtype_in_"),
+)
+def test_rejected_dtype_in_batch_keeps_the_group(worker: Callable[..., None]) -> None:
+    ws = world_size()
+    mp.spawn(worker, args=(ws, store_path()), nprocs=ws)
 
 
 def test_failed_end_fails_pending_futures() -> None:
