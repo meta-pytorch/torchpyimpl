@@ -29,12 +29,16 @@ def dist_worker(fn: Worker) -> Worker: ...
 
 @overload
 def dist_worker(
-    *, backend: str, bind_device: bool = True
+    *, backend: str, bind_device: bool = True, pg_options: object = None
 ) -> Callable[[Worker], Worker]: ...
 
 
 def dist_worker(
-    fn: Worker | None = None, *, backend: str = "nccl", bind_device: bool = True
+    fn: Worker | None = None,
+    *,
+    backend: str = "nccl",
+    bind_device: bool = True,
+    pg_options: object = None,
 ) -> Worker | Callable[[Worker], Worker]:
     def wrap(fn: Worker) -> Worker:
         @functools.wraps(fn)
@@ -52,6 +56,8 @@ def dist_worker(
                 device = torch.device(f"cuda:{rank}")
                 torch.cuda.set_device(device)
                 kwargs["device_id"] = device
+            if pg_options is not None:
+                kwargs["pg_options"] = pg_options
             dist.init_process_group(backend, **kwargs)
             try:
                 fn(rank, world_size, *args)

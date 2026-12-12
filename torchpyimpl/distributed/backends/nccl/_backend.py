@@ -267,6 +267,10 @@ class NCCLBackend(BackendBase):
     def set_timeout(self, timeout: timedelta) -> None:
         self._options._timeout = timeout
 
+    @classmethod
+    def _options_for(cls, options: NCCLOptions, pg_options: object) -> NCCLOptions:
+        return options
+
     def _derive_options(
         self, ranks: list[int], opts: BackendBase.Options | None
     ) -> NCCLOptions:
@@ -1282,7 +1286,7 @@ def _create_backend(
     dist_opts: _DistributedBackendOptions,
     pg_options: object,
 ) -> NCCLBackend | None:
-    options = _backend_options(dist_opts, pg_options)
+    options = cls._options_for(_backend_options(dist_opts, pg_options), pg_options)
     parent = dist_opts.split_from
     if parent is not None:
         if not isinstance(parent, NCCLBackend):

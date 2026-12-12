@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,7 @@ import torch.multiprocessing as mp
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
 
-from torchpyimpl.distributed import NCCLBackend, NVLSBackend
+from torchpyimpl.distributed import NCCLBackend, NVLSBackend, NVLSOptions
 from torchpyimpl.distributed.backends import register_backends
 
 
@@ -65,6 +66,29 @@ def _pynccl_under_nvls(rank: int, ws: int) -> None:
     dist.destroy_process_group(pg)
 
 
+@dist_worker(backend="nvls")
+def _provider_reaches_subgroups(rank: int, ws: int) -> None:
+    assert dist.get_backend_impl().provider == "cuda"
+    plain = dist.new_group(backend="nvls")
+    assert dist.get_backend_impl(plain).provider == "cuda"
+    options = NVLSOptions(provider="nccl")
+    pg = dist.new_group(backend="nvls", pg_options=options)
+    assert dist.get_backend_impl(pg).provider == "nccl"
+    child = dist.split_group(pg, [list(range(ws))])
+    assert child is not None
+    assert dist.get_backend_impl(child).provider == "nccl"
+    for group in (child, pg, plain):
+        dist.destroy_process_group(group)
+
+
+def test_provider_option() -> None:
+    assert NVLSOptions().provider is None
+    options = NVLSOptions(provider="nccl")
+    assert copy.copy(options).provider == "nccl"
+    with pytest.raises(ValueError, match="provider must be one of"):
+        NVLSOptions(provider="nvshmem")
+
+
 def test_register_is_idempotent() -> None:
     register_backends()
     register_backends()
@@ -87,3 +111,8 @@ def test_subgroups_keep_the_class() -> None:
 def test_subgroups_get_the_requested_class(worker: Callable[..., None]) -> None:
     ws = world_size()
     mp.spawn(worker, args=(ws, store_path()), nprocs=ws)
+
+
+def test_provider_reaches_subgroups() -> None:
+    ws = world_size()
+    mp.spawn(_provider_reaches_subgroups, args=(ws, store_path()), nprocs=ws)
