@@ -607,16 +607,36 @@ def _build_allocator(name: str) -> SymmetricMemoryAllocatorBase:
     raise ValueError(f"symmetric memory backends are {_BACKENDS}, got {name!r}")
 
 
-def get_allocator_instance() -> SymmetricMemoryAllocatorBase:
-    inst = _allocators.get(_active_backend)
+def get_allocator(name: str) -> SymmetricMemoryAllocatorBase:
+    inst = _allocators.get(name)
     if inst is not None:
         return inst
     with _allocators_lock:
-        inst = _allocators.get(_active_backend)
+        inst = _allocators.get(name)
         if inst is None:
-            inst = _build_allocator(_active_backend)
-            _allocators[_active_backend] = inst
+            inst = _build_allocator(name)
+            _allocators[name] = inst
     return inst
+
+
+def get_allocator_instance() -> SymmetricMemoryAllocatorBase:
+    return get_allocator(_active_backend)
+
+
+def find_owner(
+    ptr: int,
+) -> tuple[SymmetricMemoryAllocatorBase, AllocRecord | None, int]:
+    built = tuple(_allocators.values())
+    active = _allocators.get(_active_backend)
+    for allocator in sorted(built, key=lambda a: a is not active):
+        rec, offset = allocator.find_covering(ptr)
+        if rec is not None:
+            return allocator, rec, offset
+    return get_allocator_instance(), None, 0
+
+
+def allocator_for(ptr: int) -> SymmetricMemoryAllocatorBase:
+    return find_owner(ptr)[0]
 
 
 def get_active_backend() -> str:
@@ -627,19 +647,6 @@ def set_active_backend(name: str) -> None:
     global _active_backend
     if name not in _BACKENDS:
         raise ValueError(f"symmetric memory backends are {_BACKENDS}, got {name!r}")
-    if name == _active_backend:
-        return
-    live = [
-        n
-        for n, a in _allocators.items()
-        if a._records or a._pending or a._failed or a._unpublished_failed
-    ]
-    if live:
-        raise RuntimeError(
-            f"cannot switch symmetric-memory backend to {name!r}: allocations "
-            f"already exist on {live} (live, or freed and awaiting release). "
-            "Call set_backend before the first allocation."
-        )
     _active_backend = name
 
 
@@ -648,7 +655,7 @@ def alloc(size: int, device: torch.device | None = None) -> int:
 
 
 def free(ptr: int) -> None:
-    allocator = get_allocator_instance()
+    allocator = allocator_for(ptr)
     allocator.free(ptr)
     allocator.release_pending()
 
@@ -662,17 +669,18 @@ def rendezvous(
     device: torch.device,
     group: object | None = None,
 ) -> SymmMemHandle:
-    return get_allocator_instance().rendezvous(
+    return allocator_for(buffer_ptr).rendezvous(
         buffer_ptr, comm_ptr, rank, world_size, device, size=size, group=group
     )
 
 
 def find_covering(ptr: int) -> tuple[AllocRecord | None, int]:
-    return get_allocator_instance().find_covering(ptr)
+    _, rec, offset = find_owner(ptr)
+    return rec, offset
 
 
 def get_cached_handle(buffer_ptr: int, comm_ptr: int) -> SymmMemHandle | None:
-    return get_allocator_instance().get_cached_handle(buffer_ptr, comm_ptr)
+    return allocator_for(buffer_ptr).get_cached_handle(buffer_ptr, comm_ptr)
 
 
 def _cache_stats() -> dict[str, int]:
