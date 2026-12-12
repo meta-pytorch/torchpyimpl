@@ -22,6 +22,7 @@ from torchpyimpl.distributed.backends.nccl._backend import (
     NCCLBackend,
 )
 from torchpyimpl.distributed.backends.nvls._buffers import create_workspace, Workspace
+from torchpyimpl.distributed.backends.nvls._model import PerfModel
 from torchpyimpl.distributed.backends.nvls._options import check_provider, NVLSOptions
 from torchpyimpl.distributed.backends.nvls.kernels._ptx import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.nvls.kernels.allreduce import one_shot_all_reduce
@@ -61,9 +62,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 BACKEND_NAME = "nvls"
 
 _WORKSPACE_BYTES = 4 << 20
-ALLREDUCE_MAX_BYTES = _WORKSPACE_BYTES
 _MAX_VECS = 1 << 30
-ONE_SHOT_MAX_BYTES = 128 << 10
 
 _RedOpType = dist.ReduceOp.RedOpType
 
@@ -91,6 +90,7 @@ class NVLSBackend(NCCLBackend):
         self._nvls_stream: torch.cuda.Stream | None = None
         self._nvls_done = torch.cuda.Event()
         self._group: weakref.ref[dist.ProcessGroup] | None = None
+        self._model = PerfModel.from_env()
 
     def getBackendName(self) -> str:
         return BACKEND_NAME
@@ -147,13 +147,21 @@ class NVLSBackend(NCCLBackend):
             ws = self.workspace()
         if ws is None:
             return super().allreduce(tensors, opts)
-        mc_ptr = 0
-        if nbytes > ll_slot_bytes(ws, self.size()):
-            mc_ptr = self._multicast_address(tensor)
-        if mc_ptr == 0 and nbytes > ALLREDUCE_MAX_BYTES:
+        candidates = ["nccl"]
+        if nbytes <= ll_slot_bytes(ws, self.size()):
+            candidates.append("ll")
+        if nbytes <= ws.nbytes:
+            candidates += ["one_shot", "two_shot"]
+        mc_ptr = self._symmetric(
+            "allreduce", "two_shot_symmetric", nbytes, candidates, tensor
+        )
+        if mc_ptr:
+            candidates.append("two_shot_symmetric")
+        algo = self._model.choose("allreduce", nbytes, candidates)
+        if algo == "nccl":
             return super().allreduce(tensors, opts)
         timeout_ns = self._trap_after_ns(opts.timeout)
-        if mc_ptr:
+        if algo == "two_shot_symmetric":
 
             def in_place(stream: int) -> None:
                 two_shot_all_reduce_symmetric(
@@ -170,12 +178,11 @@ class NVLSBackend(NCCLBackend):
                 )
 
             return self._nvls_launch("allreduce", opts, in_place, tensor)
-        if nbytes <= ll_slot_bytes(ws, self.size()):
-            all_reduce = ll_all_reduce
-        elif nbytes <= ONE_SHOT_MAX_BYTES:
-            all_reduce = one_shot_all_reduce
-        else:
-            all_reduce = two_shot_all_reduce
+        all_reduce = {
+            "ll": ll_all_reduce,
+            "one_shot": one_shot_all_reduce,
+            "two_shot": two_shot_all_reduce,
+        }[algo]
 
         def kernel(stream: int) -> None:
             aligned = tensor.data_ptr() % VEC_BYTES == 0
@@ -206,7 +213,10 @@ class NVLSBackend(NCCLBackend):
         ws = None
         if self._batch is None and nbytes > 0 and nbytes % VEC_BYTES == 0:
             ws = self.workspace()
-        if ws is None or nbytes > ll_slot_bytes(ws, self.size()):
+        candidates = ["nccl"]
+        if ws is not None and nbytes <= ll_slot_bytes(ws, self.size()):
+            candidates.append("ll")
+        if ws is None or self._model.choose("all_gather", nbytes, candidates) == "nccl":
             return super().all_gather_single(output, input, opts)
         timeout_ns = self._trap_after_ns(opts.timeout)
 
@@ -247,11 +257,20 @@ class NVLSBackend(NCCLBackend):
             and nbytes % VEC_BYTES == 0
         ):
             ws = self.workspace()
-        mc_ptr = self._multicast_address(input) if ws is not None else 0
-        if ws is None or (
-            mc_ptr == 0 and input.numel() * input.element_size() > ws.nbytes
-        ):
+        if ws is None:
             return super().reduce_scatter_single(output, input, opts)
+        candidates = ["nccl"]
+        if input.numel() * input.element_size() <= ws.nbytes:
+            candidates.append("staged")
+        mc_ptr = self._symmetric(
+            "reduce_scatter", "symmetric", nbytes, candidates, input
+        )
+        if mc_ptr:
+            candidates.append("symmetric")
+        algo = self._model.choose("reduce_scatter", nbytes, candidates)
+        if algo == "nccl":
+            return super().reduce_scatter_single(output, input, opts)
+        mc_ptr = mc_ptr if algo == "symmetric" else 0
         timeout_ns = self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
@@ -334,6 +353,20 @@ class NVLSBackend(NCCLBackend):
         if shrink_flags & _SHRINK_ABORT:
             self._release_kernels()
         return super().shrink(ranks_to_exclude, shrink_flags, opts_override)
+
+    def _symmetric(
+        self,
+        op: str,
+        algo: str,
+        nbytes: int,
+        candidates: list[str],
+        tensor: torch.Tensor,
+    ) -> int:
+        model = self._model
+        best = min(model.cost(op, a, nbytes) for a in candidates)
+        if model.forced.get(op) != algo and model.cost(op, algo, nbytes) >= best:
+            return 0
+        return self._multicast_address(tensor)
 
     def _multicast_address(self, tensor: torch.Tensor) -> int:
         nbytes = tensor.numel() * tensor.element_size()
