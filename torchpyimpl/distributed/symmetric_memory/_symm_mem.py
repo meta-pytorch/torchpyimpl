@@ -180,6 +180,7 @@ class SymmetricMemoryAllocatorBase:
         self._unpublished_failed: list[object] = []
         self._seq: int = 0
         self._lock: threading.Lock = threading.Lock()
+        self._lo, self._hi = 1 << 64, 0
 
     def alloc(
         self,
@@ -216,6 +217,8 @@ class SymmetricMemoryAllocatorBase:
                     seq=self._seq,
                 )
                 self._seq += 1
+                self._lo = min(self._lo, base)
+                self._hi = max(self._hi, base + block_size)
         except BaseException as e:
             status = CleanupStatus.FAILED
             try:
@@ -404,6 +407,8 @@ class SymmetricMemoryAllocatorBase:
             rec = self._records.get(ptr)
         if rec is not None:
             return rec, 0
+        if not self._lo <= ptr < self._hi:
+            return None, 0
         base = self.allocation_base(ptr)
         if base == 0:
             return None, 0

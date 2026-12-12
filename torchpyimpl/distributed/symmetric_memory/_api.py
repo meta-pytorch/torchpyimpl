@@ -89,6 +89,30 @@ def rendezvous(
     )
 
 
+def find_rendezvous(
+    tensor: torch.Tensor, group: dist.ProcessGroup
+) -> _symm_mem.SymmMemHandle | None:
+    ptr = int(tensor.data_ptr())
+    allocator, rec, _ = _symm_mem.find_owner(ptr)
+    if rec is None:
+        return None
+    info = get_group_info(
+        group, tensor.device, require_comm=allocator.requires_nccl_comm
+    )
+    peers = rec.per_comm.get(info.comm_ptr)
+    if peers is None or not allocator.peers_alive(peers):
+        return None
+    return allocator.rendezvous(
+        ptr,
+        info.comm_ptr,
+        info.rank,
+        info.world_size,
+        tensor.device,
+        group=group,
+        timeout_ms=info.timeout_ms,
+    )
+
+
 def _resolve_timeout(handle: _symm_mem.SymmMemHandle, timeout_ms: int | None) -> int:
     if timeout_ms is not None:
         if timeout_ms < 0:

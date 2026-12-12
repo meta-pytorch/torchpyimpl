@@ -62,6 +62,20 @@ def _part(
     return start, end
 
 
+@cute.jit
+def _copy_parts(
+    dst: Int64,
+    src: Int64,
+    per_rank: Int32,
+    per_block: Int32,
+    n_vec: Int32,
+    world_size: cutlass.Constexpr[int],
+) -> None:
+    for s in cutlass.range_constexpr(world_size):
+        start, end = _part(Int32(s), per_rank, per_block, n_vec)
+        _copy(dst, src, start, end)
+
+
 @cute.kernel
 def _two_shot_kernel(
     inp: Int64,
@@ -79,11 +93,11 @@ def _two_shot_kernel(
     timeout_ns: Int64,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    staged: cutlass.Constexpr[bool],
 ) -> None:
     deadline = deadline_after(timeout_ns)
-    for s in cutlass.range_constexpr(world_size):
-        start, end = _part(Int32(s), per_rank, per_block, n_vec)
-        _copy(data, inp, start, end)
+    if cutlass.const_expr(staged):
+        _copy_parts(data, inp, per_rank, per_block, n_vec, world_size)
     aborted = block_barrier(
         counters, mc_pad, pad, abort_flag, rank, deadline, world_size
     )
@@ -97,10 +111,8 @@ def _two_shot_kernel(
         aborted = block_barrier(
             counters, mc_pad, pad, abort_flag, rank, deadline, world_size
         )
-        if aborted == Int32(0):
-            for s in cutlass.range_constexpr(world_size):
-                start, end = _part(Int32(s), per_rank, per_block, n_vec)
-                _copy(out, data, start, end)
+        if cutlass.const_expr(staged) and aborted == Int32(0):
+            _copy_parts(out, data, per_rank, per_block, n_vec, world_size)
 
 
 @cute.jit
@@ -121,18 +133,41 @@ def _launch_two_shot(
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    staged: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _two_shot_kernel(
         inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_rank, per_block, timeout_ns, world_size, kind,
+        per_rank, per_block, timeout_ns, world_size, kind, staged,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _two_shot(world_size: int, kind: int, device: int) -> Launcher:
+def _two_shot(world_size: int, kind: int, staged: bool, device: int) -> Launcher:
     types = (Int64,) * 8 + (Int32, Int32, Int32, Int32, Int64, Int32)
-    return Launcher(_launch_two_shot, types, world_size, kind)
+    return Launcher(_launch_two_shot, types, world_size, kind, staged)
+
+
+def _launch(
+    launch: Launcher,
+    inp: int,
+    out: int,
+    data: int,
+    mc_data: int,
+    n_vec: int,
+    ws: Workspace,
+    rank: int,
+    world_size: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    per_rank = -(-n_vec // world_size)
+    blocks = min(MAX_BLOCKS, -(-per_rank // _THREADS))
+    per_block = -(-per_rank // blocks)
+    launch(
+        stream, inp, out, data, mc_data, ws.counters.data_ptr(), ws.mc_pad, ws.pad,
+        ws.abort_flag.data_ptr(), rank, n_vec, per_rank, per_block, timeout_ns, blocks,
+    )  # fmt: skip
 
 
 def two_shot_all_reduce(
@@ -148,15 +183,31 @@ def two_shot_all_reduce(
     stream: int,
     timeout_ns: int,
 ) -> None:
-    launch = _two_shot(world_size, DTYPES[dtype], device)
+    launch = _two_shot(world_size, DTYPES[dtype], True, device)
     chunk = ws.nbytes // VEC_BYTES * VEC_BYTES
     for offset in range(0, nbytes, chunk):
         n_vec = min(chunk, nbytes - offset) // VEC_BYTES
-        per_rank = -(-n_vec // world_size)
-        blocks = min(MAX_BLOCKS, -(-per_rank // _THREADS))
-        per_block = -(-per_rank // blocks)
-        launch(
-            stream, inp + offset, out + offset, ws.data, ws.mc_data,
-            ws.counters.data_ptr(), ws.mc_pad, ws.pad, ws.abort_flag.data_ptr(),
-            rank, n_vec, per_rank, per_block, timeout_ns, blocks,
+        _launch(
+            launch, inp + offset, out + offset, ws.data, ws.mc_data, n_vec, ws,
+            rank, world_size, stream, timeout_ns,
         )  # fmt: skip
+
+
+def two_shot_all_reduce_symmetric(
+    ptr: int,
+    mc_ptr: int,
+    nbytes: int,
+    dtype: torch.dtype,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    launch = _two_shot(world_size, DTYPES[dtype], False, device)
+    _launch(
+        launch, ptr, ptr, ptr, mc_ptr, nbytes // VEC_BYTES, ws, rank, world_size,
+        stream, timeout_ns,
+    )  # fmt: skip
