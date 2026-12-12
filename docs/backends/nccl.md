@@ -161,6 +161,17 @@ Tests live in `tests/distributed/backends/nccl/`. Each test starts its ranks
 with `mp.spawn` and a `@dist_worker` worker. The tests need two or more GPUs
 and use every visible GPU as a rank.
 
+`test_parity.py` runs each op on pynccl and on ProcessGroupNCCL. It
+compares the results with each other and with the exact expected values.
+The ops are the collectives, the point-to-point ops, the coalesced ops and
+the collectives of subgroups. Each op runs synchronously and
+asynchronously, on the dtypes of the c10d API. If both backends reject an
+op, the test checks that both raise the same exception type. pynccl also
+supports uint32, uint64 and float8_e8m0fnu, and complex `gather` and
+`reduce_scatter`. For these, ProcessGroupNCCL raises an error, and the test
+compares pynccl only with the expected values. A second set of tests
+captures the ops in a CUDA graph and replays the graph with new inputs.
+
 PyTorch's backend-neutral c10d suites also pass on pynccl. These are
 `test_c10d_collectives.py`, `test_c10d_p2p.py`, `test_c10d_cuda_graphs.py`,
 `test_c10d_object_collectives.py` and the collective tests of
