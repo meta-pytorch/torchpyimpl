@@ -14,37 +14,40 @@ from enum import Enum
 import torch
 import torch.distributed as dist
 
-from torchpyimpl.distributed.symmetric_memory._allocator import (
-    alloc,
-    free,
-    get_backend,
-    PoolBackend,
-)
+from torchpyimpl.distributed.symmetric_memory._allocator import get_backend, PoolBackend
 
 
 logger: logging.Logger = logging.getLogger(__name__)
 
 _lock: threading.Lock = threading.Lock()
-_pools: dict[int, torch.cuda.MemPool] = {}
+_pools: dict[tuple[int, PoolBackend], torch.cuda.MemPool] = {}
 
 
 def _device_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.cuda.current_device()
 
 
-def get_mem_pool(device: torch.device) -> torch.cuda.MemPool:
+def get_mem_pool(
+    device: torch.device, backend: PoolBackend | None = None
+) -> torch.cuda.MemPool:
     idx = _device_index(device)
+    allocator = get_backend() if backend is None else backend
+    key = (idx, allocator)
     with _lock:
-        if idx not in _pools:
+        if key not in _pools:
             with torch.cuda.device(idx):
-                _pools[idx] = torch.cuda.MemPool.from_py_allocator(
-                    alloc,
-                    free,
+                _pools[key] = torch.cuda.MemPool.from_py_allocator(
+                    allocator.alloc,
+                    allocator.free,
                     use_on_oom=False,
                     no_split=True,
                 )
-            logger.info("created symmetric MemPool for cuda:%d", idx)
-        return _pools[idx]
+            logger.info(
+                "created symmetric MemPool for cuda:%d on %s",
+                idx,
+                type(allocator).__name__,
+            )
+        return _pools[key]
 
 
 def _release_peer_resources(allocator: PoolBackend, device: int) -> int | None:
@@ -142,14 +145,15 @@ def free_pool(
     device: torch.device, group: dist.ProcessGroup | None = None
 ) -> FreePoolStatus:
     idx = _device_index(device)
-    blocked = _blocked(idx)
+    allocator = get_backend()
+    blocked = _blocked(idx, allocator)
     if group is not None:
         blocked = _agree(
             group, blocked, (FreePoolStatus.IN_USE, FreePoolStatus.CUDA_ERROR)
         )
     if blocked is not None and blocked is not FreePoolStatus.NOTHING_TO_FREE:
         return blocked
-    status = blocked or _teardown(idx)
+    status = blocked or _teardown(idx, allocator)
     if group is not None:
         status = (
             _agree(
@@ -160,13 +164,16 @@ def free_pool(
     return status
 
 
-def _blocked(idx: int) -> FreePoolStatus | None:
+def _blocked(idx: int, allocator: PoolBackend) -> FreePoolStatus | None:
     with _lock:
-        pool = _pools.get(idx)
-    allocator = get_backend()
+        pool = _pools.get((idx, allocator))
     if pool is None:
         if not allocator.has_pending_releases(idx):
-            logger.debug("no symmetric MemPool for cuda:%d; nothing to free", idx)
+            logger.debug(
+                "no symmetric MemPool for cuda:%d on %s; nothing to free",
+                idx,
+                type(allocator).__name__,
+            )
             return FreePoolStatus.NOTHING_TO_FREE
         if allocator.should_skip_cleanup(idx):
             logger.warning(
@@ -194,10 +201,10 @@ def _blocked(idx: int) -> FreePoolStatus | None:
     return None
 
 
-def _teardown(idx: int) -> FreePoolStatus:
+def _teardown(idx: int, allocator: PoolBackend) -> FreePoolStatus:
+    key = (idx, allocator)
     with _lock:
-        pool = _pools.get(idx)
-    allocator = get_backend()
+        pool = _pools.get(key)
     if pool is None:
         released = _release_pending(allocator, idx)
         logger.info(
@@ -219,12 +226,12 @@ def _teardown(idx: int) -> FreePoolStatus:
         return FreePoolStatus.INCOMPLETE
 
     with _lock:
-        if _pools.get(idx) is not pool:
+        if _pools.get(key) is not pool:
             logger.warning(
                 "symmetric MemPool for cuda:%d changed during free_pool", idx
             )
             return FreePoolStatus.INCOMPLETE
-        del _pools[idx]
+        del _pools[key]
     del pool
     _empty_cache(idx)
     released = _release_pending(allocator, idx)

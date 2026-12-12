@@ -345,6 +345,66 @@ def test_symm_mem_mempool(
         assert r["stale_handle_rejected"], f"rank {rank}: handle used after free_pool"
 
 
+_BOTH = ("CUDA", "NCCL")
+
+
+def _peer_infos() -> dict[str, int]:
+    return {b: sm.get_allocator(b).cache_stats()["peer_alloc_infos"] for b in _BOTH}
+
+
+@dist_worker
+def _two_backends_worker(rank: int, world_size: int, out: str) -> None:
+    device = torch.device(f"cuda:{rank}")
+    pg = dist.new_group(ranks=list(range(world_size)))
+    tensors = {}
+    for backend in _BOTH:
+        symm.set_backend(backend)
+        tensors[backend] = symm.empty(_N_ELEMS, device=device).fill_(rank + 1.0)
+    torch.cuda.synchronize(device)
+    symm.set_backend("CUDA")
+    handles = {b: symm.rendezvous(tensors[b], pg) for b in _BOTH}
+    dist.barrier(group=pg)
+    sums = {}
+    for b in _BOTH:
+        peers = [
+            symm.get_buffer(handles[b], p, (_N_ELEMS,), torch.float32)
+            for p in range(world_size)
+        ]
+        sums[b] = float(torch.stack(peers).sum(0)[0].item())
+    owners = {b: type(sm.allocator_for(tensors[b].data_ptr())).__name__ for b in _BOTH}
+    dist.barrier(group=pg)
+    del tensors
+    report: dict[str, Any] = {
+        "rank": rank,
+        "owners": owners,
+        "sums": sums,
+        "infos_before": _peer_infos(),
+        "free_cuda": symm.free_pool(device, pg).value,
+        "infos_after_cuda": _peer_infos(),
+    }
+    symm.set_backend("NCCL")
+    report["free_nccl"] = symm.free_pool(device, pg).value
+    report["infos_after_nccl"] = _peer_infos()
+    _gather_reports(report, pg, out)
+    dist.destroy_process_group(pg)
+
+
+@pytest.mark.multi_gpu
+@pytest.mark.peer_access
+def test_both_backends_in_one_process(tmp_path: pathlib.Path) -> None:
+    world_size = min(torch.cuda.device_count(), 8)
+    reports = _spawn(_two_backends_worker, world_size, str(tmp_path / "r.json"))
+    expected = float(sum(range(1, world_size + 1)))
+    for r in reports:
+        assert r["owners"] == {"CUDA": "CUDAIPCAllocator", "NCCL": "NCCLAllocator"}
+        assert r["sums"] == {"CUDA": expected, "NCCL": expected}, r["rank"]
+        assert r["infos_before"] == {"CUDA": 1, "NCCL": 1}, r["rank"]
+        assert r["free_cuda"] == "freed", r["rank"]
+        assert r["infos_after_cuda"] == {"CUDA": 0, "NCCL": 1}, r["rank"]
+        assert r["free_nccl"] == "freed", r["rank"]
+        assert r["infos_after_nccl"] == {"CUDA": 0, "NCCL": 0}, r["rank"]
+
+
 def _open_fds() -> int:
     return len(os.listdir("/proc/self/fd"))
 

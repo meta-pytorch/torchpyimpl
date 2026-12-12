@@ -197,13 +197,13 @@ def test_free_pool_keeps_pool_after_cuda_failure(
     device = torch.device("cuda:123")
     pool = _FakePool()
     backend = _FakeBackend(skip_cleanup=True)
-    monkeypatch.setitem(_mempool._pools, 123, pool)
+    monkeypatch.setitem(_mempool._pools, (123, backend), pool)
     monkeypatch.setattr(_allocator, "_backend_resolver", lambda: backend)
 
     status = _mempool.free_pool(device)
 
     assert status is _mempool.FreePoolStatus.CUDA_ERROR
-    assert _mempool._pools[123] is pool
+    assert _mempool._pools[(123, backend)] is pool
 
 
 def test_free_pool_does_not_mask_empty_cache_failure(
@@ -211,7 +211,7 @@ def test_free_pool_does_not_mask_empty_cache_failure(
 ) -> None:
     device = torch.device("cuda:125")
     backend = _FakeBackend()
-    monkeypatch.setitem(_mempool._pools, 125, _FakePool())
+    monkeypatch.setitem(_mempool._pools, (125, backend), _FakePool())
     monkeypatch.setattr(_allocator, "_backend_resolver", lambda: backend)
     monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
 
@@ -223,7 +223,7 @@ def test_free_pool_does_not_mask_empty_cache_failure(
     status = _mempool.free_pool(device)
 
     assert status is _mempool.FreePoolStatus.FREED
-    assert 125 not in _mempool._pools
+    assert (125, backend) not in _mempool._pools
     assert backend.release_calls == 1
 
 
@@ -269,13 +269,13 @@ def test_free_pool_keeps_pool_after_incomplete_peer_cleanup(
     monkeypatch: pytest.MonkeyPatch, failure: dict[str, bool]
 ) -> None:
     backend = _FakeBackend(**failure)
-    monkeypatch.setitem(_mempool._pools, 119, _FakePool())
+    monkeypatch.setitem(_mempool._pools, (119, backend), _FakePool())
     monkeypatch.setattr(_allocator, "_backend_resolver", lambda: backend)
 
     status = _mempool.free_pool(torch.device("cuda:119"))
 
     assert status is _mempool.FreePoolStatus.INCOMPLETE
-    assert 119 in _mempool._pools
+    assert (119, backend) in _mempool._pools
     assert backend.peer_calls == 1
     assert backend.release_calls == 0
 
@@ -285,13 +285,13 @@ def test_free_pool_refuses_pool_with_outside_reference(
 ) -> None:
     pool = _FakePool()
     backend = _FakeBackend()
-    monkeypatch.setitem(_mempool._pools, 120, pool)
+    monkeypatch.setitem(_mempool._pools, (120, backend), pool)
     monkeypatch.setattr(_allocator, "_backend_resolver", lambda: backend)
 
     status = _mempool.free_pool(torch.device("cuda:120"))
 
     assert status is _mempool.FreePoolStatus.IN_USE
-    assert _mempool._pools[120] is pool
+    assert _mempool._pools[(120, backend)] is pool
     assert backend.peer_calls == 0
 
 
@@ -299,13 +299,13 @@ def test_free_pool_refuses_pool_with_live_tensors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = _FakeBackend()
-    monkeypatch.setitem(_mempool._pools, 121, _FakePool(active_size=4096))
+    monkeypatch.setitem(_mempool._pools, (121, backend), _FakePool(active_size=4096))
     monkeypatch.setattr(_allocator, "_backend_resolver", lambda: backend)
 
     status = _mempool.free_pool(torch.device("cuda:121"))
 
     assert status is _mempool.FreePoolStatus.IN_USE
-    assert 121 in _mempool._pools
+    assert (121, backend) in _mempool._pools
     assert backend.peer_calls == 0
 
 
@@ -324,14 +324,14 @@ def test_free_pool_with_group_keeps_pool_if_a_peer_is_in_use(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = _FakeBackend()
-    monkeypatch.setitem(_mempool._pools, 116, _FakePool())
+    monkeypatch.setitem(_mempool._pools, (116, backend), _FakePool())
     monkeypatch.setattr(_allocator, "_backend_resolver", lambda: backend)
     group = _two_rank_group(monkeypatch, ["in_use"])
 
     status = _mempool.free_pool(torch.device("cuda:116"), group)
 
     assert status is _mempool.FreePoolStatus.IN_USE
-    assert 116 in _mempool._pools
+    assert (116, backend) in _mempool._pools
     assert backend.peer_calls == 0
 
 
@@ -339,7 +339,7 @@ def test_free_pool_with_group_reports_a_peer_incomplete_teardown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backend = _FakeBackend()
-    monkeypatch.setitem(_mempool._pools, 115, _FakePool())
+    monkeypatch.setitem(_mempool._pools, (115, backend), _FakePool())
     monkeypatch.setattr(_allocator, "_backend_resolver", lambda: backend)
     monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
@@ -348,7 +348,7 @@ def test_free_pool_with_group_reports_a_peer_incomplete_teardown(
     status = _mempool.free_pool(torch.device("cuda:115"), group)
 
     assert status is _mempool.FreePoolStatus.INCOMPLETE
-    assert 115 not in _mempool._pools
+    assert (115, backend) not in _mempool._pools
     assert backend.peer_calls == 1
 
 
@@ -415,7 +415,7 @@ def _in_use_worker(rank: int, result_path: str) -> None:
         t = torch.empty(_N_ELEMS, dtype=torch.float32, device=device)
     torch.cuda.synchronize(device)
     busy = _mempool.free_pool(device)
-    kept = 0 in _mempool._pools and int(t.data_ptr()) in backend.live
+    kept = (0, backend) in _mempool._pools and int(t.data_ptr()) in backend.live
 
     del t
     idle = _mempool.free_pool(device)

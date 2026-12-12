@@ -45,11 +45,11 @@ Both converge on the same allocator and the same handle.
 
 | function | purpose |
 |---|---|
-| `set_backend(name)` | `"CUDA"` (default) or `"NCCL"`; before the first allocation |
+| `set_backend(name)` | `"CUDA"` (default) or `"NCCL"`; sets the backend of later allocations |
 | `set_signal_pad_size(n)` / `get_signal_pad_size()` | signal-pad bytes; frozen at the first allocation |
 | `empty(*size, dtype, device)` | tensor from the symmetric `MemPool` |
 | `rendezvous(tensor, group)` | collective; `group` is a process group or its name; returns a cached `SymmMemHandle` |
-| `free_pool(device, group=None)` | tear down peer state and release the device's pool; with `group`, the ranks agree first; returns a `FreePoolStatus` |
+| `free_pool(device, group=None)` | tear down peer state and release the device's pool of the active backend; with `group`, the ranks agree first; returns a `FreePoolStatus` |
 | `get_buffer`, `get_remote_tensor`, `get_signal_pad` | views over peer memory |
 | `has_multicast_support(handle)` | whether the allocation has a multimem pointer |
 
@@ -97,9 +97,12 @@ no refcount will catch.
 
 ## Backend and pad selection
 
-`set_backend` picks how memory is shared.
-Backend selection must precede the first allocation — the choice is baked into
-every live allocation's physical memory.
+`set_backend` picks how memory is shared. Each backend has its own `MemPool`
+on each device, which the first `empty()` on that backend creates. `empty()`
+allocates from the pool of the active backend. An allocation stays on its
+backend, so you can change the backend at any time. `rendezvous` and the
+handle accessors use the backend that owns the tensor. `free_pool` releases
+only the pool of the active backend.
 
 `set_signal_pad_size()` / `get_signal_pad_size()` set and read the pad size,
 which freezes at the first allocation.
