@@ -22,7 +22,7 @@ from torchpyimpl.distributed.backends.nccl._backend import (
     NCCLBackend,
 )
 from torchpyimpl.distributed.backends.nvls._buffers import create_workspace, Workspace
-from torchpyimpl.distributed.backends.nvls._model import PerfModel
+from torchpyimpl.distributed.backends.nvls._model import IN_PLACE, PerfModel
 from torchpyimpl.distributed.backends.nvls._options import check_provider, NVLSOptions
 from torchpyimpl.distributed.backends.nvls.kernels._ptx import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.nvls.kernels.allreduce import one_shot_all_reduce
@@ -147,16 +147,8 @@ class NVLSBackend(NCCLBackend):
             ws = self.workspace()
         if ws is None:
             return super().allreduce(tensors, opts)
-        candidates = ["nccl"]
-        if nbytes <= ll_slot_bytes(ws, self.size()):
-            candidates.append("ll")
-        if nbytes <= ws.nbytes:
-            candidates += ["one_shot", "two_shot"]
-        mc_ptr = self._symmetric(
-            "allreduce", "two_shot_symmetric", nbytes, candidates, tensor
-        )
-        if mc_ptr:
-            candidates.append("two_shot_symmetric")
+        candidates = self._candidates("allreduce", nbytes, ws)
+        mc_ptr = self._symmetric("allreduce", nbytes, candidates, tensor)
         algo = self._model.choose("allreduce", nbytes, candidates)
         if algo == "nccl":
             return super().allreduce(tensors, opts)
@@ -213,10 +205,13 @@ class NVLSBackend(NCCLBackend):
         ws = None
         if self._batch is None and nbytes > 0 and nbytes % VEC_BYTES == 0:
             ws = self.workspace()
-        candidates = ["nccl"]
-        if ws is not None and nbytes <= ll_slot_bytes(ws, self.size()):
-            candidates.append("ll")
-        if ws is None or self._model.choose("all_gather", nbytes, candidates) == "nccl":
+        if (
+            ws is None
+            or self._model.choose(
+                "all_gather", nbytes, self._candidates("all_gather", nbytes, ws)
+            )
+            == "nccl"
+        ):
             return super().all_gather_single(output, input, opts)
         timeout_ns = self._trap_after_ns(opts.timeout)
 
@@ -259,14 +254,8 @@ class NVLSBackend(NCCLBackend):
             ws = self.workspace()
         if ws is None:
             return super().reduce_scatter_single(output, input, opts)
-        candidates = ["nccl"]
-        if input.numel() * input.element_size() <= ws.nbytes:
-            candidates.append("staged")
-        mc_ptr = self._symmetric(
-            "reduce_scatter", "symmetric", nbytes, candidates, input
-        )
-        if mc_ptr:
-            candidates.append("symmetric")
+        candidates = self._candidates("reduce_scatter", nbytes, ws)
+        mc_ptr = self._symmetric("reduce_scatter", nbytes, candidates, input)
         algo = self._model.choose("reduce_scatter", nbytes, candidates)
         if algo == "nccl":
             return super().reduce_scatter_single(output, input, opts)
@@ -354,19 +343,27 @@ class NVLSBackend(NCCLBackend):
             self._release_kernels()
         return super().shrink(ranks_to_exclude, shrink_flags, opts_override)
 
+    def _candidates(self, op: str, nbytes: int, ws: Workspace) -> list[str]:
+        fits_ll = nbytes <= ll_slot_bytes(ws, self.size())
+        if op == "allreduce":
+            staged = ["one_shot", "two_shot"] if nbytes <= ws.nbytes else []
+            return ["nccl", *(["ll"] if fits_ll else []), *staged]
+        if op == "all_gather":
+            return ["nccl", "ll"] if fits_ll else ["nccl"]
+        fits = self.size() * nbytes <= ws.nbytes
+        return ["nccl", "staged"] if fits else ["nccl"]
+
     def _symmetric(
-        self,
-        op: str,
-        algo: str,
-        nbytes: int,
-        candidates: list[str],
-        tensor: torch.Tensor,
+        self, op: str, nbytes: int, candidates: list[str], tensor: torch.Tensor
     ) -> int:
-        model = self._model
+        model, algo = self._model, IN_PLACE[op]
         best = min(model.cost(op, a, nbytes) for a in candidates)
         if model.forced.get(op) != algo and model.cost(op, algo, nbytes) >= best:
             return 0
-        return self._multicast_address(tensor)
+        mc_ptr = self._multicast_address(tensor)
+        if mc_ptr:
+            candidates.append(algo)
+        return mc_ptr
 
     def _multicast_address(self, tensor: torch.Tensor) -> int:
         nbytes = tensor.numel() * tensor.element_size()
