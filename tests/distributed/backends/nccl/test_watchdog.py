@@ -241,7 +241,7 @@ def test_process_exits_cleanly_with_pending_ops() -> None:
 
 @dist_worker(backend=BACKEND)
 def _hung_collective(rank: int, ws: int) -> None:
-    pg = dist.new_group(backend="pynccl", timeout=timedelta(seconds=2))
+    pg = dist.new_group(backend=BACKEND, timeout=timedelta(seconds=2))
     backend = dist.get_backend_impl(pg)
     t = torch.ones(1024, device="cuda")
     dist.all_reduce(t, group=pg)
@@ -269,7 +269,7 @@ def _hung_collective(rank: int, ws: int) -> None:
 
 @dist_worker(backend=BACKEND)
 def _per_op_timeout_overrides_group(rank: int, ws: int) -> None:
-    pg = dist.new_group(backend="pynccl")
+    pg = dist.new_group(backend=BACKEND)
     backend = dist.get_backend_impl(pg)
     dist.set_timeout(timedelta(seconds=7), pg)
     assert backend.options._timeout == timedelta(seconds=7)
@@ -392,7 +392,7 @@ _PR_SET_DUMPABLE = 4
 @dist_worker(backend=BACKEND)
 def _hung_collective_tears_down(rank: int, ws: int) -> None:
     ctypes.CDLL(None).prctl(_PR_SET_DUMPABLE, 0)
-    pg = dist.new_group(backend="pynccl", timeout=timedelta(seconds=2))
+    pg = dist.new_group(backend=BACKEND, timeout=timedelta(seconds=2))
     t = torch.ones(1024, device="cuda")
     dist.all_reduce(t, group=pg)
     torch.cuda.synchronize()

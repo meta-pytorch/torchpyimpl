@@ -27,6 +27,7 @@ dev = [
 
 [project.entry-points."torch.distributed.backends"]
 pynccl = "torchpyimpl.distributed.backends.nccl:register"
+nvls = "torchpyimpl.distributed.backends.nvls:register"
 
 [project.urls]
 Repository = "https://github.com/meta-pytorch/torchpyimpl"
@@ -256,4 +257,5 @@ markers = [
     "peer_access: requires peer access between the GPUs",
     "fabric: requires usable CUDA fabric handles",
     "sm90: requires compute capability 9.0+ (multimem instructions)",
+    "multicast: requires GPUs with NVLink SHARP (multicast) between them",
 ]

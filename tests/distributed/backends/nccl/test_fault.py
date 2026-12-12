@@ -26,7 +26,7 @@ pytestmark = pytest.mark.multi_gpu
 
 @dist_worker(backend=BACKEND)
 def _shrink(rank: int, ws: int) -> None:
-    pg = dist.new_group(backend="pynccl")
+    pg = dist.new_group(backend=BACKEND)
     dropped = ws - 1
     if rank == dropped:
         dist.destroy_process_group(pg)
@@ -44,7 +44,7 @@ def _shrink(rank: int, ws: int) -> None:
 
 @dist_worker(backend=BACKEND)
 def _shrink_abort_drops_failed_rank(rank: int, ws: int) -> None:
-    pg = dist.new_group(backend="pynccl")
+    pg = dist.new_group(backend=BACKEND)
     backend = dist.get_backend_impl(pg)
     t = torch.ones(1024, device="cuda")
     dist.all_reduce(t, group=pg)
@@ -70,7 +70,7 @@ def _shrink_abort_drops_failed_rank(rank: int, ws: int) -> None:
 
 @dist_worker(backend=BACKEND)
 def _suspend_resume(rank: int, ws: int) -> None:
-    pg = dist.new_group(backend="pynccl")
+    pg = dist.new_group(backend=BACKEND)
     backend = dist.get_backend_impl(pg)
     t = torch.ones(1 << 20, device="cuda")
     dist.all_reduce(t, group=pg)

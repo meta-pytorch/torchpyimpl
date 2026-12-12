@@ -1157,6 +1157,15 @@ class NCCLBackend(BackendBase):
         ranks: Sequence[int],
         opts: BackendBase.Options | None,
     ) -> Self | None:
+        return self._split_as(type(self), store, ranks, opts)
+
+    def _split_as[B: NCCLBackend](
+        self,
+        cls: type[B],
+        store: dist.Store,
+        ranks: Sequence[int],
+        opts: BackendBase.Options | None,
+    ) -> B | None:
         self._failure.check()
         ranks = list(ranks)
         options = self._derive_options(ranks, opts)
@@ -1173,7 +1182,7 @@ class NCCLBackend(BackendBase):
             if not member:
                 return None
             wait_ready(comm, options._timeout)
-        return type(self)(
+        return cls(
             store,
             ranks.index(self.rank()),
             len(ranks),
@@ -1269,15 +1278,19 @@ def _backend_options(
 
 
 def _create_backend(
-    dist_opts: _DistributedBackendOptions, pg_options: object
+    cls: type[NCCLBackend],
+    dist_opts: _DistributedBackendOptions,
+    pg_options: object,
 ) -> NCCLBackend | None:
     options = _backend_options(dist_opts, pg_options)
     parent = dist_opts.split_from
     if parent is not None:
         if not isinstance(parent, NCCLBackend):
             raise TypeError(f"pynccl cannot split from {type(parent).__name__}")
-        return parent.split(dist_opts.store, dist_opts.global_ranks_in_group, options)
-    return NCCLBackend(
+        return parent._split_as(
+            cls, dist_opts.store, dist_opts.global_ranks_in_group, options
+        )
+    return cls(
         dist_opts.store,
         dist_opts.group_rank,
         dist_opts.group_size,
@@ -1286,9 +1299,16 @@ def _create_backend(
     )
 
 
-def register() -> None:
-    if BACKEND_NAME in dist.Backend.backend_list:
+def register_backend_class(name: str, cls: type[NCCLBackend]) -> None:
+    if name in dist.Backend.backend_list:
         return
     dist.Backend.register_backend(
-        BACKEND_NAME, _create_backend, extended_api=True, devices=["cuda"]
+        name,
+        functools.partial(_create_backend, cls),
+        extended_api=True,
+        devices=["cuda"],
     )
+
+
+def register() -> None:
+    register_backend_class(BACKEND_NAME, NCCLBackend)

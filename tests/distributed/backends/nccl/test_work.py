@@ -197,7 +197,7 @@ def _barrier_in_graph(rank: int, ws: int) -> None:
 @dist_worker(backend=BACKEND)
 def _non_blocking_comm(rank: int, ws: int, blocking: bool | int) -> None:
     config = nccl.NCCLConfig(blocking=blocking)
-    pg = dist.new_group(backend="pynccl", pg_options=NCCLOptions(config))
+    pg = dist.new_group(backend=BACKEND, pg_options=NCCLOptions(config))
     assert not dist.get_backend_impl(pg)._blocking
     for async_op in (False, True, False):
         t = torch.full((1024,), float(rank + 1), device="cuda")

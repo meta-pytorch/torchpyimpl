@@ -161,3 +161,5 @@ jobs:
           echo "The H100 runner skipped the peer access tests"
           exit 1
         fi
+        # NVLSBackend must pass the pynccl suite too.
+        TORCHPYIMPL_TEST_BACKEND=nvls uv run pytest tests/distributed/backends/nccl -v -rs

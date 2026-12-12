@@ -117,8 +117,8 @@ def _split_non_blocking_parent(rank: int, ws: int) -> None:
 @dist_worker(backend=BACKEND)
 def _new_group_splits(rank: int, ws: int) -> None:
     calls: list[str] = []
-    split, nocolor = NCCLBackend.split, NCCLBackend.perform_nocolor_split
-    NCCLBackend.split = lambda self, *a: (calls.append("split"), split(self, *a))[1]  # type: ignore[method-assign]
+    split, nocolor = NCCLBackend._split_as, NCCLBackend.perform_nocolor_split
+    NCCLBackend._split_as = lambda self, *a: (calls.append("split"), split(self, *a))[1]  # type: ignore[method-assign]
     NCCLBackend.perform_nocolor_split = lambda self, d: (
         calls.append("nocolor"),
         nocolor(self, d),
