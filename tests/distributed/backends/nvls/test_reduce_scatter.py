@@ -1,0 +1,179 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+
+from __future__ import annotations
+
+import random
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from tests.distributed._dist_worker import dist_worker, store_path
+from tests.distributed.backends.nccl._world import world_size
+from tests.distributed.backends.nvls.test_allreduce import _input, _kernel_calls, _TOL
+
+from torchpyimpl.distributed import symmetric_memory as symm_mem
+
+
+pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
+
+_RS = "reduce_scatter"
+
+
+def _check(out: torch.Tensor, rank: int, ws: int, seed: int) -> None:
+    n = out.numel()
+    total = sum(_input(r, ws * n, out.dtype, seed).float() for r in range(ws))
+    want = torch.as_tensor(total[rank * n : (rank + 1) * n]).to(out.dtype)
+    tol = _TOL.get(out.dtype, 1e-5) * ws
+    torch.testing.assert_close(out.cpu(), want, rtol=tol, atol=tol)
+
+
+def _staged_numel(dtype: torch.dtype) -> int:
+    backend = dist.get_backend_impl()
+    numel = backend.workspace().nbytes // (backend.size() * dtype.itemsize)
+    return numel - numel % (16 // dtype.itemsize)
+
+
+@dist_worker(backend="nvls")
+def _sums(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
+    per_vec = 16 // dtype.itemsize
+    sizes = [per_vec, 1000 * per_vec, _staged_numel(dtype)]
+    with _kernel_calls() as calls:
+        for seed, n in enumerate(sizes):
+            inp = _input(rank, ws * n, dtype, seed).cuda()
+            out = torch.empty(n, dtype=dtype, device="cuda")
+            work = dist.reduce_scatter_tensor(out, inp, async_op=async_op)
+            if work is not None:
+                work.wait()
+            _check(out, rank, ws, seed)
+    assert calls == [_RS] * len(sizes)
+
+
+@dist_worker(backend="nvls")
+def _symmetric_in_place(rank: int, ws: int) -> None:
+    n = 2 * _staged_numel(torch.float32)
+    sym = symm_mem.empty(ws * n + 1024, device="cuda")
+    symm_mem.rendezvous(sym, dist.group.WORLD)
+    with _kernel_calls() as calls:
+        for seed, inp in enumerate([sym[: ws * n], sym[1024:]]):
+            inp.copy_(_input(rank, ws * n, torch.float32, seed))
+            out = torch.empty(n, device="cuda")
+            dist.reduce_scatter_tensor(out, inp)
+            _check(out, rank, ws, seed)
+    assert calls == [_RS, _RS]
+
+
+@dist_worker(backend="nvls")
+def _falls_back(rank: int, ws: int) -> None:
+    too_large = _staged_numel(torch.float32) + 4
+    cases = [
+        (3, torch.float32, dist.ReduceOp.SUM),
+        (too_large, torch.float32, dist.ReduceOp.SUM),
+        (1024, torch.float32, dist.ReduceOp.MAX),
+        (1024, torch.float64, dist.ReduceOp.SUM),
+    ]
+    with _kernel_calls() as calls:
+        for seed, (n, dtype, op) in enumerate(cases):
+            inp = _input(rank, ws * n, dtype, seed).cuda()
+            out = torch.empty(n, dtype=dtype, device="cuda")
+            dist.reduce_scatter_tensor(out, inp, op=op)
+            inputs = torch.stack([_input(r, ws * n, dtype, seed) for r in range(ws)])
+            full = inputs.amax(0) if op == dist.ReduceOp.MAX else inputs.sum(0)
+            want = full[rank * n : (rank + 1) * n]
+            torch.testing.assert_close(out.cpu(), want, rtol=1e-5, atol=1e-5 * ws)
+        inp = _input(rank, ws * 1024, torch.float32, 9).cuda()
+        out = torch.empty(1024, device="cuda")
+        with dist._coalescing_manager(device=inp.device, async_ops=True) as cm:
+            dist.reduce_scatter_tensor(out, inp)
+        cm.wait()
+        _check(out, rank, ws, 9)
+    assert calls == []
+
+
+@dist_worker(backend="nvls")
+def _alignment_differs(rank: int, ws: int) -> None:
+    n = 1024
+    misaligned = rank % 2 == 0
+    in_base = torch.empty(ws * n + 1, device="cuda")
+    out_base = torch.empty(n + 1, device="cuda")
+    inp = in_base[1:] if misaligned else in_base[: ws * n]
+    out = out_base[1:] if misaligned else out_base[:n]
+    inp.copy_(_input(rank, ws * n, torch.float32, 4))
+    with _kernel_calls() as calls:
+        dist.reduce_scatter_tensor(out, inp)
+    _check(out, rank, ws, 4)
+    assert calls == [_RS]
+
+
+@dist_worker(backend="nvls")
+def _back_to_back(rank: int, ws: int) -> None:
+    max_n = _staged_numel(torch.float32)
+    sym = symm_mem.empty(ws * max_n, device="cuda")
+    symm_mem.rendezvous(sym, dist.group.WORLD)
+    rng = random.Random(0)
+    results = []
+    for i in range(300):
+        n = rng.randint(1, max_n // 4) * 4
+        if rank == i % ws:
+            torch.cuda._sleep(200_000)
+        out = torch.empty(n, device="cuda")
+        kind = rng.choice(["staged", "symmetric", "all_reduce"])
+        if kind == "all_reduce":
+            out.fill_(rank + i)
+            dist.all_reduce(out)
+        else:
+            inp = (
+                sym[: ws * n]
+                if kind == "symmetric"
+                else torch.empty(ws * n, device="cuda")
+            )
+            inp.copy_(torch.arange(ws * n, device="cuda") % 97 + rank + i)
+            dist.reduce_scatter_tensor(out, inp)
+        results.append((i, kind, out))
+    torch.cuda.synchronize()
+    wrong = []
+    for i, kind, out in results:
+        n = out.numel()
+        if kind == "all_reduce":
+            want = torch.full_like(out, sum(r + i for r in range(ws)))
+        else:
+            idx = torch.arange(rank * n, (rank + 1) * n, device="cuda")
+            want = ws * (idx % 97) + sum(r + i for r in range(ws))
+        if not torch.equal(out, want.float()):
+            wrong.append(i)
+    assert not wrong, wrong
+
+
+@pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str
+)
+def test_reduce_scatter(dtype: torch.dtype, async_op: bool) -> None:
+    ws = world_size()
+    mp.spawn(_sums, args=(ws, store_path(), dtype, async_op), nprocs=ws)
+
+
+def test_symmetric_input_read_in_place() -> None:
+    ws = world_size()
+    mp.spawn(_symmetric_in_place, args=(ws, store_path()), nprocs=ws)
+
+
+def test_falls_back_to_nccl() -> None:
+    ws = world_size()
+    mp.spawn(_falls_back, args=(ws, store_path()), nprocs=ws)
+
+
+def test_alignment_differs_across_ranks() -> None:
+    ws = world_size()
+    mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
+
+
+def test_back_to_back() -> None:
+    ws = world_size()
+    mp.spawn(_back_to_back, args=(ws, store_path()), nprocs=ws)

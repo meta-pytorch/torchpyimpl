@@ -26,6 +26,7 @@ from torchpyimpl.distributed.backends.nvls._options import check_provider, NVLSO
 from torchpyimpl.distributed.backends.nvls.kernels._ptx import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.nvls.kernels.allreduce import one_shot_all_reduce
 from torchpyimpl.distributed.backends.nvls.kernels.ht import (
+    reduce_scatter,
     two_shot_all_reduce,
     two_shot_all_reduce_symmetric,
 )
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
         _DistributedBackendOptions,
         AllgatherOptions,
         AllreduceOptions,
+        ReduceScatterOptions,
     )
 
     from torchpyimpl.distributed.backends._compat import BackendBase
@@ -228,10 +230,57 @@ class NVLSBackend(NCCLBackend):
 
         return self._nvls_launch("all_gather_single", opts, kernel, input, output)
 
+    @_batchable
+    def reduce_scatter_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: ReduceScatterOptions
+    ) -> NCCLWork:
+        self._check_sharded(input, output, "reduce_scatter_single")
+        op = opts.reduceOp
+        op = op if isinstance(op, _RedOpType) else op.op
+        nbytes = output.numel() * output.element_size()
+        ws = None
+        if (
+            self._batch is None
+            and op == dist.ReduceOp.SUM
+            and output.dtype in DTYPES
+            and nbytes > 0
+            and nbytes % VEC_BYTES == 0
+        ):
+            ws = self.workspace()
+        mc_ptr = self._multicast_address(input) if ws is not None else 0
+        if ws is None or (
+            mc_ptr == 0 and input.numel() * input.element_size() > ws.nbytes
+        ):
+            return super().reduce_scatter_single(output, input, opts)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            aligned_in = mc_ptr or input.data_ptr() % VEC_BYTES == 0
+            src = input if aligned_in else input.clone()
+            aligned = output.data_ptr() % VEC_BYTES == 0
+            dst = output if aligned else torch.empty_like(output)
+            reduce_scatter(
+                src.data_ptr(),
+                mc_ptr,
+                dst.data_ptr(),
+                nbytes,
+                output.dtype,
+                ws,
+                rank=self.rank(),
+                world_size=self.size(),
+                device=self.device.index,
+                stream=stream,
+                timeout_ns=timeout_ns,
+            )
+            if not aligned:
+                output.copy_(dst)
+
+        return self._nvls_launch("reduce_scatter_single", opts, kernel, input, output)
+
     def _nvls_launch(
         self,
         op: str,
-        opts: AllreduceOptions | AllgatherOptions,
+        opts: AllreduceOptions | AllgatherOptions | ReduceScatterOptions,
         kernel: Callable[[int], None],
         *tensors: torch.Tensor,
     ) -> NCCLWork:

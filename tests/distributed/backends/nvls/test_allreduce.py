@@ -35,6 +35,7 @@ _KERNELS = (
     "ll_all_gather",
     "ll_all_reduce",
     "one_shot_all_reduce",
+    "reduce_scatter",
     "two_shot_all_reduce",
     "two_shot_all_reduce_symmetric",
 )
