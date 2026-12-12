@@ -165,7 +165,7 @@ def ll_all_reduce(
     blocks = min(MAX_BLOCKS, -(-n_vec // _THREADS))
     per_block = -(-n_vec // blocks)
     _ll(world_size, DTYPES[dtype], device)(
-        stream, inp, out, ws.data, ws.mc_data, ll_slot_bytes(ws, world_size),
+        stream, inp, out, ws.ll, ws.mc_ll, ll_slot_bytes(ws, world_size),
         ws.pad, ws.mc_pad, ws.counters.data_ptr(), ws.abort_flag.data_ptr(), rank,
         n_vec, per_block, timeout_ns, blocks,
     )  # fmt: skip

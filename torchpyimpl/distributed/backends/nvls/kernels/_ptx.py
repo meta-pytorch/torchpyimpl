@@ -52,6 +52,14 @@ def mc_st_v4(addr: Int64, v: list[Int32]) -> None:
     _asm(ptx, "l,r,r,r,r", 0, _ptr(addr), *v)
 
 
+_LD_REDUCE = ("v4.f32", "acc::f32.v4.bf16x2", "acc::f32.v4.f16x2")
+
+
+def mc_ld_reduce_v4(addr: Int64, kind: int) -> list[Int32]:
+    ptx = f"multimem.ld_reduce.weak.global.add.{_LD_REDUCE[kind]} {{$0, $1, $2, $3}}, [$4];"
+    return _asm(ptx, "=r,=r,=r,=r,l", 4, _ptr(addr))
+
+
 def _add_f32(a: Int32, b: Int32) -> Int32:
     return _asm("add.f32 $0, $1, $2;", "=r,r,r", 1, a, b)[0]
 

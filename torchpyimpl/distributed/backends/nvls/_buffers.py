@@ -36,7 +36,7 @@ class Workspace:
             _mempool.get_mem_pool(device, allocator), device=device
         ):
             self._tensor = torch.empty(
-                pad_bytes + nbytes, dtype=torch.uint8, device=device
+                pad_bytes + 2 * nbytes, dtype=torch.uint8, device=device
             )
         with torch.cuda.device(device):
             self._tensor[:pad_bytes].zero_()
@@ -48,8 +48,9 @@ class Workspace:
         self.nbytes = nbytes
         self.pad = self._tensor.data_ptr()
         self.data = self.pad + pad_bytes
+        self.ll = self.data + nbytes
         self.multicast = False
-        self.mc_pad = self.mc_data = 0
+        self.mc_pad = self.mc_data = self.mc_ll = 0
         self._pad_bytes = pad_bytes
 
     def rendezvous(self, group: dist.ProcessGroup) -> None:
@@ -58,6 +59,7 @@ class Workspace:
         self.multicast = mc != 0
         self.mc_pad = mc
         self.mc_data = mc + self._pad_bytes if mc else 0
+        self.mc_ll = self.mc_data + self.nbytes if mc else 0
 
     def peer_data(self, rank: int) -> int:
         handle = self._handle

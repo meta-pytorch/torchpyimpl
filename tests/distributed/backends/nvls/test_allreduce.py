@@ -31,7 +31,7 @@ pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
 
 _DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 _TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2, torch.float16: 1e-3}
-_KERNELS = ("ll_all_reduce", "one_shot_all_reduce")
+_KERNELS = ("ll_all_reduce", "one_shot_all_reduce", "two_shot_all_reduce")
 
 
 @contextlib.contextmanager
@@ -74,6 +74,7 @@ def _check(t: torch.Tensor, ws: int, seed: int) -> None:
 def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     elems_per_vec = 16 // dtype.itemsize
     sizes = [elems_per_vec, 1024, 16384 + elems_per_vec]
+    sizes.append((1 << 20) // dtype.itemsize + elems_per_vec)
     sizes.append(nvls.ALLREDUCE_MAX_BYTES // dtype.itemsize)
     with _kernel_calls() as calls:
         for seed, numel in enumerate(sizes):
@@ -82,7 +83,7 @@ def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> Non
             if work is not None:
                 work.wait()
             _check(t, ws, seed)
-    assert calls == ["ll_all_reduce"] * len(sizes)
+    assert len(calls) == len(sizes)
 
 
 @dist_worker(backend="nvls")
@@ -127,7 +128,7 @@ def _back_to_back(rank: int, ws: int) -> None:
     with _kernel_calls() as calls:
         tensors = []
         for i in range(60):
-            numel = [4, 4096, 32768][i % 3]
+            numel = [4, 4096, 32768, 1 << 18][i % 4]
             t = _input(rank, numel, torch.float32, 100 + i).cuda()
             with torch.cuda.stream(side if i % 2 else torch.cuda.current_stream()):
                 work = dist.all_reduce(t, async_op=i % 4 == 0)
@@ -159,7 +160,7 @@ def _captured(rank: int, ws: int) -> None:
 
 @dist_worker(backend="nvls")
 def _slow_reader(rank: int, ws: int) -> None:
-    numel = nvls.ALLREDUCE_MAX_BYTES // 4
+    numel = (1 << 20) // 4
     side = torch.cuda.Stream()
     a = torch.randn(4096, 4096, device="cuda")
     with _kernel_calls():
@@ -203,14 +204,16 @@ def _hung_kernel(rank: int, ws: int) -> None:
 
 
 @dist_worker(backend="nvls")
-def _one_shot_without_ll_room(rank: int, ws: int) -> None:
+def _kernel_by_size(rank: int, ws: int) -> None:
     nvls.ll_slot_bytes = lambda *_: 4096
+    sizes = [1024, 1028, nvls.ONE_SHOT_MAX_BYTES // 4, nvls.ONE_SHOT_MAX_BYTES // 4 + 4]
     with _kernel_calls() as calls:
-        for seed, numel in enumerate([1024, 1028]):
+        for seed, numel in enumerate(sizes):
             t = _input(rank, numel, torch.float32, seed).cuda()
             dist.all_reduce(t)
             _check(t, ws, seed)
-    assert calls == ["ll_all_reduce", "one_shot_all_reduce"]
+    one_shot, two_shot = "one_shot_all_reduce", "two_shot_all_reduce"
+    assert calls == ["ll_all_reduce", one_shot, one_shot, two_shot]
 
 
 @pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
@@ -230,9 +233,9 @@ def test_alignment_differs_across_ranks() -> None:
     mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
 
 
-def test_one_shot_without_ll_room() -> None:
+def test_kernel_by_size() -> None:
     ws = world_size()
-    mp.spawn(_one_shot_without_ll_room, args=(ws, store_path()), nprocs=ws)
+    mp.spawn(_kernel_by_size, args=(ws, store_path()), nprocs=ws)
 
 
 def test_back_to_back() -> None:

@@ -14,17 +14,13 @@ import cutlass
 import cutlass.cute as cute
 from cuda.bindings import driver as cuda_driver  # noqa: TC002
 from cutlass import Int32, Int64
-from cutlass.utils.distributed import (
-    multimem_ld_reduce_4xf32,
-    multimem_ld_reduce_8xbf16,
-    multimem_ld_reduce_8xf16,
-)
 
 from torchpyimpl.distributed.backends.nvls._buffers import MAX_BLOCKS, Workspace
 from torchpyimpl.distributed.backends.nvls.kernels._launch import Launcher
 from torchpyimpl.distributed.backends.nvls.kernels._ptx import (
     DTYPES,
     ld_v4,
+    mc_ld_reduce_v4,
     st_v4,
     VEC_BYTES,
 )
@@ -38,22 +34,7 @@ if TYPE_CHECKING:
     import torch
 
 
-_GMEM = cute.AddressSpace.gmem
 _THREADS = 512
-
-
-@cute.jit
-def _ld_reduce_v4(
-    addr: Int64, kind: cutlass.Constexpr[int]
-) -> tuple[Int32, Int32, Int32, Int32]:
-    ptr = cute.make_ptr(Int32, addr, _GMEM)
-    if cutlass.const_expr(kind == 0):
-        a, b, c, d = multimem_ld_reduce_4xf32(ptr)
-    elif cutlass.const_expr(kind == 1):
-        a, b, c, d = multimem_ld_reduce_8xbf16(ptr)
-    else:
-        a, b, c, d = multimem_ld_reduce_8xf16(ptr)
-    return Int32(a), Int32(b), Int32(c), Int32(d)
 
 
 @cute.kernel
@@ -92,7 +73,7 @@ def _one_shot_kernel(
         i = start + tidx
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
-            st_v4(out + offset, list(_ld_reduce_v4(mc_data + offset, kind)))
+            st_v4(out + offset, mc_ld_reduce_v4(mc_data + offset, kind))
             i = i + Int32(_THREADS)
         block_barrier(counters, mc_pad, pad, abort_flag, rank, deadline, world_size)
 
