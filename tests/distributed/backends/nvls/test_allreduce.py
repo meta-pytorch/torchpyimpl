@@ -1,0 +1,236 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+
+from __future__ import annotations
+
+import contextlib
+import time
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+from tests.distributed._dist_worker import dist_worker, store_path
+from tests.distributed.backends.nccl._world import world_size
+
+from torchpyimpl.distributed.backends.nvls import _backend as nvls
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
+
+_DTYPES = [torch.float32, torch.bfloat16, torch.float16]
+_TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2, torch.float16: 1e-3}
+
+
+@contextlib.contextmanager
+def _kernel_calls(group: dist.ProcessGroup | None = None) -> Iterator[list[int]]:
+    assert dist.get_backend_impl(group).workspace() is not None
+    calls: list[int] = []
+    real = nvls.one_shot_all_reduce
+
+    def counting(*args: object, **kwargs: object) -> None:
+        calls.append(1)
+        real(*args, **kwargs)  # pyrefly: ignore [bad-argument-type]
+
+    nvls.one_shot_all_reduce = counting
+    yield calls
+    nvls.one_shot_all_reduce = real
+
+
+def _input(rank: int, numel: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed * 1000 + rank)
+    return torch.randn(numel, generator=g).to(dtype)
+
+
+def _expected(ws: int, numel: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
+    total = sum(_input(r, numel, dtype, seed).float() for r in range(ws))
+    return torch.as_tensor(total).to(dtype)
+
+
+def _check(t: torch.Tensor, ws: int, seed: int) -> None:
+    tol = _TOL[t.dtype] * ws
+    expected = _expected(ws, t.numel(), t.dtype, seed)
+    torch.testing.assert_close(t.cpu(), expected, rtol=tol, atol=tol)
+
+
+@dist_worker(backend="nvls")
+def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
+    elems_per_vec = 16 // dtype.itemsize
+    sizes = [elems_per_vec, 1024, 16384 + elems_per_vec]
+    sizes.append(nvls.ONE_SHOT_MAX_BYTES // dtype.itemsize)
+    with _kernel_calls() as calls:
+        for seed, numel in enumerate(sizes):
+            t = _input(rank, numel, dtype, seed).cuda()
+            work = dist.all_reduce(t, async_op=async_op)
+            if work is not None:
+                work.wait()
+            _check(t, ws, seed)
+    assert len(calls) == len(sizes)
+
+
+@dist_worker(backend="nvls")
+def _falls_back(rank: int, ws: int) -> None:
+    max_elems = nvls.ONE_SHOT_MAX_BYTES // 4
+    with _kernel_calls() as calls:
+        for seed, (numel, dtype, op) in enumerate(
+            [
+                (3, torch.float32, dist.ReduceOp.SUM),
+                (max_elems + 4, torch.float32, dist.ReduceOp.SUM),
+                (1024, torch.float32, dist.ReduceOp.MAX),
+                (1024, torch.float64, dist.ReduceOp.SUM),
+            ]
+        ):
+            t = _input(rank, numel, dtype, seed).cuda()
+            dist.all_reduce(t, op=op)
+            reduced = torch.stack([_input(r, numel, dtype, seed) for r in range(ws)])
+            want = reduced.amax(0) if op == dist.ReduceOp.MAX else reduced.sum(0)
+            torch.testing.assert_close(t.cpu(), want, rtol=1e-5, atol=1e-5 * ws)
+        t = _input(rank, 1024, torch.float32, 10).cuda()
+        with dist._coalescing_manager(device=t.device, async_ops=True) as cm:
+            dist.all_reduce(t)
+        cm.wait()
+        _check(t, ws, 10)
+    assert calls == []
+
+
+@dist_worker(backend="nvls")
+def _alignment_differs(rank: int, ws: int) -> None:
+    with _kernel_calls() as calls:
+        base = _input(rank, 1025, torch.float32, 9).cuda()
+        t = base[1:] if rank % 2 == 0 else base[1:].clone()
+        dist.all_reduce(t)
+        want = sum(_input(r, 1025, torch.float32, 9)[1:] for r in range(ws))
+        torch.testing.assert_close(t.cpu(), want, rtol=1e-5, atol=1e-5 * ws)
+    assert len(calls) == 1
+
+
+@dist_worker(backend="nvls")
+def _back_to_back(rank: int, ws: int) -> None:
+    side = torch.cuda.Stream()
+    with _kernel_calls() as calls:
+        tensors = []
+        for i in range(60):
+            numel = [4, 4096, 32768][i % 3]
+            t = _input(rank, numel, torch.float32, 100 + i).cuda()
+            with torch.cuda.stream(side if i % 2 else torch.cuda.current_stream()):
+                work = dist.all_reduce(t, async_op=i % 4 == 0)
+            if work is not None:
+                work.wait()
+            tensors.append((t, 100 + i))
+        torch.cuda.synchronize()
+        for t, seed in tensors:
+            _check(t, ws, seed)
+    assert len(calls) == 60
+
+
+@dist_worker(backend="nvls")
+def _captured(rank: int, ws: int) -> None:
+    with _kernel_calls() as calls:
+        t = _input(rank, 1024, torch.float32, 20).cuda()
+        dist.all_reduce(t)
+        _check(t, ws, 20)
+        static = torch.zeros(1024, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            dist.all_reduce(static)
+        for seed in (21, 22):
+            static.copy_(_input(rank, 1024, torch.float32, seed))
+            graph.replay()
+            _check(static, ws, seed)
+    assert len(calls) == 2
+
+
+@dist_worker(backend="nvls")
+def _slow_reader(rank: int, ws: int) -> None:
+    numel = nvls.ONE_SHOT_MAX_BYTES // 4
+    side = torch.cuda.Stream()
+    a = torch.randn(4096, 4096, device="cuda")
+    with _kernel_calls():
+        for rnd in range(3):
+            if rank == 1:
+                with torch.cuda.stream(side):
+                    for _ in range(4):
+                        a @ a
+            tensors = [
+                _input(rank, numel, torch.float32, 1000 * rnd + i).cuda()
+                for i in range(40)
+            ]
+            for t in tensors:
+                dist.all_reduce(t)
+            torch.cuda.synchronize()
+            for i, t in enumerate(tensors):
+                _check(t, ws, 1000 * rnd + i)
+
+
+@dist_worker(backend="nvls")
+def _hung_kernel(rank: int, ws: int) -> None:
+    pg = dist.new_group(backend="nvls", timeout=timedelta(seconds=2))
+    backend = dist.get_backend_impl(pg)
+    assert backend.workspace() is not None
+    t = torch.ones(1024, device="cuda")
+    if rank == 0:
+        with _kernel_calls(pg) as calls:
+            work = dist.all_reduce(t, group=pg, async_op=True)
+        assert calls == [1]
+        deadline = time.monotonic() + 30
+        while backend.comm_ptr != 0:
+            assert time.monotonic() < deadline, "watchdog did not abort"
+            time.sleep(0.05)
+        torch.cuda.synchronize()
+        with pytest.raises(dist.DistBackendError, match="did not complete within"):
+            work.wait()
+    else:
+        backend.abort()
+    dist.barrier()
+    dist.destroy_process_group(pg)
+
+
+@pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("dtype", _DTYPES, ids=str)
+def test_matches_nccl(dtype: torch.dtype, async_op: bool) -> None:
+    ws = world_size()
+    mp.spawn(_matches_nccl, args=(ws, store_path(), dtype, async_op), nprocs=ws)
+
+
+def test_falls_back_to_nccl() -> None:
+    ws = world_size()
+    mp.spawn(_falls_back, args=(ws, store_path()), nprocs=ws)
+
+
+def test_alignment_differs_across_ranks() -> None:
+    ws = world_size()
+    mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
+
+
+def test_back_to_back() -> None:
+    ws = world_size()
+    mp.spawn(_back_to_back, args=(ws, store_path()), nprocs=ws)
+
+
+def test_graph_capture_after_eager_op() -> None:
+    ws = world_size()
+    mp.spawn(_captured, args=(ws, store_path()), nprocs=ws)
+
+
+def test_slow_reader() -> None:
+    ws = world_size()
+    mp.spawn(_slow_reader, args=(ws, store_path()), nprocs=ws)
+
+
+def test_hung_kernel_is_released_by_the_watchdog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "2")
+    ws = world_size()
+    mp.spawn(_hung_kernel, args=(ws, store_path()), nprocs=ws)
