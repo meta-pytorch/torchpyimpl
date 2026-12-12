@@ -31,15 +31,15 @@ def _default_backend(rank: int, ws: int) -> None:
     device = torch.device("cuda", rank)
     backend = dist.get_backend_impl()
     assert isinstance(backend, NCCLBackend)
-    assert dist.get_backend() == "pynccl"
-    assert backend.getBackendName() == "pynccl"
+    assert dist.get_backend() == BACKEND
+    assert backend.getBackendName() == BACKEND
     assert backend.device == device
     assert (backend.rank(), backend.size()) == (rank, ws)
     assert (backend.comm.rank, backend.comm.nranks) == (rank, ws)
     assert backend.comm.device.device_id == rank
     assert backend.comm_ptr != 0
     assert isinstance(backend.options, NCCLOptions)
-    timeout = dist.distributed_c10d._get_default_timeout("pynccl")
+    timeout = dist.distributed_c10d._get_default_timeout(BACKEND)
     assert backend.options._timeout == timeout
     assert f"comm=0x{backend.comm_ptr:x}" in repr(backend)
     info = get_group_info(dist.group.WORLD, device)
@@ -51,9 +51,7 @@ def _default_backend(rank: int, ws: int) -> None:
 def _new_group_options(rank: int, ws: int) -> None:
     config = nccl.NCCLConfig(blocking=False)
     opts = NCCLOptions(config, is_high_priority_stream=True)
-    pg = dist.new_group(
-        backend="pynccl", pg_options=opts, timeout=timedelta(seconds=30)
-    )
+    pg = dist.new_group(backend=BACKEND, pg_options=opts, timeout=timedelta(seconds=30))
     backend = dist.get_backend_impl(pg)
     assert isinstance(backend, NCCLBackend)
     assert backend.comm_ptr not in (0, dist.get_backend_impl().comm_ptr)
@@ -72,7 +70,7 @@ def _process_group_nccl_options(rank: int, ws: int) -> None:
     opts = dist.ProcessGroupNCCL.Options(is_high_priority_stream=True)
     opts.config.blocking = 0
     opts.config.max_ctas = 8
-    pg = dist.new_group(backend="pynccl", pg_options=opts)
+    pg = dist.new_group(backend=BACKEND, pg_options=opts)
     backend = dist.get_backend_impl(pg)
     assert backend.options.is_high_priority_stream
     assert backend.options.config == nccl.NCCLConfig(blocking=False, max_ctas=8)
@@ -82,7 +80,7 @@ def _process_group_nccl_options(rank: int, ws: int) -> None:
 
 @dist_worker(backend=BACKEND)
 def _subgroup(rank: int, ws: int) -> None:
-    pg = dist.new_group(ranks=[0], backend="pynccl")
+    pg = dist.new_group(ranks=[0], backend=BACKEND)
     if rank != 0:
         assert pg == dist.GroupMember.NON_GROUP_MEMBER
         return
@@ -94,7 +92,7 @@ def _subgroup(rank: int, ws: int) -> None:
 
 @dist_worker(backend=BACKEND)
 def _bad_pg_options(rank: int, ws: int) -> None:
-    dist.new_group(backend="pynccl", pg_options=object())  # pyrefly: ignore
+    dist.new_group(backend=BACKEND, pg_options=object())  # pyrefly: ignore
 
 
 @dist_worker(backend=BACKEND, bind_device=False)

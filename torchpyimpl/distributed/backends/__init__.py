@@ -9,10 +9,15 @@ from torchpyimpl.distributed.backends.nccl import (
     NCCLOptions,
     register as _register_nccl,
 )
+from torchpyimpl.distributed.backends.nvls import (
+    NVLSBackend,
+    register as _register_nvls,
+)
 
 
 def register_backends() -> None:
     _register_nccl()
+    _register_nvls()
 
 
-__all__ = ["NCCLBackend", "NCCLOptions", "register_backends"]
+__all__ = ["NCCLBackend", "NCCLOptions", "NVLSBackend", "register_backends"]

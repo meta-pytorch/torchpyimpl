@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -13,7 +14,7 @@ import torch
 import torch.distributed as dist
 
 
-BACKEND: str = "pynccl"
+BACKEND: str = os.environ.get("TORCHPYIMPL_TEST_BACKEND", "pynccl")
 
 FLOAT8: tuple[torch.dtype, ...] = (
     torch.float8_e4m3fn,
