@@ -41,11 +41,3 @@ def get_backend() -> PoolBackend:
     if _backend_resolver is None:
         raise RuntimeError("no symmetric-memory backend has been registered")
     return _backend_resolver()
-
-
-def alloc(size: int, device: int, stream: int) -> int:
-    return get_backend().alloc(size, device, stream)
-
-
-def free(ptr: int, size: int, device: int, stream: int) -> None:
-    get_backend().free(ptr, size, device, stream)

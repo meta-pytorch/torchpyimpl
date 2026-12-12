@@ -76,7 +76,7 @@ def rendezvous(
     if isinstance(group, str):
         group = dist.distributed_c10d._resolve_process_group(GroupName(group))
     device = tensor.device
-    allocator = _symm_mem.get_allocator_instance()
+    allocator = _symm_mem.allocator_for(int(tensor.data_ptr()))
     info = get_group_info(group, device, require_comm=allocator.requires_nccl_comm)
     return allocator.rendezvous(
         int(tensor.data_ptr()),
