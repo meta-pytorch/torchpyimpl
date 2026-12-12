@@ -28,6 +28,9 @@ _BUS_FACTOR = {
 }
 
 
+_GRAPH_OPS = 20
+
+
 def _sizes(lo: int, hi: int) -> list[int]:
     sizes, s = [], lo
     while s <= hi:
@@ -36,8 +39,15 @@ def _sizes(lo: int, hi: int) -> list[int]:
     return sizes
 
 
-def _op(name: str, nbytes: int, ws: int) -> Callable[[], object]:
-    full = torch.ones(max(nbytes // 4, ws), device="cuda")
+def _op(name: str, nbytes: int, ws: int, symmetric: bool) -> Callable[[], object]:
+    numel = max(nbytes // 4, ws)
+    if symmetric:
+        from torchpyimpl.distributed import symmetric_memory as symm_mem
+
+        full = symm_mem.empty(numel, device="cuda").fill_(1)
+        symm_mem.rendezvous(full, dist.group.WORLD)
+    else:
+        full = torch.ones(numel, device="cuda")
     shard = full[: full.numel() // ws].clone()
     if name == "all_reduce":
         return lambda: dist.all_reduce(full)
@@ -52,7 +62,7 @@ def _worker(
     os.environ["LOCAL_RANK"] = str(rank)
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
-    if backend == "pynccl":
+    if backend in ("pynccl", "nvls"):
         from torchpyimpl.distributed.backends import register_backends
 
         register_backends()
@@ -63,16 +73,31 @@ def _worker(
         world_size=ws,
         device_id=device,
     )
+    if args.calibrate and backend == "nvls":
+        from torchpyimpl.distributed.backends.nvls import calibrate
+
+        if calibrate() is None and rank == 0:
+            print("nvls: no multicast workspace, so no calibration")
     results = {}
     for name in args.ops:
         for nbytes in _sizes(args.min_bytes, args.max_bytes):
-            run = _op(name, nbytes, ws)
+            run = _op(name, nbytes, ws, args.symmetric)
             iters = max(
                 5, min(args.iters, int(args.iters * (1 << 20) / max(nbytes, 1 << 20)))
             )
             for _ in range(5):
                 run()
             torch.cuda.synchronize()
+            step, steps, graph = run, iters, None
+            if args.graph:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    for _ in range(_GRAPH_OPS):
+                        run()
+                step, steps = graph.replay, max(1, iters // _GRAPH_OPS)
+                iters = steps * _GRAPH_OPS
+                step()
+                torch.cuda.synchronize()
             dist.barrier()
             start, end = (
                 torch.cuda.Event(enable_timing=True),
@@ -80,13 +105,14 @@ def _worker(
             )
             t0 = time.perf_counter()
             start.record()
-            for _ in range(iters):
-                run()
+            for _ in range(steps):
+                step()
             end.record()
             host = (time.perf_counter() - t0) / iters
             end.synchronize()
             gpu = start.elapsed_time(end) / 1e3 / iters
             results[(name, nbytes)] = (gpu, host)
+            step = graph = None
     if rank == 0:
         out[backend] = results
     dist.destroy_process_group()
@@ -102,6 +128,11 @@ def main() -> None:
     parser.add_argument("--min-bytes", type=int, default=1 << 10)
     parser.add_argument("--max-bytes", type=int, default=1 << 28)
     parser.add_argument("--iters", type=int, default=200)
+    parser.add_argument("--graph", action="store_true", help="time CUDA-graph replays")
+    parser.add_argument(
+        "--symmetric", action="store_true", help="buffers in symmetric memory"
+    )
+    parser.add_argument("--calibrate", action="store_true", help="calibrate nvls first")
     args = parser.parse_args()
     ws = args.world_size
 
