@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import time
 from dataclasses import dataclass, field
 from typing import cast, TYPE_CHECKING
 
@@ -24,6 +25,11 @@ from torchpyimpl.distributed.backends.nccl._bootstrap import resolve_device
 from torchpyimpl.distributed.backends.nccl._types import check_tensor, single_tensor
 from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Workspace
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
+from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import (
+    DTYPES,
+    one_shot_all_reduce,
+    VEC_BYTES,
+)
 
 
 if TYPE_CHECKING:
@@ -61,6 +67,9 @@ if TYPE_CHECKING:
 _SHRINK_ABORT = 0x01
 
 _WORKSPACE_BYTES = 4 << 20
+ONE_SHOT_MAX_BYTES = 128 << 10
+
+_RedOpType = dist.ReduceOp.RedOpType
 
 
 @contextlib.contextmanager
@@ -133,6 +142,8 @@ class PyCCLBackend(BackendBase):
         self._seq = 0
         self._batch: _Batch | None = None
         self._workspace: Workspace | None = None
+        self._nvls_stream: torch.cuda.Stream | None = None
+        self._nvls_done = torch.cuda.Event()
         try:
             self._cpu = dist.ProcessGroupGloo(
                 dist.PrefixStore("pyccl/cpu", store), rank, size, options._timeout
@@ -150,6 +161,12 @@ class PyCCLBackend(BackendBase):
 
     def workspace(self) -> Workspace | None:
         return self._workspace
+
+    def _ws(self) -> Workspace:
+        ws = self._workspace
+        if ws is None:
+            raise dist.DistBackendError(f"pyccl: {self} is shut down")
+        return ws
 
     @property
     def options(self) -> PyCCLOptions:
@@ -173,10 +190,14 @@ class PyCCLBackend(BackendBase):
         self._abort_comm()
 
     def _abort_comm(self) -> None:
-        pass
+        self._release_kernels()
 
     def shutdown(self) -> None:
         try:
+            if self._failure.kind != ErrorType.SUCCESS:
+                self._release_kernels()
+            else:
+                self._wait_device()
             ws, self._workspace = self._workspace, None
             if ws is not None:
                 ws.close()
@@ -581,9 +602,43 @@ class PyCCLBackend(BackendBase):
         self, tensors: Sequence[torch.Tensor], opts: AllreduceOptions
     ) -> Work:
         tensor = self._single(tensors, "allreduce")
-        if not tensor.numel():
+        nbytes = tensor.numel() * tensor.element_size()
+        if not nbytes:
             return self._nvls_empty("allreduce", opts, tensor)
-        raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
+        op = opts.reduceOp
+        op = op if isinstance(op, _RedOpType) else op.op
+        if (
+            op != dist.ReduceOp.SUM
+            or tensor.dtype not in DTYPES
+            or nbytes > ONE_SHOT_MAX_BYTES
+            or nbytes % VEC_BYTES
+        ):
+            raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
+        ws = self._ws()
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            # The kernel needs 16-byte aligned addresses. Only a view at an
+            # unaligned offset gets the two extra copies. clone() keeps the
+            # dense layout, and the kernel reads the elements in storage order.
+            aligned = tensor.data_ptr() % VEC_BYTES == 0
+            buf = tensor if aligned else tensor.clone()
+            one_shot_all_reduce(
+                buf.data_ptr(),
+                buf.data_ptr(),
+                nbytes,
+                tensor.dtype,
+                ws,
+                rank=self.rank(),
+                world_size=self.size(),
+                device=self.device.index,
+                stream=stream,
+                timeout_ns=timeout_ns,
+            )
+            if not aligned:
+                tensor.copy_(buf)
+
+        return self._nvls_launch("allreduce", opts, kernel, tensor)
 
     @_batchable
     def all_gather_single(
@@ -735,6 +790,39 @@ class PyCCLBackend(BackendBase):
     def barrier(self, opts: BarrierOptions) -> Work:
         raise self._no_kernel("barrier")
 
+    def _nvls_launch(
+        self,
+        op: str,
+        opts: _Options,
+        kernel: Callable[[int], None],
+        *tensors: torch.Tensor,
+        result: list[torch.Tensor] | None = None,
+        sync_host: bool = False,
+    ) -> Work:
+        def enqueue(stream: int) -> None:
+            if torch.cuda.is_current_stream_capturing():
+                kernel(stream)
+                return
+            current = torch.cuda.current_stream()
+            last = self._nvls_stream
+            if last is not None and last != current:
+                current.wait_event(self._nvls_done)
+            self._nvls_stream = current
+            kernel(stream)
+            self._nvls_done.record(current)
+
+        if result is None:
+            result = [tensors[-1]] if tensors else []
+        return self._launch(
+            op,
+            opts.asyncOp,
+            enqueue,
+            tensors,
+            result=result,
+            sync_host=sync_host,
+            timeout=opts.timeout,
+        )
+
     def _nvls_empty(
         self,
         op: str,
@@ -761,6 +849,34 @@ class PyCCLBackend(BackendBase):
             raise ValueError(
                 f"pyccl {op}: the root rank must be in [0, {self.size()}), got {root}"
             )
+
+    def _trap_after_ns(self, timeout: timedelta) -> int:
+        if timeout.total_seconds() <= 0:
+            timeout = self._options._timeout
+        return int((2 * timeout.total_seconds() + 60) * 1e9)
+
+    def _release_kernels(self) -> None:
+        ws = self._workspace
+        if ws is None:
+            return
+        ws.abort()
+        self._wait_kernels(limit=10.0)
+
+    def _wait_device(self) -> None:
+        # A replay of a CUDA graph does not record _nvls_done. Thus wait for
+        # all work on the device before the workspace memory is unmapped.
+        with contextlib.suppress(RuntimeError):
+            torch.cuda.synchronize(self._device)
+
+    def _wait_kernels(self, limit: float | None = None) -> None:
+        deadline = None if limit is None else time.monotonic() + limit
+        while deadline is None or time.monotonic() < deadline:
+            try:
+                if self._nvls_done.query():
+                    return
+            except RuntimeError:
+                return
+            time.sleep(1e-3)
 
 
 def _backend_options(
