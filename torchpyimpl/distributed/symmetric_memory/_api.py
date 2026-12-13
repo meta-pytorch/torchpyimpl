@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -19,12 +20,17 @@ from torchpyimpl.distributed.symmetric_memory import (
     _symm_mem,
 )
 from torchpyimpl.distributed.symmetric_memory._comm import get_group_info
+from torchpyimpl.distributed.symmetric_memory._rdzv import rdzv_backend_key
 from torchpyimpl.distributed.symmetric_memory._stream_order import group_stream_guard
 from torchpyimpl.distributed.symmetric_memory._symm_mem import (
     barrier_state_offset,
     signal_pad_bytes,
     signal_pad_slots,
 )
+
+
+if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Backend
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -71,21 +77,50 @@ def empty(
 
 def rendezvous(
     tensor: torch.Tensor,
-    group: dist.ProcessGroup | str,
+    group: dist.ProcessGroup | str | None = None,
+    rdzv_backend: Backend | None = None,
 ) -> _symm_mem.SymmMemHandle:
+    ptr = int(tensor.data_ptr())
+    allocator = _symm_mem.allocator_for(ptr)
+    if rdzv_backend is not None and allocator.requires_nccl_comm:
+        raise ValueError(
+            "rendezvous: an allocation of the NCCL backend registers its window "
+            "on the communicator of the group and takes no rdzv_backend"
+        )
+    if group is None:
+        if rdzv_backend is None:
+            raise ValueError("rendezvous needs a group, an rdzv_backend or both")
+        return allocator.rendezvous(
+            ptr,
+            rdzv_backend_key(rdzv_backend),
+            rdzv_backend.rank(),
+            rdzv_backend.size(),
+            tensor.device,
+            rdzv_backend=rdzv_backend,
+        )
     if isinstance(group, str):
         group = dist.distributed_c10d._resolve_process_group(GroupName(group))
-    device = tensor.device
-    allocator = _symm_mem.allocator_for(int(tensor.data_ptr()))
-    info = get_group_info(group, device, require_comm=allocator.requires_nccl_comm)
+    info = get_group_info(
+        group, tensor.device, require_comm=allocator.requires_nccl_comm
+    )
+    if rdzv_backend is not None and (rdzv_backend.rank(), rdzv_backend.size()) != (
+        info.rank,
+        info.world_size,
+    ):
+        raise ValueError(
+            f"rendezvous: rdzv_backend is rank {rdzv_backend.rank()} of "
+            f"{rdzv_backend.size()}, but the group is rank {info.rank} of "
+            f"{info.world_size}"
+        )
     return allocator.rendezvous(
-        int(tensor.data_ptr()),
+        ptr,
         info.comm_ptr,
         info.rank,
         info.world_size,
-        device,
+        tensor.device,
         group=group,
         timeout_ms=info.timeout_ms,
+        rdzv_backend=rdzv_backend,
     )
 
 

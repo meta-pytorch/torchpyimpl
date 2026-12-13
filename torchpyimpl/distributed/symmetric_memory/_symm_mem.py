@@ -12,6 +12,7 @@ import threading
 import weakref
 from dataclasses import dataclass, field
 from enum import auto, Enum
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -21,6 +22,10 @@ from torchpyimpl.distributed.symmetric_memory._cuda import (
     cu_memset_d8,
     should_skip_cuda_cleanup,
 )
+
+
+if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Backend
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -326,34 +331,49 @@ class SymmetricMemoryAllocatorBase:
                 )
         return released
 
+    def _close_entry(
+        self, rec: AllocRecord, comm_ptr: int, pai: _PeerAllocInfo
+    ) -> CleanupStatus:
+        try:
+            status = self.close_peers(pai)
+        except Exception:
+            logger.exception(
+                "failed to close symm window base=0x%x comm=0x%x",
+                rec.alloc_base,
+                comm_ptr,
+            )
+            status = CleanupStatus.FAILED
+        if status is CleanupStatus.CLEANED:
+            rec.per_comm.pop(comm_ptr, None)
+            for key in [k for k in rec.handles if k[1] == comm_ptr]:
+                rec.handles.pop(key, None)
+        elif status is CleanupStatus.FAILED:
+            pai.cleanup_failed = True
+        return status
+
     def _close_record_peers(self, rec: AllocRecord) -> tuple[CleanupStatus, int]:
         overall = CleanupStatus.CLEANED
         cleaned = 0
         with rec.reg_lock:
             for comm_ptr, pai in list(rec.per_comm.items()):
-                try:
-                    status = self.close_peers(pai)
-                except Exception:
-                    logger.exception(
-                        "failed to close symm window base=0x%x comm=0x%x",
-                        rec.alloc_base,
-                        comm_ptr,
-                    )
-                    status = CleanupStatus.FAILED
+                status = self._close_entry(rec, comm_ptr, pai)
                 if status is CleanupStatus.CLEANED:
-                    rec.per_comm.pop(comm_ptr, None)
-                    for key in [k for k in rec.handles if k[1] == comm_ptr]:
-                        rec.handles.pop(key, None)
                     cleaned += 1
-                if status is CleanupStatus.FAILED:
-                    pai.cleanup_failed = True
+                elif status is CleanupStatus.FAILED:
                     overall = CleanupStatus.FAILED
-                elif (
-                    status is CleanupStatus.DEFERRED
-                    and overall is CleanupStatus.CLEANED
-                ):
+                elif overall is CleanupStatus.CLEANED:
                     overall = CleanupStatus.DEFERRED
         return overall, cleaned
+
+    def release_peers(self, buffer_ptr: int, comm_ptr: int) -> CleanupStatus:
+        rec, _ = self.find_covering(buffer_ptr)
+        if rec is None:
+            raise KeyError(f"no symmetric allocation covers ptr 0x{buffer_ptr:x}")
+        with rec.reg_lock:
+            pai = rec.per_comm.get(comm_ptr)
+            if pai is None:
+                return CleanupStatus.CLEANED
+            return self._close_entry(rec, comm_ptr, pai)
 
     def _free_record_physical(self, rec: AllocRecord, buffer_ptr: int) -> CleanupStatus:
         try:
@@ -427,6 +447,7 @@ class SymmetricMemoryAllocatorBase:
         size: int | None = None,
         group: object | None = None,
         timeout_ms: int = 0,
+        rdzv_backend: Backend | None = None,
     ) -> SymmMemHandle:
         rec, offset = self.find_covering(buffer_ptr)
         if rec is None:
@@ -475,7 +496,9 @@ class SymmetricMemoryAllocatorBase:
                     "starting capture; later calls on the same buffer reuse "
                     "the cached handle.",
                 )
-                pai = self.establish_peers(rec, comm_ptr, world_size, device, group)
+                pai = self.establish_peers(
+                    rec, comm_ptr, world_size, device, group, rdzv_backend
+                )
                 rec.per_comm[comm_ptr] = pai
             handle = self._make_handle(
                 rec,
@@ -572,6 +595,7 @@ class SymmetricMemoryAllocatorBase:
         world_size: int,
         device: torch.device,
         group: object | None = None,
+        rdzv_backend: Backend | None = None,
     ) -> _PeerAllocInfo:
         raise NotImplementedError
 

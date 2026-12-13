@@ -12,13 +12,17 @@ import logging
 import os
 import socket
 from dataclasses import dataclass
-from typing import cast
+from typing import cast, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from cuda.bindings import driver
 
 from torchpyimpl.distributed.symmetric_memory import _cuda
+from torchpyimpl.distributed.symmetric_memory._rdzv import (
+    all_gather_object,
+    default_rdzv_backend,
+)
 from torchpyimpl.distributed.symmetric_memory._symm_mem import (
     _device_index,
     _PeerAllocInfo,
@@ -28,6 +32,10 @@ from torchpyimpl.distributed.symmetric_memory._symm_mem import (
     SymmetricMemoryAllocatorBase,
 )
 from torchpyimpl.distributed.symmetric_memory.backends import _ipc_fd
+
+
+if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Backend
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -413,15 +421,18 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         world_size: int,
         device: torch.device,
         group: object | None = None,
+        rdzv_backend: Backend | None = None,
     ) -> _PeerAllocInfo:
-        if group is None:
+        if rdzv_backend is not None:
+            backend = rdzv_backend
+        elif group is not None:
+            backend = default_rdzv_backend(cast(dist.ProcessGroup, group))
+        else:
             raise RuntimeError(
-                "CUDA-IPC rendezvous needs the process group to exchange IPC "
-                "handles; call rendezvous(tensor, group) (the group is threaded "
-                "through to the allocator)."
+                "CUDA-IPC rendezvous needs a process group or an rdzv_backend to "
+                "send the IPC handles; call rendezvous(tensor, group)"
             )
-        pg = cast(dist.ProcessGroup, group)
-        rank = dist.get_rank(pg)
+        rank = backend.rank()
         mine = cast(_CudaMapping, rec.handle)
         transport = get_transport(mine.device)
 
@@ -437,8 +448,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
             "multicast": cu_device_supports_multicast(mine.device),
             "transport": transport.value,
         }
-        gathered_objects: list[object] = [None] * world_size
-        dist.all_gather_object(gathered_objects, payload, group=pg)
+        gathered_objects = all_gather_object(backend, payload)
         gathered = [cast(dict[str, object], info) for info in gathered_objects]
         self._validate(gathered, rank, mine.size, transport)
 
@@ -446,7 +456,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         dev_idx = _device_index(device)
 
         exported = self._agree_ready_to_exchange(
-            mine, dev_idx, transport, pg, world_size
+            mine, dev_idx, transport, backend, world_size
         )
 
         signal_pads: list[int] = []
@@ -457,7 +467,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         setup_error: Exception | None = None
         try:
             signal_pads, imported = self._import_peers(
-                mine, gathered, pg, rank, world_size, dev_idx, transport, exported
+                mine, gathered, backend, rank, world_size, dev_idx, transport, exported
             )
             buffers = [s + off for s in signal_pads]
             buffers_dev = torch.tensor(buffers, dtype=torch.int64, device=device)
@@ -467,7 +477,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         except Exception as e:
             setup_error = e
 
-        if not _all_agree(pg, world_size, setup_error is None):
+        if not _all_agree(backend, world_size, setup_error is None):
             for m in imported:
                 cu_vmm_free(m.base, m.size, m.handle)
             if setup_error is not None:
@@ -482,7 +492,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
 
         try:
             multicast, multicast_ptr = self._init_multicast(
-                mine, gathered, pg, rank, world_size, dev_idx, off, transport
+                mine, gathered, backend, rank, world_size, dev_idx, off, transport
             )
         except Exception as e:
             for m in imported:
@@ -513,7 +523,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         mine: _CudaMapping,
         dev_idx: int,
         transport: IpcHandleType,
-        pg: dist.ProcessGroup,
+        backend: Backend,
         world_size: int,
     ) -> int | None:
         local_error: Exception | None = None
@@ -531,7 +541,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
             local_error = e
 
         try:
-            agreed = _all_agree(pg, world_size, local_error is None)
+            agreed = _all_agree(backend, world_size, local_error is None)
         except BaseException as e:
             if exported is not None:
                 os.close(exported)
@@ -551,7 +561,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
     def _import_peers(
         mine: _CudaMapping,
         gathered: list[dict[str, object]],
-        pg: dist.ProcessGroup,
+        backend: Backend,
         rank: int,
         world_size: int,
         dev_idx: int,
@@ -559,7 +569,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         exported: int | None,
     ) -> tuple[list[int], list[_CudaMapping]]:
         handles, fds = _share_handles(
-            exported, gathered, pg, rank, world_size, transport
+            exported, gathered, backend, rank, world_size, transport
         )
         signal_pads: list[int] = []
         imported: list[_CudaMapping] = []
@@ -611,7 +621,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         self,
         mine: _CudaMapping,
         gathered: list[dict[str, object]],
-        pg: dist.ProcessGroup,
+        backend: Backend,
         rank: int,
         world_size: int,
         dev_idx: int,
@@ -627,7 +637,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
         mc_addr = 0
 
         def all_agree(ok: bool) -> bool:
-            return _all_agree(pg, world_size, ok)
+            return _all_agree(backend, world_size, ok)
 
         try:
             mc_exported: bytes | int | None = None
@@ -642,7 +652,7 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
                 return None, 0
 
             shared, fds = _broadcast_handle(
-                mc_exported, pg, rank, world_size, transport
+                mc_exported, backend, rank, world_size, transport
             )
             try:
                 if shared is None:
@@ -751,16 +761,14 @@ class CUDAIPCAllocator(SymmetricMemoryAllocatorBase):
             )
 
 
-def _all_agree(pg: dist.ProcessGroup, world_size: int, ok: bool) -> bool:
-    flags: list[object] = [None for _ in range(world_size)]
-    dist.all_gather_object(flags, ok, group=pg)
-    return all(flags)
+def _all_agree(backend: Backend, world_size: int, ok: bool) -> bool:
+    return all(all_gather_object(backend, ok))
 
 
 def _share_handles(
     exported: int | None,
     gathered: list[dict[str, object]],
-    pg: dist.ProcessGroup,
+    backend: Backend,
     rank: int,
     world_size: int,
     transport: IpcHandleType,
@@ -769,7 +777,7 @@ def _share_handles(
         handles = [cast(bytes | int | None, info["handle"]) for info in gathered]
         return handles, []
     try:
-        fds = _ipc_fd.all_gather_fds(exported, pg)
+        fds = _ipc_fd.all_gather_fds(exported, backend)
     except BaseException as e:
         if exported is not None:
             os.close(exported)
@@ -784,18 +792,17 @@ def _share_handles(
 
 def _broadcast_handle(
     exported: bytes | int | None,
-    pg: dist.ProcessGroup,
+    backend: Backend,
     rank: int,
     world_size: int,
     transport: IpcHandleType,
 ) -> tuple[bytes | int | None, list[int | None]]:
     if transport is IpcHandleType.FABRIC:
-        shared: list[object] = [None for _ in range(world_size)]
-        dist.all_gather_object(shared, exported, group=pg)
+        shared = all_gather_object(backend, exported)
         return cast(bytes | int | None, shared[0]), []
     fd = cast(int | None, exported)
     try:
-        fds = _ipc_fd.all_gather_fds(fd, pg)
+        fds = _ipc_fd.all_gather_fds(fd, backend)
     except BaseException as e:
         if fd is not None:
             os.close(fd)

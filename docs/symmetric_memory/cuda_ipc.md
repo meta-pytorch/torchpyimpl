@@ -83,7 +83,7 @@ processes:
 | | `fabric` | `fd` |
 |---|---|---|
 | handle | 64 opaque bytes | a POSIX file descriptor |
-| exchange | rides `dist.all_gather_object` | `SCM_RIGHTS` over `AF_UNIX` |
+| exchange | rides the all-gather on the rendezvous backend | `SCM_RIGHTS` over `AF_UNIX` |
 | hardware | fabric-capable (GB200/GB300, IMEX-enabled H100 NVSwitch) | any P2P-capable GPU |
 | reach | across nodes in the fabric | **single node only** |
 
@@ -107,11 +107,11 @@ install a *new* fd for the same open file in the receiver.
 
 ```
   every rank binds an AF_UNIX/SOCK_DGRAM socket in its own 0700 directory
-  all_gather_object the paths          (bind first, so every peer is listening)
+  all-gather the paths                 (bind first, so every peer is listening)
   ring, world_size - 1 steps:
       send what you currently hold to rank + 1
       receive rank - k's fd from rank - 1   (reject any other sender)
-  all_gather_object an ok flag          (if one rank failed, every rank raises)
+  all-gather an ok flag                (if one rank failed, every rank raises)
 ```
 
 **Only the previous rank can send to a socket.** Each rank binds its socket in
@@ -159,7 +159,7 @@ every rank:
   payload = {handle?, size, device,
              host, multicast, transport}
         |
-        +------------------------------->  all_gather_object
+        +------------------------------->  all-gather on the rendezvous backend
         |                              <-- every rank's payload
   _validate
         |

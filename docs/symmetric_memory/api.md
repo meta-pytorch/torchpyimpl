@@ -48,10 +48,28 @@ Both converge on the same allocator and the same handle.
 | `set_backend(name)` | `"CUDA"` (default) or `"NCCL"`; sets the backend of later allocations |
 | `set_signal_pad_size(n)` / `get_signal_pad_size()` | signal-pad bytes; frozen at the first allocation |
 | `empty(*size, dtype, device)` | tensor from the symmetric `MemPool` |
-| `rendezvous(tensor, group)` | collective; `group` is a process group or its name; returns a cached `SymmMemHandle` |
+| `rendezvous(tensor, group=None, rdzv_backend=None)` | collective; `group` is a process group or its name; `rdzv_backend` is the backend that sends the handles; returns a cached `SymmMemHandle` |
 | `free_pool(device, group=None)` | tear down peer state and release the device's pool of the active backend; with `group`, the ranks agree first; returns a `FreePoolStatus` |
 | `get_buffer`, `get_remote_tensor`, `get_signal_pad` | views over peer memory |
 | `has_multicast_support(handle)` | whether the allocation has a multimem pointer |
+
+The CUDA backend sends the handles of a rendezvous over a separate backend,
+the rendezvous backend. Thus a rendezvous does not use the backend of the
+group.
+
+- Give the rendezvous backend with `rdzv_backend`, for example a
+  `ProcessGroupGloo`. It must run collectives on CPU tensors, and its rank
+  and size must agree with the group. A backend that does not take CPU
+  tensors, for example NCCL, gives `ValueError`.
+- If you do not give `rdzv_backend`, the first rendezvous on a group makes a
+  gloo backend on the store of the group, with the timeout of the group. The
+  group keeps that backend for its lifetime. Each group has its own lock, so
+  a slow setup on one group does not block a rendezvous on other groups.
+- If you give only `rdzv_backend`, without a group, the handle has no group.
+
+The NCCL backend registers its windows on the communicator of the group. Thus
+an allocation of the NCCL backend needs a group, and `rdzv_backend` gives
+`ValueError` for it.
 
 `SymmMemHandle` methods, for signal-pad synchronization:
 
