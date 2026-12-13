@@ -110,26 +110,31 @@ def test_pynccl_does_not_import_pyccl() -> None:
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
+@pytest.mark.multicast
 def test_default_backend() -> None:
     ws = world_size()
     mp.spawn(_default_backend, args=(ws, store_path()), nprocs=ws)
 
 
+@pytest.mark.multicast
 def test_ops_without_a_kernel_raise() -> None:
     ws = world_size()
     mp.spawn(_ops_without_a_kernel, args=(ws, store_path()), nprocs=ws)
 
 
+@pytest.mark.multicast
 def test_sync_batch_stays_on_the_caller_stream() -> None:
     ws = world_size()
     mp.spawn(_sync_batch_on_the_caller_stream, args=(ws, store_path()), nprocs=ws)
 
 
+@pytest.mark.multicast
 def test_subgroups_keep_the_class() -> None:
     ws = world_size()
     mp.spawn(_subgroups_keep_the_class, args=(ws, store_path()), nprocs=ws)
 
 
+@pytest.mark.multicast
 @pytest.mark.parametrize("worker", [_pyccl_under_pynccl, _pynccl_under_pyccl])
 def test_subgroups_get_the_requested_class(worker: Callable[..., None]) -> None:
     ws = world_size()

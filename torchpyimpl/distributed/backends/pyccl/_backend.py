@@ -22,6 +22,7 @@ from torchpyimpl.distributed.backends._watchdog import Failure, OpWatch
 from torchpyimpl.distributed.backends._work import Work
 from torchpyimpl.distributed.backends.nccl._bootstrap import resolve_device
 from torchpyimpl.distributed.backends.nccl._types import check_tensor, single_tensor
+from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Workspace
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
 
 
@@ -58,6 +59,8 @@ if TYPE_CHECKING:
 
 
 _SHRINK_ABORT = 0x01
+
+_WORKSPACE_BYTES = 4 << 20
 
 
 @contextlib.contextmanager
@@ -129,12 +132,24 @@ class PyCCLBackend(BackendBase):
         self._watch = OpWatch(self._failure, self._describe, device.index)
         self._seq = 0
         self._batch: _Batch | None = None
+        self._workspace: Workspace | None = None
+        try:
+            self._cpu = dist.ProcessGroupGloo(
+                dist.PrefixStore("pyccl/cpu", store), rank, size, options._timeout
+            )
+            self._workspace = create_workspace(self._cpu, device, _WORKSPACE_BYTES)
+        except BaseException:
+            self._watch.close()
+            raise
 
     def __repr__(self) -> str:
         return (
             f"PyCCLBackend(rank={self.rank()}, size={self.size()}, "
             f"device={self._device})"
         )
+
+    def workspace(self) -> Workspace | None:
+        return self._workspace
 
     @property
     def options(self) -> PyCCLOptions:
@@ -161,7 +176,12 @@ class PyCCLBackend(BackendBase):
         pass
 
     def shutdown(self) -> None:
-        self._watch.close()
+        try:
+            ws, self._workspace = self._workspace, None
+            if ws is not None:
+                ws.close()
+        finally:
+            self._watch.close()
 
     def _no_kernel(
         self,
