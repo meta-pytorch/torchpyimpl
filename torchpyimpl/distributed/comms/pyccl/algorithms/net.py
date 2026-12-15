@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import enum
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING
@@ -41,13 +40,8 @@ LL_THREADS: int = 1024
 POST_THREADS: int = 1024
 WARP: int = 32
 ROW_ALIGN: int = 64
-MAX_BLOCKS: int = 256
 SKIP: int = -1
-
-
-class Phase(enum.IntEnum):
-    REDUCE_SCATTER = 0
-    ALL_GATHER = 1
+UNROLL: int = 4
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -251,14 +245,6 @@ def _receive(
 
 
 @cute.jit
-def _node(row: Int64, me: Int32, per_peer: cutlass.Constexpr[int]) -> Int64:
-    node = row // Int64(per_peer)
-    if node >= Int64(me):
-        node = node + Int64(1)
-    return node
-
-
-@cute.jit
 def _part(
     length: Int64, parts: cutlass.Constexpr[int], align: cutlass.Constexpr[int]
 ) -> Int64:
@@ -267,46 +253,25 @@ def _part(
 
 
 @cute.kernel
-def _pyccl_net_exchange_kernel(
+def _pyccl_net_barrier_kernel(
     table: Int64,
     state: Int64,
     err: Int64,
-    me: Int32,
-    nbytes: Int64,
-    split: Int64,
-    piece: Int64,
-    src_off: Int64,
-    dst_off: Int64,
+    rows: Int32,
     timeout_ns: Int64,
-    phase: cutlass.Constexpr[int],
-    nodes: cutlass.Constexpr[int],
-    per_peer: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
 ) -> None:
     tidx, _, _ = cute.arch.thread_idx()
-    rows = (nodes - 1) * per_peer
-    if nbytes >= 0 and tidx % WARP == 0:
+    if rows >= 0 and tidx % WARP == 0:
         deadline = cute.arch.globaltimer() + timeout_ns
         for r in cutlass.range(tidx // WARP, rows, POST_THREADS // WARP):
-            row = Int64(r)
-            n = _node(row, me, per_peer)
-            k = row % Int64(per_peer)
-            owner = Int64(me)
-            src = src_off
-            if cutlass.const_expr(phase == Phase.REDUCE_SCATTER):
-                owner = n
-                src = src_off + n * split
-            length = cutlass.min(cutlass.max(nbytes - owner * split, Int64(0)), split)
-            per = _part(length, per_peer, VEC_BYTES)
-            off = cutlass.min(k * per, length)
-            part = cutlass.min(per, length - off)
             _post(
                 table,
                 state,
-                row,
-                dst_off + Int64(me) * piece + off,
-                src + off,
-                part,
+                Int64(r),
+                Int64(0),
+                Int64(0),
+                Int64(0),
                 True,
                 1,
                 deadline,
@@ -315,45 +280,6 @@ def _pyccl_net_exchange_kernel(
             )
         for r in cutlass.range(tidx // WARP, rows, POST_THREADS // WARP):
             _receive(table, state, Int64(r), deadline, err, bounded)
-
-
-@cute.kernel
-def _pyccl_net_reduce_kernel(
-    region: Int64,
-    out: Int64,
-    me: Int32,
-    count: Int32,
-    split: Int64,
-    piece: Int64,
-    send_off: Int64,
-    rs_off: Int64,
-    ag_send_off: Int64,
-    scale: Float64,
-    nodes: cutlass.Constexpr[int],
-    world_size: cutlass.Constexpr[int],
-    dtype: cutlass.Constexpr,
-    vec: cutlass.Constexpr[int],
-    op: cutlass.Constexpr[int],
-) -> None:
-    if count >= 0:
-        tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        bdim, _, _ = cute.arch.block_dim()
-        gdim, _, _ = cute.arch.grid_dim()
-        acc_t = acc_type(dtype)
-        bases = []
-        for n in cutlass.range_constexpr(nodes):
-            base = region + rs_off + Int64(n) * piece
-            if Int32(n) == me:
-                base = region + send_off + Int64(me) * split
-            bases.append(base)
-        for i in cutlass.range(bidx * bdim + tidx, count, gdim * bdim):
-            acc = reduce_vectors(
-                [vec_tensor(b, i, dtype, vec) for b in bases], acc_t, op
-            )
-            res = finish(acc, scale, acc_t, dtype, op, world_size)
-            vec_tensor(region + ag_send_off, i, dtype, vec).store(res)
-            vec_tensor(out, i, dtype, vec).store(res)
 
 
 @cute.jit
@@ -380,7 +306,16 @@ def _copy_units(
     tidx, _, _ = cute.arch.thread_idx()
     bdim, _, _ = cute.arch.block_dim()
     units = Int32(nbytes // Int64(vec * dtype.width // 8))
-    for i in cutlass.range(tidx, units, bdim):
+    step = bdim * Int32(UNROLL)
+    full = units // step * step
+    for i in cutlass.range(tidx, full, step):
+        values = [
+            vec_tensor(src, i + Int32(u) * bdim, dtype, vec).load()
+            for u in range(UNROLL)
+        ]
+        for u in cutlass.range_constexpr(UNROLL):
+            vec_tensor(dst, i + Int32(u) * bdim, dtype, vec).store(values[u])
+    for i in cutlass.range(full + tidx, units, bdim):
         vec_tensor(dst, i, dtype, vec).store(vec_tensor(src, i, dtype, vec).load())
 
 
@@ -681,78 +616,18 @@ def _pyccl_net_ll_all_reduce_kernel(
 
 
 @cute.jit
-def _launch_exchange(
+def _launch_barrier(
     table: Int64,
     state: Int64,
     err: Int64,
-    me: Int32,
-    nbytes: Int64,
-    split: Int64,
-    piece: Int64,
-    src_off: Int64,
-    dst_off: Int64,
+    rows: Int32,
     timeout_ns: Int64,
-    phase: cutlass.Constexpr[int],
-    nodes: cutlass.Constexpr[int],
-    per_peer: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
-    _pyccl_net_exchange_kernel(
-        table,
-        state,
-        err,
-        me,
-        nbytes,
-        split,
-        piece,
-        src_off,
-        dst_off,
-        timeout_ns,
-        phase,
-        nodes,
-        per_peer,
-        bounded,
-    ).launch(grid=[1, 1, 1], block=[POST_THREADS, 1, 1], smem=0, stream=stream)
-
-
-@cute.jit
-def _launch_reduce(
-    region: Int64,
-    out: Int64,
-    me: Int32,
-    count: Int32,
-    split: Int64,
-    piece: Int64,
-    send_off: Int64,
-    rs_off: Int64,
-    ag_send_off: Int64,
-    scale: Float64,
-    nodes: cutlass.Constexpr[int],
-    world_size: cutlass.Constexpr[int],
-    dtype: cutlass.Constexpr,
-    vec: cutlass.Constexpr[int],
-    op: cutlass.Constexpr[int],
-    blocks: Int32,
-    stream: cuda_driver.CUstream,
-) -> None:
-    _pyccl_net_reduce_kernel(
-        region,
-        out,
-        me,
-        count,
-        split,
-        piece,
-        send_off,
-        rs_off,
-        ag_send_off,
-        scale,
-        nodes,
-        world_size,
-        dtype,
-        vec,
-        op,
-    ).launch(grid=[blocks, 1, 1], block=[THREADS, 1, 1], smem=0, stream=stream)
+    _pyccl_net_barrier_kernel(table, state, err, rows, timeout_ns, bounded).launch(
+        grid=[1, 1, 1], block=[POST_THREADS, 1, 1], smem=0, stream=stream
+    )
 
 
 @cute.jit
@@ -925,67 +800,14 @@ def windows(nbytes: int, nodes: int, per_peer: int, piece: int) -> tuple[int, in
     return wlen, split, split // per_peer
 
 
-def reduce_blocks(count: int) -> int:
-    return max(1, min(MAX_BLOCKS, -(-count // THREADS)))
-
-
 @cache
-def exchange_kernel(
-    phase: Phase, nodes: int, per_peer: int, bounded: bool, device: int
-) -> Callable[..., None]:
+def barrier_kernel(bounded: bool, device: int) -> Callable[..., None]:
     i64, i32 = Int64(0), Int32(0)
     with torch.cuda.device(device):
         return compile_and_load(
-            _launch_exchange,
-            (
-                i64,
-                i64,
-                i64,
-                i32,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                int(phase),
-                nodes,
-                per_peer,
-                bounded,
-                compile_stream(),
-            ),
-            (0, 0, 0, 0, SKIP, 0, 0, 0, 0, 0, raw_stream()),
-        )
-
-
-@cache
-def reduce_kernel(
-    nodes: int, world_size: int, dtype: torch.dtype, vec: int, op: int, device: int
-) -> Callable[..., None]:
-    i64, i32 = Int64(0), Int32(0)
-    with torch.cuda.device(device):
-        return compile_and_load(
-            _launch_reduce,
-            (
-                i64,
-                i64,
-                i32,
-                i32,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                Float64(0),
-                nodes,
-                world_size,
-                CUTE_DTYPES[dtype],
-                vec,
-                op,
-                i32,
-                compile_stream(),
-            ),
-            (0, 0, 0, SKIP, 0, 0, 0, 0, 0, 1.0, 1, raw_stream()),
+            _launch_barrier,
+            (i64, i64, i64, i32, i64, bounded, compile_stream()),
+            (0, 0, 0, SKIP, 0, raw_stream()),
         )
 
 

@@ -28,13 +28,13 @@ from torchpyimpl.distributed.comms.pyccl._communicator import (
 )
 from torchpyimpl.distributed.comms.pyccl._ops import LEVEL_ONE_OPS, ReduceOp
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
-from torchpyimpl.distributed.comms.pyccl.algorithms import net
-from torchpyimpl.distributed.comms.pyccl.algorithms._common import VEC_BYTES
+from torchpyimpl.distributed.comms.pyccl.algorithms import net, net_pipeline
+from torchpyimpl.distributed.comms.pyccl.algorithms._common import copy_unit, VEC_BYTES
 
 
 DEFAULT_NET_CHUNK_BYTES: int = 4 << 20
 DEFAULT_LL_BYTES: int = 256 << 10
-DEFAULT_NET_LAG: int = 2
+DEFAULT_NET_LAG: int = 4
 
 
 @dataclass(frozen=True)
@@ -86,11 +86,12 @@ def _nbytes(t: torch.Tensor) -> int:
     return t.numel() * t.element_size()
 
 
-def _aligned(t: torch.Tensor, unit: int) -> torch.Tensor:
+def _aligned(t: torch.Tensor, unit: int, *, copy: bool = True) -> torch.Tensor:
     if t.data_ptr() % unit == 0:
         return t
     staging = torch.empty_like(t)
-    staging.copy_(t)
+    if copy:
+        staging.copy_(t)
     return staging
 
 
@@ -317,8 +318,17 @@ class MultiNodeCommunicator:
             return
         if self.local is not None:
             self.local.barrier()
+        _, t = self._net()
+        kernel = self._kernel(net.barrier_kernel, self._bounded)
         with torch.cuda.device(self._index):
-            self._exchange(net.Phase.ALL_GATHER, 0, self._stream())
+            kernel(
+                t.table_ptr,
+                t.state_ptr,
+                t.err_ptr,
+                t.rows,
+                self._timeout_ns,
+                self._stream(),
+            )
         if self.local is not None:
             self.local.barrier()
 
@@ -372,120 +382,107 @@ class MultiNodeCommunicator:
         self._net_reduce_scatter(output, rail, op, scale)
 
     def _net_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
-        layout, t = self._net()
-        self._exchange_kernel(net.Phase.ALL_GATHER)
-        stream = self._stream()
-        region = self._region
-        nbytes = input.numel()
-        for off in range(0, nbytes, layout.span):
-            size = min(layout.span, nbytes - off)
-            region[layout.ag_send : layout.ag_send + size].copy_(
-                input[off : off + size]
-            )
-            self._exchange(net.Phase.ALL_GATHER, self.nodes * size, stream, size)
-            for m in range(self.nodes):
-                dst = output[m * nbytes + off : m * nbytes + off + size]
-                if m == t.me:
-                    dst.copy_(input[off : off + size])
-                else:
-                    start = layout.ag + m * layout.span
-                    dst.copy_(region[start : start + size])
+        shard = input.numel()
+        unit = copy_unit(shard)
+        src = _aligned(input, unit)
+        out = _aligned(output, unit, copy=False)
+        self._gather(src, out, shard, shard, -1, unit)
+        if out is not output:
+            output.copy_(out)
 
     def _net_broadcast(self, tensor: torch.Tensor, root_node: int) -> None:
-        layout, t = self._net()
-        self._exchange_kernel(net.Phase.ALL_GATHER)
-        stream = self._stream()
-        region = self._region
         raw = tensor.view(torch.uint8)
         nbytes = raw.numel()
-        for off in range(0, nbytes, layout.span):
-            size = min(layout.span, nbytes - off)
-            if t.me == root_node:
-                region[layout.ag_send : layout.ag_send + size].copy_(
-                    raw[off : off + size]
-                )
-                self._exchange(net.Phase.ALL_GATHER, (t.me + 1) * size, stream, size)
-            else:
-                self._exchange(net.Phase.ALL_GATHER, 0, stream, size)
-                start = layout.ag + root_node * layout.span
-                raw[off : off + size].copy_(region[start : start + size])
+        unit = copy_unit(nbytes)
+        work = _aligned(raw, unit)
+        self._gather(work, work, nbytes, 0, root_node, unit)
+        if work is not raw:
+            raw.copy_(work)
+
+    def _gather(
+        self,
+        src: torch.Tensor,
+        out: torch.Tensor,
+        shard: int,
+        out_stride: int,
+        root: int,
+        unit: int,
+    ) -> None:
+        layout, t = self._net()
+        kernel = self._kernel(
+            net_pipeline.all_gather_kernel,
+            self.nodes,
+            t.qps_per_peer,
+            unit,
+            self._lag,
+            self._bounded,
+        )
+        _, split, sub = self._windows(shard)
+        kernel(
+            t.table_ptr,
+            t.state_ptr,
+            t.err_ptr,
+            t.region.ptr,
+            src.data_ptr(),
+            out.data_ptr(),
+            t.me,
+            root,
+            shard,
+            out_stride,
+            split,
+            sub,
+            layout.piece,
+            layout.send,
+            layout.rs,
+            self._timeout_ns,
+            self._stream(),
+        )
 
     def _net_reduce_scatter(
         self, output: torch.Tensor, input: torch.Tensor, op: ReduceOp, scale: float
     ) -> None:
         layout, t = self._net()
-        itemsize = output.element_size()
-        work = _aligned(output, VEC_BYTES)
-        n = output.numel()
-        per = layout.span // itemsize
-        region = self._region
-        raw = input.view(torch.uint8)
-        for start in range(0, n, per):
-            count = min(per, n - start)
-            size = count * itemsize
-            split = _round_up(size, VEC_BYTES)
-            unit = VEC_BYTES if size % VEC_BYTES == 0 else itemsize
-            reduce = self._reduce_kernel(output.dtype, unit, op)
-            self._exchange_kernel(net.Phase.REDUCE_SCATTER)
-            stream = self._stream()
-            for m in range(self.nodes):
-                src = (m * n + start) * itemsize
-                dst = layout.send + m * split
-                region[dst : dst + size].copy_(raw[src : src + size])
-            self._exchange(net.Phase.REDUCE_SCATTER, self.nodes * split, stream, split)
-            self._reduce_into(
-                reduce,
-                work.data_ptr() + start * itemsize,
-                size // unit,
-                split,
-                scale,
-                stream,
-            )
-        if work is not output:
-            output.copy_(work)
-
-    def _reduce_kernel(
-        self, dtype: torch.dtype, unit: int, op: ReduceOp
-    ) -> Callable[..., None]:
-        return self._kernel(
-            net.reduce_kernel,
+        itemsize = input.element_size()
+        shard = output.numel() * itemsize
+        unit = VEC_BYTES if shard % VEC_BYTES == 0 else itemsize
+        src = _aligned(input, unit)
+        out = _aligned(output, unit, copy=False)
+        kernel = self._kernel(
+            net_pipeline.reduce_scatter_kernel,
             self.nodes,
+            t.qps_per_peer,
             self.world_size,
-            dtype,
-            unit // dtype.itemsize,
+            input.dtype,
+            unit // itemsize,
             int(op),
+            self._lag,
+            self._bounded,
         )
-
-    def _exchange_kernel(self, phase: net.Phase) -> Callable[..., None]:
-        _, t = self._net()
-        return self._kernel(
-            net.exchange_kernel, phase, self.nodes, t.qps_per_peer, self._bounded
-        )
-
-    def _reduce_into(
-        self,
-        kernel: Callable[..., None],
-        out: int,
-        count: int,
-        split: int,
-        scale: float,
-        stream: int,
-    ) -> None:
-        layout, t = self._net()
+        _, split, sub = self._windows(shard)
         kernel(
+            t.table_ptr,
+            t.state_ptr,
+            t.err_ptr,
             t.region.ptr,
-            out,
+            src.data_ptr(),
+            out.data_ptr(),
             t.me,
-            count,
+            shard,
             split,
-            layout.span,
+            sub,
+            layout.piece,
             layout.send,
             layout.rs,
-            layout.ag_send,
             scale,
-            net.reduce_blocks(count),
-            stream,
+            self._timeout_ns,
+            self._stream(),
         )
+        if out is not output:
+            output.copy_(out)
+
+    def _windows(self, shard: int) -> tuple[int, int, int]:
+        layout, t = self._net()
+        return net.windows(self.nodes * shard, self.nodes, t.qps_per_peer, layout.piece)
 
     def _net_all_reduce(self, tensor: torch.Tensor, op: ReduceOp, scale: float) -> None:
         layout, _ = self._net()
@@ -575,29 +572,6 @@ class MultiNodeCommunicator:
             layout.ll_recv,
             layout.ll_dense,
             scale,
-            self._timeout_ns,
-            stream,
-        )
-
-    def _exchange(
-        self, phase: net.Phase, nbytes: int, stream: int, split: int = 0
-    ) -> None:
-        layout, t = self._net()
-        kernel = self._exchange_kernel(phase)
-        if phase == net.Phase.REDUCE_SCATTER:
-            src, dst = layout.send, layout.rs
-        else:
-            src, dst = layout.ag_send, layout.ag
-        kernel(
-            t.table_ptr,
-            t.state_ptr,
-            t.err_ptr,
-            t.me,
-            nbytes,
-            split,
-            layout.span,
-            src,
-            dst,
             self._timeout_ns,
             stream,
         )
