@@ -31,6 +31,11 @@ ACC_DTYPES: dict[torch.dtype, torch.dtype] = {
     torch.int64: torch.int64,
 }
 
+LEVEL_ONE_OPS: dict[ReduceOp, ReduceOp] = {
+    ReduceOp.AVG: ReduceOp.SUM,
+    ReduceOp.PREMUL_SUM: ReduceOp.SUM,
+}
+
 
 def check(name: str, op: ReduceOp, dtype: torch.dtype, factor: float | None) -> None:
     if dtype not in ACC_DTYPES:

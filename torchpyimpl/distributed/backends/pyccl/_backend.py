@@ -15,8 +15,8 @@ import torch.distributed as dist
 from torchpyimpl.distributed.backends._compat import BackendBase
 from torchpyimpl.distributed.backends.pyccl._types import check_tensor, flat, reduction
 from torchpyimpl.distributed.backends.pyccl._work import PycclWork
-from torchpyimpl.distributed.comms.pyccl import Communicator
 from torchpyimpl.distributed.comms.pyccl._communicator import DEFAULT_SCRATCH_BYTES
+from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
 
 
 if TYPE_CHECKING:
@@ -63,7 +63,7 @@ class PycclBackend(BackendBase):
     ) -> None:
         super().__init__(rank, size)
         self._device = device
-        self._comm = Communicator(
+        self._comm = MultiNodeCommunicator(
             store,
             rank,
             size,
@@ -86,7 +86,7 @@ class PycclBackend(BackendBase):
         return self._device
 
     @property
-    def communicator(self) -> Communicator:
+    def communicator(self) -> MultiNodeCommunicator:
         return self._comm
 
     @property

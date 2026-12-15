@@ -10,7 +10,7 @@ import dataclasses
 
 import torch
 
-from torchpyimpl.distributed.comms.pyccl._ops import ACC_DTYPES, ReduceOp
+from torchpyimpl.distributed.comms.pyccl._ops import ACC_DTYPES, LEVEL_ONE_OPS, ReduceOp
 
 
 _PRECISION: dict[torch.dtype, int] = {
@@ -147,6 +147,26 @@ def contract(
             acc = acc / torch.tensor(len(inputs), dtype=acc_dtype)
         else:
             acc = torch.div(acc, len(inputs), rounding_mode="trunc").to(acc_dtype)
+    if op is ReduceOp.PREMUL_SUM:
+        acc = acc * torch.tensor(_factor(factor), dtype=torch.float64).to(acc_dtype)
+    return acc.to(dtype)
+
+
+def contract_levels(
+    groups: list[list[torch.Tensor]],
+    op: ReduceOp = ReduceOp.SUM,
+    factor: float | None = None,
+) -> torch.Tensor:
+    dtype = groups[0][0].dtype
+    acc_dtype = ACC_DTYPES[dtype]
+    partials = [contract(g, LEVEL_ONE_OPS.get(op, op)) for g in groups]
+    world_size = sum(len(g) for g in groups)
+    acc = _fold(partials, op, acc_dtype)
+    if op is ReduceOp.AVG:
+        if dtype.is_floating_point:
+            acc = acc / torch.tensor(world_size, dtype=acc_dtype)
+        else:
+            acc = torch.div(acc, world_size, rounding_mode="trunc").to(acc_dtype)
     if op is ReduceOp.PREMUL_SUM:
         acc = acc * torch.tensor(_factor(factor), dtype=torch.float64).to(acc_dtype)
     return acc.to(dtype)

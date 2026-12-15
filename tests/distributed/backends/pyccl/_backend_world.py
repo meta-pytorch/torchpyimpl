@@ -12,11 +12,13 @@ import socket
 from contextlib import closing
 from typing import Any, TYPE_CHECKING
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from torchpyimpl.distributed.backends.pyccl import register
+from torchpyimpl.distributed.comms.pyccl.net._nic import available
 
 
 if TYPE_CHECKING:
@@ -29,20 +31,34 @@ def world_size() -> int:
     return torch.cuda.device_count()
 
 
+NODE_COUNTS: tuple[Any, ...] = (
+    1,
+    pytest.param(
+        2,
+        marks=pytest.mark.skipif(
+            world_size() < 2 or not available(),
+            reason="needs 2 GPUs, ibverbs and an active RDMA NIC",
+        ),
+    ),
+)
+
+
 def _free_port() -> int:
     with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
-def spawn(fn: Worker, *args: Any) -> None:
+def spawn(fn: Worker, *args: Any, nodes: int = 1) -> None:
     size = world_size()
-    mp.spawn(fn, args=(size, _free_port(), *args), nprocs=size, join=True)
+    mp.spawn(fn, args=(size, _free_port(), nodes, *args), nprocs=size, join=True)
 
 
 def pyccl_worker(fn: Worker) -> Worker:
     @functools.wraps(fn)
-    def run(rank: int, size: int, port: int, *args: Any) -> None:
+    def run(rank: int, size: int, port: int, nodes: int, *args: Any) -> None:
+        if nodes > 1:
+            os.environ["PYCCL_NODE"] = f"node{rank * nodes // size}"
         os.environ.update(
             MASTER_ADDR="127.0.0.1",
             MASTER_PORT=str(port),

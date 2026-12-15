@@ -92,15 +92,73 @@ def _reductions_worker(rank: int, size: int) -> None:
     _same(torch.view_as_real(z), torch.view_as_real(want), "complex sum")
 
 
-def test_reductions_match_the_contract() -> None:
-    _world.spawn(_reductions_worker)
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_reductions_match_the_contract(nodes: int) -> None:
+    _world.spawn(_reductions_worker, nodes=nodes)
+
+
+def _point_to_point(
+    rank: int, size: int, dev: torch.device, xs: list[torch.Tensor], n: int
+) -> None:
+    dtype = xs[0].dtype
+    x = xs[rank].to(dev)
+    small = [v[:n] for v in xs]
+    peer, source = (rank + 1) % size, (rank - 1) % size
+    uneven = [torch.empty(n + p, dtype=dtype, device=dev) for p in range(size)]
+    mine = xs[rank][: n + rank].to(dev)
+    dist.all_gather(uneven, mine)
+    for p, o in enumerate(uneven):
+        _same(o, xs[p][: n + p], "uneven all_gather")
+
+    out = torch.empty(n * size, dtype=dtype, device=dev)
+    dist.all_to_all_single(out, x)
+    want = torch.cat([v[rank * n : (rank + 1) * n] for v in xs])
+    _same(out, want, "all_to_all_single")
+
+    in_splits = [(rank + p) % 3 + 1 for p in range(size)]
+    out_splits = [(p + rank) % 3 + 1 for p in range(size)]
+    rows = (
+        torch.arange(sum(in_splits) * 4, dtype=torch.int64).reshape(-1, 4) + 1000 * rank
+    )
+    out = torch.empty(sum(out_splits), 4, dtype=torch.int64, device=dev)
+    dist.all_to_all_single(out, rows.to(dev), out_splits, in_splits)
+    expected = []
+    for p in range(size):
+        p_splits = [(p + q) % 3 + 1 for q in range(size)]
+        p_rows = (
+            torch.arange(sum(p_splits) * 4, dtype=torch.int64).reshape(-1, 4) + 1000 * p
+        )
+        start = sum(p_splits[:rank])
+        expected.append(p_rows[start : start + p_splits[rank]])
+    _same(out, torch.cat(expected), "uneven all_to_all_single")
+
+    outs = [torch.empty(n, dtype=dtype, device=dev) for _ in range(size)]
+    dist.all_to_all(outs, list(x.chunk(size)))
+    _same(torch.cat(outs), want, "all_to_all")
+
+    out = torch.empty(n, dtype=dtype, device=dev)
+    works = dist.batch_isend_irecv(
+        [
+            dist.P2POp(dist.isend, small[rank].to(dev), peer),
+            dist.P2POp(dist.irecv, out, source),
+        ]
+    )
+    for w in works:
+        w.wait()
+    _same(out, small[source], "batch_isend_irecv")
+
+    if rank == 0:
+        dist.send(small[0].to(dev), dst=size - 1)
+    elif rank == size - 1:
+        out = torch.empty(n, dtype=dtype, device=dev)
+        dist.recv(out, src=0)
+        _same(out, small[0], "send and recv")
 
 
 @_world.pyccl_worker
-def _movement_worker(rank: int, size: int) -> None:
+def _movement_worker(rank: int, size: int, point_to_point: bool) -> None:
     dev = torch.device("cuda", rank)
     root = size - 1
-    peer, source = (rank + 1) % size, (rank - 1) % size
     for dtype in (torch.bfloat16, torch.int8, torch.float64):
         n = 333
         xs = _inputs(size, n * size, dtype, seed=11)
@@ -115,39 +173,11 @@ def _movement_worker(rank: int, size: int) -> None:
         dist.all_gather(outs, small[rank].to(dev))
         _same(torch.cat(outs), torch.cat(small), "all_gather")
 
-        uneven = [torch.empty(n + p, dtype=dtype, device=dev) for p in range(size)]
-        mine = xs[rank][: n + rank].to(dev)
-        dist.all_gather(uneven, mine)
-        for p, o in enumerate(uneven):
-            _same(o, xs[p][: n + p], "uneven all_gather")
-
-        out = torch.empty(n * size, dtype=dtype, device=dev)
-        dist.all_to_all_single(out, x)
-        want = torch.cat([v[rank * n : (rank + 1) * n] for v in xs])
-        _same(out, want, "all_to_all_single")
-
-        in_splits = [(rank + p) % 3 + 1 for p in range(size)]
-        out_splits = [(p + rank) % 3 + 1 for p in range(size)]
-        rows = (
-            torch.arange(sum(in_splits) * 4, dtype=torch.int64).reshape(-1, 4)
-            + 1000 * rank
-        )
-        out = torch.empty(sum(out_splits), 4, dtype=torch.int64, device=dev)
-        dist.all_to_all_single(out, rows.to(dev), out_splits, in_splits)
-        expected = []
-        for p in range(size):
-            p_splits = [(p + q) % 3 + 1 for q in range(size)]
-            p_rows = (
-                torch.arange(sum(p_splits) * 4, dtype=torch.int64).reshape(-1, 4)
-                + 1000 * p
-            )
-            start = sum(p_splits[:rank])
-            expected.append(p_rows[start : start + p_splits[rank]])
-        _same(out, torch.cat(expected), "uneven all_to_all_single")
-
-        outs = [torch.empty(n, dtype=dtype, device=dev) for _ in range(size)]
-        dist.all_to_all(outs, list(x.chunk(size)))
-        _same(torch.cat(outs), want, "all_to_all")
+        if point_to_point:
+            _point_to_point(rank, size, dev, xs, n)
+        else:
+            with pytest.raises(NotImplementedError, match="between nodes"):
+                dist.all_to_all_single(torch.empty_like(x), x)
 
         b = small[rank].to(dev)
         dist.broadcast(b, src=root)
@@ -162,28 +192,12 @@ def _movement_worker(rank: int, size: int) -> None:
         dist.scatter(out, list(x.chunk(size)) if rank == root else None, src=root)
         _same(out, xs[root][rank * n : (rank + 1) * n], "scatter")
 
-        out = torch.empty(n, dtype=dtype, device=dev)
-        works = dist.batch_isend_irecv(
-            [
-                dist.P2POp(dist.isend, small[rank].to(dev), peer),
-                dist.P2POp(dist.irecv, out, source),
-            ]
-        )
-        for w in works:
-            w.wait()
-        _same(out, small[source], "batch_isend_irecv")
-
-        if rank == 0:
-            dist.send(small[0].to(dev), dst=size - 1)
-        elif rank == size - 1:
-            out = torch.empty(n, dtype=dtype, device=dev)
-            dist.recv(out, src=0)
-            _same(out, small[0], "send and recv")
         dist.barrier()
 
 
-def test_data_movement_matches_the_inputs() -> None:
-    _world.spawn(_movement_worker)
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_data_movement_matches_the_inputs(nodes: int) -> None:
+    _world.spawn(_movement_worker, nodes == 1, nodes=nodes)
 
 
 @_world.pyccl_worker
@@ -204,8 +218,9 @@ def _async_worker(rank: int, size: int) -> None:
     assert work.is_completed()
 
 
-def test_async_ops_and_futures() -> None:
-    _world.spawn(_async_worker)
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_async_ops_and_futures(nodes: int) -> None:
+    _world.spawn(_async_worker, nodes=nodes)
 
 
 @_world.pyccl_worker
@@ -237,8 +252,9 @@ def _graph_worker(rank: int, size: int) -> None:
         _same(scattered, avg, "graph reduce_scatter")
 
 
-def test_cuda_graph_capture_and_replay() -> None:
-    _world.spawn(_graph_worker)
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_cuda_graph_capture_and_replay(nodes: int) -> None:
+    _world.spawn(_graph_worker, nodes=nodes)
 
 
 @_world.pyccl_worker
@@ -255,5 +271,6 @@ def _groups_worker(rank: int, size: int) -> None:
         _same(b, T.contract(xs), "new group")
 
 
-def test_new_groups_have_their_own_communicator() -> None:
-    _world.spawn(_groups_worker)
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_new_groups_have_their_own_communicator(nodes: int) -> None:
+    _world.spawn(_groups_worker, nodes=nodes)
