@@ -71,11 +71,12 @@ def alloc_fn(size: int, device: int, stream: int) -> int | None: ...
 def free_fn(ptr: int, size: int, device: int, stream: int) -> None: ...
 ```
 
-The callbacks forward to a `PoolBackend` returned by a resolver registered with
-`_allocator.set_backend_resolver()`. `_symm_mem.py` registers
-`get_allocator_instance` at import, so the pool always routes to the active
-backend. The resolver is called per alloc/free, and PyTorch retains the Python
-callables for the allocator's lifetime.
+The callbacks are the `alloc` and `free` methods of one `PoolBackend`, so each
+pool routes to one backend. `_mempool.get_mem_pool(device, backend)` keeps one
+pool for each device and backend, and makes it on first use. Without
+`backend`, it uses the active backend, from the resolver that `_symm_mem.py`
+registers with `_allocator.set_backend_resolver()` at import. PyTorch retains
+the Python callables for the allocator's lifetime.
 
 ## 3. What the CCA gives us, and what it demands back
 
@@ -137,7 +138,7 @@ allocations.
 ## 4. Layering
 
 ```
-  torch.cuda.MemPool.from_py_allocator  _mempool.py           pool per device
+  torch.cuda.MemPool.from_py_allocator  _mempool.py           pool per device and backend
         |
   Python alloc/free callbacks           _allocator.py         PoolBackend resolver
         |
@@ -148,8 +149,8 @@ allocations.
   driver / communication library
 ```
 
-`_symm_mem.py` is backend-agnostic: it imports the backend lazily from
-`get_allocator_instance()`, both to break the import cycle (a backend subclasses
+`_symm_mem.py` is backend-agnostic: it imports each backend lazily from
+`get_allocator(name)`, both to break the import cycle (a backend subclasses
 the base) and so a process never pays for a backend it doesn't use.
 
 ## 5. Primitives
