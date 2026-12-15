@@ -282,6 +282,22 @@ def _pyccl_net_barrier_kernel(
             _receive(table, state, Int64(r), deadline, err, bounded)
 
 
+@cute.kernel
+def _pyccl_net_flush_kernel(
+    table: Int64,
+    state: Int64,
+    err: Int64,
+    rows: Int32,
+    timeout_ns: Int64,
+    bounded: cutlass.Constexpr[bool],
+) -> None:
+    tidx, _, _ = cute.arch.thread_idx()
+    if rows >= 0 and tidx % WARP == 0:
+        deadline = cute.arch.globaltimer() + timeout_ns
+        for r in cutlass.range(tidx // WARP, rows, POST_THREADS // WARP):
+            _drain(table, state, Int64(r), Int64(0), 0, deadline, err, bounded)
+
+
 @cute.jit
 def _clamp(x: Int64, hi: Int64) -> Int64:
     return cutlass.min(cutlass.max(x, Int64(0)), hi)
@@ -631,6 +647,21 @@ def _launch_barrier(
 
 
 @cute.jit
+def _launch_flush(
+    table: Int64,
+    state: Int64,
+    err: Int64,
+    rows: Int32,
+    timeout_ns: Int64,
+    bounded: cutlass.Constexpr[bool],
+    stream: cuda_driver.CUstream,
+) -> None:
+    _pyccl_net_flush_kernel(table, state, err, rows, timeout_ns, bounded).launch(
+        grid=[1, 1, 1], block=[POST_THREADS, 1, 1], smem=0, stream=stream
+    )
+
+
+@cute.jit
 def _launch_ll(
     table: Int64,
     state: Int64,
@@ -806,6 +837,17 @@ def barrier_kernel(bounded: bool, device: int) -> Callable[..., None]:
     with torch.cuda.device(device):
         return compile_and_load(
             _launch_barrier,
+            (i64, i64, i64, i32, i64, bounded, compile_stream()),
+            (0, 0, 0, SKIP, 0, raw_stream()),
+        )
+
+
+@cache
+def flush_kernel(bounded: bool, device: int) -> Callable[..., None]:
+    i64, i32 = Int64(0), Int32(0)
+    with torch.cuda.device(device):
+        return compile_and_load(
+            _launch_flush,
             (i64, i64, i64, i32, i64, bounded, compile_stream()),
             (0, 0, 0, SKIP, 0, raw_stream()),
         )

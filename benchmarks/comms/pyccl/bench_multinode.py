@@ -21,6 +21,8 @@ import torch.distributed as dist
 from torchpyimpl.distributed.comms.pyccl._multinode import (
     DEFAULT_NET_CHUNK_BYTES,
     DEFAULT_NET_LAG,
+    DEFAULT_P2P_CHUNK_BYTES,
+    DEFAULT_P2P_QPS_PER_NIC,
     MultiNodeCommunicator,
 )
 
@@ -68,6 +70,7 @@ def _busbw(op: str, nbytes: int, us: float, size: int) -> float:
     share = (size - 1) / size
     factor = {
         "all_reduce": 2 * share,
+        "all_to_all": share,
         "reduce_scatter": share,
         "all_gather": share * size,
     }
@@ -77,7 +80,7 @@ def _busbw(op: str, nbytes: int, us: float, size: int) -> float:
 def _ops(
     op: str, comm: MultiNodeCommunicator, nbytes: int, dtype: torch.dtype
 ) -> tuple[Callable[[], None], Callable[[], None]]:
-    size = comm.world_size
+    rank, size = comm.rank, comm.world_size
     n = nbytes // dtype.itemsize
     x = torch.randn(n, device=comm.device).to(dtype)
     y = x.clone()
@@ -90,12 +93,27 @@ def _ops(
             lambda: comm.reduce_scatter(shard, x),
             lambda: dist.reduce_scatter_tensor(ref_shard, y),
         )
-    part = x[: n // size]
-    out = torch.empty_like(x)
-    return (
-        lambda: comm.all_gather(out, part),
-        lambda: dist.all_gather_into_tensor(out, part),
-    )
+    if op == "all_gather":
+        part = x[: n // size]
+        out = torch.empty_like(x)
+        return (
+            lambda: comm.all_gather(out, part),
+            lambda: dist.all_gather_into_tensor(out, part),
+        )
+    out, ref = torch.empty_like(x), torch.empty_like(x)
+    if op == "all_to_all":
+        return (
+            lambda: comm.all_to_all(out, x),
+            lambda: dist.all_to_all_single(ref, y),
+        )
+    peer = (rank + size // 2) % size
+
+    def nccl() -> None:
+        ops = [dist.P2POp(dist.isend, y, peer), dist.P2POp(dist.irecv, ref, peer)]
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
+
+    return lambda: comm.batch_p2p([(x, peer)], [(out, peer)]), nccl
 
 
 def main() -> None:
@@ -104,7 +122,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--op",
-        choices=["all_reduce", "reduce_scatter", "all_gather"],
+        choices=[
+            "all_reduce",
+            "all_to_all",
+            "sendrecv",
+            "reduce_scatter",
+            "all_gather",
+        ],
         default="all_reduce",
     )
     parser.add_argument("--dtype", choices=list(_DTYPES), default="bf16")
@@ -115,7 +139,9 @@ def main() -> None:
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--gpu-nodes", action="store_true")
     parser.add_argument("--net-chunk-bytes", type=int, default=DEFAULT_NET_CHUNK_BYTES)
+    parser.add_argument("--p2p-chunk-bytes", type=int, default=DEFAULT_P2P_CHUNK_BYTES)
     parser.add_argument("--net-lag", type=int, default=DEFAULT_NET_LAG)
+    parser.add_argument("--p2p-qps-per-nic", type=int, default=DEFAULT_P2P_QPS_PER_NIC)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     size = int(os.environ["WORLD_SIZE"])
@@ -138,6 +164,8 @@ def main() -> None:
         node=f"gpu{rank}" if args.gpu_nodes else None,
         net_chunk_bytes=args.net_chunk_bytes,
         net_lag=args.net_lag,
+        p2p_chunk_bytes=args.p2p_chunk_bytes,
+        p2p_qps_per_nic=args.p2p_qps_per_nic,
         timeout=timedelta(seconds=60),
     )
     dtype = _DTYPES[args.dtype]

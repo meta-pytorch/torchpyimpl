@@ -6,10 +6,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import socket
 from dataclasses import dataclass
-from typing import Any, TYPE_CHECKING
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
@@ -25,16 +26,19 @@ from torchpyimpl.distributed.comms.pyccl._communicator import (
     Communicator,
     DEFAULT_SCRATCH_BYTES,
     DEFAULT_TIMEOUT,
+    p2p_rounds,
 )
 from torchpyimpl.distributed.comms.pyccl._ops import LEVEL_ONE_OPS, ReduceOp
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
-from torchpyimpl.distributed.comms.pyccl.algorithms import net, net_pipeline
+from torchpyimpl.distributed.comms.pyccl.algorithms import net, net_p2p, net_pipeline
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import copy_unit, VEC_BYTES
 
 
 DEFAULT_NET_CHUNK_BYTES: int = 4 << 20
 DEFAULT_LL_BYTES: int = 256 << 10
 DEFAULT_NET_LAG: int = 4
+DEFAULT_P2P_CHUNK_BYTES: int = 4 << 20
+DEFAULT_P2P_QPS_PER_NIC: int = 8
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,21 @@ def _aligned(t: torch.Tensor, unit: int, *, copy: bool = True) -> torch.Tensor:
     return staging
 
 
+class _Link(NamedTuple):
+    transport: Any
+    layout: net_p2p.LinkLayout
+    send_row: int
+    recv_row: int
+
+
+class _Side(NamedTuple):
+    args: tuple[int, ...]
+    unit: int
+
+
+_NO_SIDE = _Side((0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0), VEC_BYTES)
+
+
 class MultiNodeCommunicator:
     def __init__(
         self,
@@ -109,10 +128,16 @@ class MultiNodeCommunicator:
         net_chunk_bytes: int = DEFAULT_NET_CHUNK_BYTES,
         ll_bytes: int = DEFAULT_LL_BYTES,
         net_lag: int = DEFAULT_NET_LAG,
+        p2p_chunk_bytes: int = DEFAULT_P2P_CHUNK_BYTES,
+        p2p_qps_per_nic: int = DEFAULT_P2P_QPS_PER_NIC,
         timeout: timedelta = DEFAULT_TIMEOUT,
     ) -> None:
         index = _device_index(device)
         self.name = name
+        self._store = store
+        self._p2p_chunk_bytes = p2p_chunk_bytes
+        self._p2p_qps_per_nic = p2p_qps_per_nic
+        self._links: dict[int, _Link] = {}
         self.rank = rank
         self.world_size = world_size
         self.device = torch.device("cuda", index)
@@ -158,6 +183,9 @@ class MultiNodeCommunicator:
                 self.layout.nbytes,
             )
             self._region = self.transport.region.tensor
+        self._place = {
+            r: (m, ranks.index(r)) for m, ranks in enumerate(topo.nodes) for r in ranks
+        }
         self._order_index = torch.tensor(
             [
                 topo.nodes[m][l]
@@ -176,9 +204,29 @@ class MultiNodeCommunicator:
         )
 
     def close(self) -> None:
+        transports = [link.transport for link in self._links.values()]
         if self.transport is not None:
-            self.transport.close()
-            self.transport = None
+            transports.append(self.transport)
+        if transports:
+            flush = self._kernel(net.flush_kernel, self._bounded)
+            with torch.cuda.device(self._index):
+                stream = torch.cuda.current_stream().cuda_stream
+                for t in transports:
+                    flush(
+                        t.table_ptr,
+                        t.state_ptr,
+                        t.err_ptr,
+                        t.rows,
+                        self._timeout_ns,
+                        stream,
+                    )
+                torch.cuda.synchronize()
+        self._store.set(f"{self.name}/closed/{self.rank}", "1")
+        self._store.wait([f"{self.name}/closed/{r}" for r in range(self.world_size)])
+        for t in transports:
+            t.close()
+        self._links = {}
+        self.transport = None
 
     def all_reduce(
         self,
@@ -297,7 +345,24 @@ class MultiNodeCommunicator:
         output.view(-1).copy_(input.view(-1)[self.rank * n : (self.rank + 1) * n])
 
     def all_to_all(self, output: torch.Tensor, input: torch.Tensor) -> None:
-        self._one_node("all_to_all").all_to_all(output, input)
+        if self.nodes == 1:
+            self._local().all_to_all(output, input)
+            return
+        self._check("all_to_all", output, input)
+        if output.dtype != input.dtype or output.numel() != input.numel():
+            raise ValueError(
+                "all_to_all: the tensors must have the same dtype and size"
+            )
+        if input.numel() % self.world_size:
+            raise ValueError(
+                f"all_to_all: the number of elements ({input.numel()}) must be "
+                f"a multiple of the world size ({self.world_size})"
+            )
+        ins = input.view(-1).chunk(self.world_size)
+        outs = output.view(-1).chunk(self.world_size)
+        peers = [p for p in range(self.world_size) if p != self.rank]
+        self.batch_p2p([(ins[p], p) for p in peers], [(outs[p], p) for p in peers])
+        outs[self.rank].copy_(ins[self.rank])
 
     def send(self, tensor: torch.Tensor, peer: int) -> None:
         self.batch_p2p([(tensor, peer)], [])
@@ -310,7 +375,30 @@ class MultiNodeCommunicator:
         sends: Sequence[tuple[torch.Tensor, int]],
         recvs: Sequence[tuple[torch.Tensor, int]],
     ) -> None:
-        self._one_node("batch_p2p").batch_p2p(sends, recvs)
+        if self.nodes == 1:
+            self._local().batch_p2p(sends, recvs)
+            return
+        for tensor, peer in (*sends, *recvs):
+            self._check("batch_p2p", tensor)
+            if not 0 <= peer < self.world_size or peer == self.rank:
+                raise ValueError(
+                    f"batch_p2p: rank {peer} is not a valid peer of rank "
+                    f"{self.rank} in a world of {self.world_size}"
+                )
+        mine = self.topology.nodes[self.topology.node]
+        local = (
+            [(t, mine.index(p)) for t, p in sends if p in mine],
+            [(t, mine.index(p)) for t, p in recvs if p in mine],
+        )
+        if local[0] or local[1]:
+            self._local().batch_p2p(*local)
+        remote = (
+            [(t, p) for t, p in sends if p not in mine],
+            [(t, p) for t, p in recvs if p not in mine],
+        )
+        if remote[0] or remote[1]:
+            with torch.cuda.device(self._index):
+                self._net_p2p(*remote)
 
     def barrier(self) -> None:
         if self.nodes == 1:
@@ -512,13 +600,109 @@ class MultiNodeCommunicator:
             self._loaded[(fn, *key)] = kernel
         return kernel
 
-    def _one_node(self, name: str) -> Communicator:
-        if self.nodes > 1:
-            raise NotImplementedError(
-                f"pyccl: {name} between nodes is not available. Use NCCL for this "
-                f"operation."
+    def _net_p2p(
+        self,
+        sends: list[tuple[torch.Tensor, int]],
+        recvs: list[tuple[torch.Tensor, int]],
+    ) -> None:
+        links = {
+            peer: self._link(peer)
+            for peer in sorted({p for _, p in sends} | {p for _, p in recvs})
+        }
+        staging: list[tuple[torch.Tensor, torch.Tensor, bool]] = []
+        plans = [
+            (
+                self._side(send, links, staging, receive=False),
+                self._side(recv, links, staging, receive=True),
             )
-        return self._local()
+            for send, recv in p2p_rounds(
+                self.rank, self.world_size, sends, recvs, self._distance
+            )
+        ]
+        kernels = [
+            self._kernel(net_p2p.kernel, net_p2p.SLOTS, s.unit, r.unit, self._bounded)
+            for s, r in plans
+        ]
+        stream = self._stream()
+        for (s, r), kernel in zip(plans, kernels):
+            kernel(*s.args, *r.args, self._timeout_ns, stream)
+        for work, staged, receive in staging:
+            if receive:
+                work.copy_(staged)
+
+    def _side(
+        self,
+        transfer: Any,
+        links: dict[int, _Link],
+        staging: list[tuple[torch.Tensor, torch.Tensor, bool]],
+        *,
+        receive: bool,
+    ) -> _Side:
+        if transfer is None:
+            return _NO_SIDE
+        link = links[transfer.peer]
+        work = transfer.tensor.view(-1)
+        nbytes = _nbytes(work)
+        unit = copy_unit(nbytes)
+        staged = _aligned(work, unit, copy=not receive)
+        if staged is not work:
+            staging.append((work, staged, receive))
+        wlen, sub = link.layout.windows(nbytes)
+        t = link.transport
+        args = (
+            t.table_ptr,
+            t.state_ptr,
+            t.err_ptr,
+            t.region.ptr,
+            staged.data_ptr(),
+            nbytes,
+            wlen,
+            sub,
+            link.recv_row if receive else link.send_row,
+            link.layout.lane_bytes,
+            link.layout.lanes,
+        )
+        return _Side(args, unit)
+
+    def _distance(self, src: int, dst: int) -> int:
+        (a, i), (b, j) = self._place[src], self._place[dst]
+        return (b - a) % self.nodes * self.local_size + (j - i) % self.local_size
+
+    def _link(self, peer: int) -> _Link:
+        link = self._links.get(peer)
+        if link is not None:
+            return link
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"pyccl: the first transfer between rank {self.rank} and rank {peer} "
+                f"is in a CUDA graph capture. Do one transfer between these ranks "
+                f"before the capture"
+            )
+        from torchpyimpl.distributed.comms.pyccl.net._nic import load_config
+        from torchpyimpl.distributed.comms.pyccl.net._transport import Transport
+
+        low, high = sorted((self.rank, peer))
+        side = int(self.rank == high)
+        transport = Transport(
+            self._store,
+            f"{self.name}/p2p/{low}-{high}",
+            side,
+            2,
+            self._index,
+            net_p2p.region_bytes(self._p2p_chunk_bytes),
+            config=dataclasses.replace(
+                load_config(), qps_per_nic=2 * self._p2p_qps_per_nic
+            ),
+        )
+        lanes = transport.qps_per_peer // 2
+        link = _Link(
+            transport,
+            net_p2p.link_layout(self._p2p_chunk_bytes, lanes),
+            side * lanes,
+            (1 - side) * lanes,
+        )
+        self._links[peer] = link
+        return link
 
     def _check_root(self, name: str, root: int) -> None:
         if not 0 <= root < self.world_size:

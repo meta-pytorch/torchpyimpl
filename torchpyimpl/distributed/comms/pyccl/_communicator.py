@@ -83,13 +83,18 @@ def p2p_rounds(
     world_size: int,
     sends: Sequence[tuple[torch.Tensor, int]],
     recvs: Sequence[tuple[torch.Tensor, int]],
+    distance: Callable[[int, int], int] | None = None,
 ) -> list[tuple[_Transfer | None, _Transfer | None]]:
+    def ring(src: int, dst: int) -> int:
+        return (dst - src) % world_size
+
+    measure = distance or ring
     rounds: dict[tuple[int, int], list[_Transfer | None]] = {}
-    for transfers, side, sign in ((sends, 0, 1), (recvs, 1, -1)):
+    for transfers, side in ((sends, 0), (recvs, 1)):
         count = [0] * world_size
         for tensor, peer in transfers:
-            distance = (sign * (peer - rank)) % world_size
-            rounds.setdefault((count[peer], distance), [None, None])[side] = _Transfer(
+            d = measure(rank, peer) if side == 0 else measure(peer, rank)
+            rounds.setdefault((count[peer], d), [None, None])[side] = _Transfer(
                 tensor, peer
             )
             count[peer] += 1
