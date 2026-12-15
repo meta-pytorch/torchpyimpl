@@ -41,7 +41,14 @@ def _same(got: torch.Tensor, want: torch.Tensor, what: str) -> None:
 @_world.pyccl_worker
 def _reductions_worker(rank: int, size: int) -> None:
     dev = torch.device("cuda", rank)
-    for dtype in (torch.bfloat16, torch.float32, torch.int32):
+    for dtype in (
+        torch.bfloat16,
+        torch.float32,
+        torch.int32,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.uint64,
+    ):
         for torch_op, op in _OPS.items():
             if op is ReduceOp.AVG and not dtype.is_floating_point:
                 continue
@@ -68,7 +75,7 @@ def _reductions_worker(rank: int, size: int) -> None:
             _same(x, want, f"reduce {op.name} {dtype}")
 
     n = 1000
-    for dtype in (torch.bfloat16, torch.float16):
+    for dtype in (torch.bfloat16, torch.float16, torch.float8_e5m2):
         for torch_op in (dist.ReduceOp.SUM, dist.ReduceOp.AVG):
             big = _inputs(size, n * size, dtype, seed=9)
             out = torch.empty(n, dtype=torch.float32, device=dev)
@@ -169,7 +176,7 @@ def _point_to_point(
 def _movement_worker(rank: int, size: int) -> None:
     dev = torch.device("cuda", rank)
     root = size - 1
-    for dtype in (torch.bfloat16, torch.int8, torch.float64):
+    for dtype in (torch.bfloat16, torch.int8, torch.float64, torch.float8_e4m3fn):
         n = 333
         xs = _inputs(size, n * size, dtype, seed=11)
         x = xs[rank].to(dev)

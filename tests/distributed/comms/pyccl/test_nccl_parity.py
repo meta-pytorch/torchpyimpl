@@ -24,8 +24,17 @@ from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 
 pytestmark = [pytest.mark.gpu, pytest.mark.multi_gpu]
 
-_FLOATS = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+_FLOATS = (
+    torch.bfloat16,
+    torch.float16,
+    torch.float32,
+    torch.float64,
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+)
 _INTS = (torch.int8, torch.uint8, torch.int32, torch.int64)
+_NO_NCCL_PREMUL = (torch.float8_e4m3fn, torch.float8_e5m2)
+_NCCL_SATURATES = (torch.float8_e5m2,)
 _PATTERNS = (T.Pattern.NORMAL, T.Pattern.CANCEL, T.Pattern.EXACT, T.Pattern.SPECIAL)
 _NUMEL = 1_000_003
 _FACTOR = 1 / 3
@@ -41,6 +50,13 @@ def _nccl_op(op: ReduceOp) -> Any:
 
 def _factor(op: ReduceOp) -> float | None:
     return _FACTOR if op is ReduceOp.PREMUL_SUM else None
+
+
+def _as_nccl(x: torch.Tensor) -> torch.Tensor:
+    if x.dtype not in _NCCL_SATURATES:
+        return x
+    top = torch.finfo(x.dtype).max
+    return x.float().clamp(-top, top).to(x.dtype)
 
 
 def _same_bits(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -67,7 +83,7 @@ def _accuracy(
         "kind": "bitwise" if op in _EXACT_OPS else "accuracy",
         "pyccl": dataclasses.asdict(T.error_stats(ours.cpu()[keep], ref, bound)),
         "nccl": dataclasses.asdict(T.error_stats(nccl.cpu()[keep], ref)),
-        "same_bits": _same_bits(ours, nccl),
+        "same_bits": _same_bits(_as_nccl(ours), nccl),
     }
 
 
@@ -81,6 +97,8 @@ def _reductions(
     results = []
     for dtype in _FLOATS:
         for op in ReduceOp:
+            if op is ReduceOp.PREMUL_SUM and dtype in _NO_NCCL_PREMUL:
+                continue
             patterns = (
                 _PATTERNS
                 if op is ReduceOp.SUM

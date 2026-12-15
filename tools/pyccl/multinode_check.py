@@ -27,7 +27,19 @@ from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 
 
-DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float32, torch.int32)
+DTYPES: tuple[torch.dtype, ...] = (
+    torch.bfloat16,
+    torch.float32,
+    torch.int32,
+    torch.float8_e5m2,
+    torch.uint64,
+)
+WIDE_INPUTS: tuple[torch.dtype, ...] = (
+    torch.bfloat16,
+    torch.float16,
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+)
 OPS: tuple[ReduceOp, ...] = (
     ReduceOp.SUM,
     ReduceOp.AVG,
@@ -259,7 +271,7 @@ def main() -> int:
                 out,
                 T.contract_levels(slots, op),
             )
-            if dtype in (torch.bfloat16, torch.float16):
+            if dtype in WIDE_INPUTS:
                 out = torch.empty(n, dtype=torch.float32, device=comm.device)
                 comm.reduce_scatter(out, inputs[rank].cuda(), op)
                 c.check(

@@ -88,6 +88,19 @@ def discover(
     return Topology(rank, world_size, nodes)
 
 
+_ROW_BITS: dict[int, torch.dtype] = {
+    1: torch.uint8,
+    2: torch.int16,
+    4: torch.int32,
+    8: torch.int64,
+}
+
+
+def _place_rows(dst: torch.Tensor, index: torch.Tensor, src: torch.Tensor) -> None:
+    bits = _ROW_BITS[dst.element_size()]
+    dst.view(bits).index_copy_(0, index, src.view(bits))
+
+
 def _round_up(n: int, unit: int) -> int:
     return (n + unit - 1) // unit * unit
 
@@ -611,8 +624,8 @@ class MultiNodeCommunicator:
             self.local_size * self.nodes * n, dtype=input.dtype, device=self.device
         )
         self.local.all_gather(gathered, rail)
-        output.view(self.world_size, n).index_copy_(
-            0, self._order_index, gathered.view(-1, n)
+        _place_rows(
+            output.view(self.world_size, n), self._order_index, gathered.view(-1, n)
         )
 
     def _lean_gather(
@@ -665,8 +678,10 @@ class MultiNodeCommunicator:
                 )
             local.gather(gathered, parts[c], root_local)
             if output is not None and gathered is not None:
-                output.view(self.world_size, n)[:, s : s + k].index_copy_(
-                    0, self._order_index, gathered.view(-1, k)
+                _place_rows(
+                    output.view(self.world_size, n)[:, s : s + k],
+                    self._order_index,
+                    gathered.view(-1, k),
                 )
 
         if len(bounds) == 1:
@@ -711,8 +726,10 @@ class MultiNodeCommunicator:
                 ordered = torch.empty(
                     self.world_size * k, dtype=output.dtype, device=self.device
                 )
-                ordered.view(self.world_size, k).index_copy_(
-                    0, self._rail_position, input.view(self.world_size, n)[:, s : s + k]
+                _place_rows(
+                    ordered.view(self.world_size, k),
+                    self._rail_position,
+                    input.view(self.world_size, n)[:, s : s + k],
                 )
             local.scatter(parts[c], ordered, root_local)
             output[s : s + k].copy_(parts[c][root_node * k : (root_node + 1) * k])
@@ -756,8 +773,10 @@ class MultiNodeCommunicator:
 
     def _rail_order(self, flat: torch.Tensor, n: int) -> torch.Tensor:
         ordered = torch.empty_like(flat)
-        ordered.view(self.world_size, n).index_copy_(
-            0, self._rail_position, flat.view(self.world_size, n)
+        _place_rows(
+            ordered.view(self.world_size, n),
+            self._rail_position,
+            flat.view(self.world_size, n),
         )
         return ordered
 

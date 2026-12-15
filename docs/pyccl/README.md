@@ -61,7 +61,7 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 |---|---|
 | `all_reduce(tensor, op, factor=None)` | in place |
 | `reduce(tensor, root, op, factor=None)` | in place on the root; other ranks do not change `tensor` |
-| `reduce_scatter(output, input, op, factor=None)` | `input` has `W * output.numel()` elements. `output` can be fp32 for a bf16 or fp16 `input` |
+| `reduce_scatter(output, input, op, factor=None)` | `input` has `W * output.numel()` elements. `output` can be fp32 for a bf16, fp16 or fp8 `input` |
 | `all_gather(output, input)` | `output` has `W * input.numel()` elements |
 | `all_to_all(output, input)` | equal parts of `numel / W` elements |
 | `broadcast(tensor, root)` | in place |
@@ -75,8 +75,9 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 
 All calls are on the current stream and do not block the host. The tensors must
 be contiguous and on the device of the communicator. The reductions accept
-bf16, fp16, fp32, fp64, int8, uint8, int32 and int64. The exchange collectives
-and point-to-point accept all dtypes, because they copy bytes.
+bf16, fp16, fp32, fp64, fp8 (`float8_e4m3fn` and `float8_e5m2`), int8, uint8,
+int32, uint32, int64 and uint64. These are the dtypes of NCCL. The exchange
+collectives and point-to-point accept all dtypes, because they copy bytes.
 
 `ReduceOp` has `SUM`, `AVG`, `PRODUCT`, `MIN`, `MAX` and `PREMUL_SUM`.
 `PREMUL_SUM` needs a `factor` and a floating-point dtype.
@@ -99,15 +100,47 @@ you do not.
 ## Numerics
 
 All algorithms have the same numerics contract: convert to the accumulation
-dtype (fp32 for bf16, fp16 and fp32), combine in rank order from rank 0, apply
+dtype (fp32 for bf16, fp16, fp8 and fp32), combine in rank order from rank 0, apply
 the `AVG` or `PREMUL_SUM` scale one time, and round one time to the input dtype.
 Thus the selection of an algorithm never changes a result, and all ranks get the
 same bits. `MIN`, `MAX` and the integer ops follow the semantics of NCCL. See
 [verification.md](verification.md).
 
+### fp8 and unsigned integers
+
+An fp8 reduction adds in fp32 and rounds one time, with the rules of
+`Tensor.to`:
+
+- `float8_e4m3fn` has no infinity. A value larger than 448 becomes 448, with
+  its sign. An infinite sum also becomes ±448.
+- `float8_e5m2` has infinities. A sum of 61440 or more becomes infinity, with
+  its sign. 61440 is half way between the largest value (57344) and 65536.
+- A NaN stays a NaN.
+
+The GPU conversion (`cvt.rn.satfinite`) always gives a finite value. Thus the
+e5m2 kernels set ±inf after the conversion, with one compare.
+
+NCCL adds two fp8 values in fp16 and rounds after each add. Its rounding is
+also finite, for e5m2 too. Thus NCCL gives ±57344 where pyccl gives ±inf, also
+for `MIN` and `MAX` with an infinite input. With this one difference, the two
+are equal bit for bit for `SUM`, `PRODUCT`, `MIN` and `MAX` on 2 GPUs. With
+more ranks, NCCL rounds more times. For `AVG`, pyccl is more accurate (0.5 ulp
+maximum error, NCCL 1 ulp).
+
+CuTe DSL 4.6.1 converts fp8 vectors of fewer than 4 elements incorrectly. A
+vector of 1 element gives zeros, and a vector of 2 elements does not compile.
+`algorithms/_common.convert` therefore puts a short fp8 vector into 4 elements
+before the conversion.
+
+uint32 and uint64 follow the rules of the signed integers: `SUM` and `PRODUCT`
+wrap around, and `AVG` divides the sum after the wrap with truncation. `MIN` and
+`MAX` compare without a sign. The c10d NCCL backend of PyTorch does not accept
+uint32 and uint64, although NCCL has these types. Thus the parity test with
+NCCL has no unsigned case. The contract tests compare them bit for bit.
+
 ### A reduce-scatter to fp32
 
-`reduce_scatter` accepts an fp32 `output` for a bf16 or fp16 `input`. The
+`reduce_scatter` accepts an fp32 `output` for a bf16, fp16 or fp8 `input`. The
 ranks send their input in the input dtype. The sum is in fp32, as for a bf16
 output, but the result is the fp32 sum with no rounding to bf16. The oracle is
 `testing.contract(..., out_dtype=torch.float32)`.

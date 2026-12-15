@@ -51,6 +51,10 @@ def make_input(
     seed: int = 0,
 ) -> torch.Tensor:
     gen = _generator(pattern, rank, seed)
+    if dtype == torch.uint64:
+        return torch.randint(
+            -(2**63), 2**63 - 1, (numel,), generator=gen, dtype=torch.int64
+        ).view(torch.uint64)
     if not dtype.is_floating_point:
         info = torch.iinfo(dtype)
         return torch.randint(
@@ -76,7 +80,7 @@ def make_input(
 def _special(
     rank: int, numel: int, dtype: torch.dtype, gen: torch.Generator
 ) -> torch.Tensor:
-    x = torch.randn(numel, generator=gen).to(dtype)
+    x = torch.randn(numel, generator=gen).to(dtype).double()
     idx = torch.arange(numel)
     info = torch.finfo(dtype)
     x[idx % 97 == rank * 3] = float("nan")
@@ -90,7 +94,7 @@ def _special(
     x[idx % 67 == 6] = -0.0 if rank % 2 else 0.0
     x[idx % 61 == 7] = 0.0 if rank % 2 else -0.0
     x[idx % 71 == 5] = info.smallest_normal * 2.0 ** -(precision(dtype) - 1)
-    return x
+    return x.to(dtype)
 
 
 def make_inputs(
