@@ -20,7 +20,10 @@ import torch.distributed as dist
 
 from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.comms.pyccl import _ops
+from torchpyimpl.distributed.comms.pyccl._family import Family, family_parts
 from torchpyimpl.distributed.comms.pyccl._groups import (
+    check_color,
+    check_shrink_share,
     shrink_tag,
     split_members,
     survivors,
@@ -42,6 +45,7 @@ from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
 from torchpyimpl.distributed.comms.pyccl.algorithms import (
     all_to_allv as uneven,
     copy_engine,
+    entry,
     exchange,
     one_shot,
     p2p,
@@ -58,6 +62,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
 from torchpyimpl.distributed.comms.pyccl.algorithms.exchange import Pattern
 from torchpyimpl.distributed.comms.pyccl.device import status as S
 from torchpyimpl.distributed.comms.pyccl.device.sync import (
+    ENTRY,
     FLAG_BLOCKS,
     flag_slots,
     P2P_READY,
@@ -68,6 +73,7 @@ from torchpyimpl.distributed.comms.pyccl.device.sync import (
 
 DEFAULT_SCRATCH_BYTES: int = 256 << 20
 MAX_SCRATCH_BYTES: int = 1 << 30
+SHARED_FLAG_BYTES: int = 2 << 20
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
 COPY_ENGINE_MIN_BYTES: int = 192 << 20
@@ -117,6 +123,11 @@ class _Transfer(NamedTuple):
     peer: int
 
 
+class Share(NamedTuple):
+    parent: Communicator
+    members: list[int]
+
+
 def p2p_rounds(
     rank: int,
     world_size: int,
@@ -156,29 +167,56 @@ class Communicator:
         status: Status | None = None,
         rank_names: Sequence[int] | None = None,
         signals: int = DEFAULT_SIGNALS,
+        share: Share | None = None,
     ) -> None:
         index = _device_index(device)
+        if share is not None:
+            scratch_bytes = share.parent._scratch_bytes
         _slot_bytes(scratch_bytes, world_size)
         timeout_ms = int(timeout.total_seconds() * 1000)
         group = symm_mem.StoreGroup(store, rank, world_size, name, timeout_ms)
         flag_bytes = flag_area_bytes(world_size)
+        size = flag_bytes + scratch_bytes
+        if share is not None:
+            size = _round_up(flag_bytes, SHARED_FLAG_BYTES)
         with torch.cuda.device(index):
             buffer = symm_mem.empty(
-                flag_bytes + scratch_bytes,
-                dtype=torch.uint8,
-                device=torch.device("cuda", index),
+                size, dtype=torch.uint8, device=torch.device("cuda", index)
             )
             buffer[:flag_bytes].zero_()
             torch.cuda.synchronize()
             handle = symm_mem.rendezvous(buffer, group)
+        offsets = group.all_gather_object(handle.offset)
+        if any(o != offsets[0] for o in offsets):
+            raise ValueError(
+                f"Communicator: the buffers are at different offsets in the "
+                f"symmetric segments of the ranks (offset by rank: {offsets}). "
+                f"Allocate symmetric memory in the same order on all ranks"
+            )
         self._buffer = buffer
         self._handle = handle
+        self._keep: tuple[Any, ...] = ()
         self._store: dist.Store | None = store
         self._scratch_bytes = scratch_bytes
         self._timeout = timeout
         bases = [p + handle.offset for p in handle.buffer_ptrs]
+        scratch = None
+        if share is not None:
+            parent = share.parent
+            scratch = [parent._scratch_bases[m] for m in share.members]
+            status = status or parent._status
+            self._keep = (parent._buffer, parent._handle, *parent._keep)
         self._setup(
-            name, rank, world_size, index, bases, scratch_bytes, timeout, status
+            name,
+            rank,
+            world_size,
+            index,
+            bases,
+            scratch_bytes,
+            timeout,
+            status,
+            scratch,
+            share,
         )
         self._group = group
         self._signal_count = signals
@@ -198,6 +236,7 @@ class Communicator:
         world_size = buffers.shape[0]
         self = cls.__new__(cls)
         self._buffer = buffers
+        self._keep = ()
         self._store = None
         bases = [int(b.data_ptr()) for b in buffers]
         index = _device_index(buffers.device)
@@ -216,6 +255,8 @@ class Communicator:
         scratch_bytes: int,
         timeout: timedelta,
         status: Status | None,
+        scratch_bases: list[int] | None = None,
+        share: Share | None = None,
     ) -> None:
         if any(b % _ALIGN for b in bases):
             raise RuntimeError(f"Communicator: unaligned buffer bases {bases}")
@@ -236,7 +277,10 @@ class Communicator:
         self._window_bytes = WINDOW_MIN_BYTES
         self._two_shot_blocks: int | None = None
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
-        self._order = StreamOrder(index)
+        self._order = StreamOrder(index) if share is None else share.parent._order
+        self._family = Family() if share is None else share.parent._family
+        self._family.add(self)
+        self._entry = share is not None
         self._bases = list(bases)
         self._rank_names = list(range(world_size))
         self._status = status or Status(self.device)
@@ -244,13 +288,19 @@ class Communicator:
         self._signal_count = DEFAULT_SIGNALS
         self._one_sided: OneSided | None = None
         self._last_source = rank
-        self.error_parts: Callable[[], Sequence[Part]] = lambda: [self]
+        self.error_parts: Callable[[], Sequence[Part]] = lambda: family_parts(
+            self, [self], self._family.members()
+        )
         flag_bytes = flag_area_bytes(world_size)
         with torch.cuda.device(index):
             self._flag_table = torch.tensor(
                 [*bases, self._status.ptr], dtype=torch.int64, device=self.device
             )
-            self._scratch_bases = [b + flag_bytes for b in bases]
+            self._scratch_bases = (
+                [b + flag_bytes for b in bases]
+                if scratch_bases is None
+                else list(scratch_bases)
+            )
             self._scratch_table = torch.tensor(
                 self._scratch_bases, dtype=torch.int64, device=self.device
             )
@@ -261,6 +311,8 @@ class Communicator:
             self._scratch_ptr = int(self._scratch_table.data_ptr())
             for dtype in PRELOADED:
                 self._all_reduce_kernels(dtype, ReduceOp.SUM)
+            if self._entry:
+                self._kernel(entry)
 
     def __repr__(self) -> str:
         return (
@@ -425,6 +477,12 @@ class Communicator:
                 "recv_any: a receive from any source selects the source on the host. "
                 "Do not use it in a CUDA graph capture"
             )
+        if self._entry:
+            raise NotImplementedError(
+                f"pyccl {self.name}: a receive from any source does not work on a "
+                f"communicator that shares its buffers. A send waits for its "
+                f"receiver before it writes, so no send is pending"
+            )
         self.check()
         with torch.cuda.device(self._index):
             self._stream()
@@ -473,12 +531,28 @@ class Communicator:
         if rounds:
             self._run(self._batch_p2p, rounds)
 
-    def split(self, color: int | None, key: int = 0) -> Communicator | None:
+    def split(
+        self, color: int | None, key: int = 0, *, share: bool = False
+    ) -> Communicator | None:
         store = self._own_store("split")
+        if share:
+            self._check_share("split")
         child = self.splits
         self.splits += 1
         prefix = f"{self.name}/split{child}"
-        members = split_members(store, prefix, self.rank, self.world_size, color, key)
+        negative = color is not None and color < 0
+        members = split_members(
+            store,
+            prefix,
+            self.rank,
+            self.world_size,
+            None if negative else color,
+            key,
+            share=share,
+        )
+        if share:
+            self._share_mode()
+        check_color(color)
         if color is None:
             return None
         return self._child(
@@ -486,11 +560,16 @@ class Communicator:
             members.index(self.rank),
             len(members),
             f"{self.name}.split{child}.{color}",
+            members if share else None,
         )
 
-    def shrink(self, exclude: Sequence[int], *, abort: bool = False) -> Communicator:
+    def shrink(
+        self, exclude: Sequence[int], *, abort: bool = False, share: bool = False
+    ) -> Communicator:
         store = self._own_store("shrink")
         ranks = survivors(self.world_size, self.rank, exclude)
+        if share:
+            check_shrink_share(abort, self._entry)
         if abort:
             self.abort()
         child = f"shrink{self.shrinks}.{shrink_tag(ranks)}"
@@ -500,7 +579,25 @@ class Communicator:
             ranks.index(self.rank),
             len(ranks),
             f"{self.name}.{child}",
+            ranks if share else None,
         )
+
+    def _check_share(self, op: str) -> None:
+        if self.world_size > entry.MAX_RANKS:
+            raise ValueError(
+                f"{op}: share=True accepts at most {entry.MAX_RANKS} ranks on one "
+                f"node, got {self.world_size}"
+            )
+
+    def _share_mode(self) -> None:
+        self._check_share("split")
+        if not self._entry:
+            with torch.cuda.device(self._index):
+                self._kernel(entry)
+            self._entry = True
+
+    def own_parts(self) -> list[Part]:
+        return [self]
 
     def _own_store(self, op: str) -> dist.Store:
         if self._store is None:
@@ -508,7 +605,12 @@ class Communicator:
         return self._store
 
     def _child(
-        self, store: dist.Store, rank: int, world_size: int, name: str
+        self,
+        store: dist.Store,
+        rank: int,
+        world_size: int,
+        name: str,
+        members: list[int] | None = None,
     ) -> Communicator:
         return Communicator(
             store,
@@ -519,6 +621,7 @@ class Communicator:
             scratch_bytes=self._scratch_bytes,
             timeout=self._timeout,
             signals=self._signal_count,
+            share=None if members is None else Share(self, members),
         )
 
     def register_window(self, tensor: torch.Tensor) -> Window:
@@ -619,6 +722,8 @@ class Communicator:
                     ", a zero-copy call: a rank with a tensor out of a window uses "
                     "the other path"
                 )
+            if phase == ENTRY:
+                where += ", the entry barrier of a shared communicator"
             if owner == self.rank:
                 peer = self._rank_names[src]
                 return Finding(
@@ -646,6 +751,24 @@ class Communicator:
         stream = torch._C._cuda_getCurrentRawStream(self._index)
         self._order.enter(stream)
         return stream
+
+    def _enter(
+        self,
+        stream: int,
+        notify: tuple[int, int] = entry.ALL,
+        wait: tuple[int, int] = entry.ALL,
+    ) -> None:
+        if not self._entry or self.world_size == 1:
+            return
+        self._kernel(entry)(
+            self._flag_ptr,
+            self.rank,
+            *notify,
+            *wait,
+            self._timeout_ns,
+            *self._debug_delay,
+            stream,
+        )
 
     def _kernel(self, module: ModuleType, *key: Any) -> Callable[..., None]:
         debug = self._debug_delay[0] >= 0
@@ -682,6 +805,7 @@ class Communicator:
             if self._select(n_vec * VEC_BYTES) == "one_shot":
                 self._one_shot(vec_kernel, ptr, n_vec, VEC_BYTES, scale, stream)
             else:
+                self._enter(stream)
                 self._two_shot(two_shot_kernel, ptr, n_vec, scale, stream)
         tail = n - n_vec * VEC_BYTES // itemsize
         if tail:
@@ -765,6 +889,7 @@ class Communicator:
         n = tensor.numel()
         n_vec = n * itemsize // VEC_BYTES
         ptr = work.data_ptr()
+        self._enter(stream)
         if n_vec:
             self._reduce_launch(
                 vec_kernel, root, ptr, ptr, n_vec, 0, VEC_BYTES, scale, stream
@@ -796,6 +921,7 @@ class Communicator:
             reduce_scatter, input.dtype, unit // itemsize, op, output.dtype
         )
         count = n * itemsize // unit
+        self._enter(stream)
         self._reduce_launch(
             kernel,
             _ALL,
@@ -874,6 +1000,7 @@ class Communicator:
         dst = None if output is None else _staged(output, unit, copy=False)
         stream = self._stream()
         kernel = self._kernel(exchange, unit, pattern)
+        self._enter(stream)
         count = nbytes // unit
         slot = self._slot_bytes // unit
         src_ptr = 0 if src is None else src.data_ptr()
@@ -1101,6 +1228,11 @@ class Communicator:
         if not steps:
             return
         stream = self._stream()
+        self._enter(
+            stream,
+            entry.mask({p for p, n in enumerate(recv) if n and p != rank}),
+            entry.mask({q for q, n in enumerate(send) if n and q != rank}),
+        )
         for k in range(steps):
             start = k * slot
             send_now = [min(slot, max(0, n - start)) for n in send]
@@ -1154,6 +1286,11 @@ class Communicator:
     ) -> None:
         units = [(_unit(send), _unit(recv)) for send, recv in rounds]
         kernels = [self._kernel(p2p, *u) for u in units]
+        self._enter(
+            self._stream(),
+            entry.mask({r.peer for _, r in rounds if r is not None}),
+            entry.mask({s.peer for s, _ in rounds if s is not None}),
+        )
         for (send, recv), (send_unit, recv_unit), kernel in zip(rounds, units, kernels):
             self._p2p_round(kernel, send, recv, send_unit, recv_unit)
 

@@ -16,6 +16,11 @@ if TYPE_CHECKING:
     import torch.distributed as dist
 
 
+def check_color(color: int | None) -> None:
+    if color is not None and color < 0:
+        raise ValueError(f"split: the color must be None or not negative, got {color}")
+
+
 def split_members(
     store: dist.Store,
     prefix: str,
@@ -23,19 +28,44 @@ def split_members(
     world_size: int,
     color: int | None,
     key: int,
+    *,
+    share: bool = False,
 ) -> list[int]:
     if color is not None and color < 0:
-        store.set(f"{prefix}/{rank}", "-")
-        raise ValueError(f"split: the color must be None or not negative, got {color}")
-    store.set(f"{prefix}/{rank}", "-" if color is None else f"{color} {key}")
+        store.set(f"{prefix}/{rank}", f"- {int(share)}")
+        check_color(color)
+    entry = "-" if color is None else f"{color} {key}"
+    store.set(f"{prefix}/{rank}", f"{entry} {int(share)}")
     values = store.multi_get([f"{prefix}/{r}" for r in range(world_size)])
     entries = []
+    shares = []
     for r, value in enumerate(values):
-        text = value.decode()
-        if text != "-":
-            c, k = (int(v) for v in text.split())
+        *head, flag = value.decode().split()
+        shares.append(flag == "1")
+        if head != ["-"]:
+            c, k = (int(v) for v in head)
             entries.append((c, k, r))
+    if any(s != shares[0] for s in shares):
+        raise ValueError(
+            f"split: all ranks must give the same value of share. share by rank: "
+            f"{shares}"
+        )
     return [r for c, _, r in sorted(entries) if c == color]
+
+
+def check_shrink_share(abort: bool, shared: bool) -> None:
+    if abort:
+        raise ValueError(
+            "shrink: do not use share=True with abort=True. The abort stops the "
+            "parent, and a shared child uses the status record and the buffers of "
+            "the parent"
+        )
+    if not shared:
+        raise ValueError(
+            "shrink: share=True needs a communicator that shares its buffers "
+            "already: a shared child, or a communicator after a shared split. The "
+            "excluded ranks do not call shrink, so they cannot start to share now"
+        )
 
 
 def shrink_tag(ranks: Sequence[int]) -> str:

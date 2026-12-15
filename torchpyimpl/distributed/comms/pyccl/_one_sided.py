@@ -235,20 +235,20 @@ class OneSided:
             peer,
         )
 
-    def parts(self) -> list[Any]:
-        return [self, *self.links.values()]
+    def shut(self) -> None:
+        for window in [*self._windows, self._signal_window]:
+            if window is not None:
+                window.open = False
 
     def close(self) -> None:
+        self.shut()
         for window in [*self._windows, self._signal_window]:
             if window is None:
                 continue
-            window.open = False
             for mr in window.mrs:
                 mr.close()
             window.mrs = []
         self._windows = []
-        for link in self.links.values():
-            link.close()
         self.links = {}
 
     def _prepare(self) -> None:
@@ -273,8 +273,6 @@ class OneSided:
                 f"than {1 << one_sided.LANE_BITS} (rma_qps_per_nic times the NICs)"
             )
         if problem:
-            for link in self.links.values():
-                link.close()
             self.links = {}
             raise ValueError(problem)
         self.lanes = lanes.pop()

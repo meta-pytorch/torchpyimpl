@@ -21,7 +21,11 @@ if TYPE_CHECKING:
 import torch
 import torch.distributed as dist
 
-from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
+from torchpyimpl.distributed.comms.pyccl._multinode import (
+    DEFAULT_LINK_BYTES,
+    DEFAULT_LINK_QPS,
+    MultiNodeCommunicator,
+)
 
 
 SIZES: tuple[int, ...] = (1, 7, 4096, 65537, 1 << 20, 9 << 20, 64 << 20)
@@ -202,6 +206,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sizes", type=int, nargs="*", default=list(SIZES))
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--link-qps", type=int, default=DEFAULT_LINK_QPS)
+    parser.add_argument("--link-bytes", type=int, default=DEFAULT_LINK_BYTES)
+    parser.add_argument(
+        "--share", action="store_true", help="check a shared child of the world"
+    )
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
@@ -214,11 +223,21 @@ def main() -> int:
         is_master=rank == 0,
         timeout=timedelta(seconds=300),
     )
-    comm = MultiNodeCommunicator(
-        store, rank, world_size, local_rank, timeout=timedelta(seconds=60)
+    world = MultiNodeCommunicator(
+        store,
+        rank,
+        world_size,
+        local_rank,
+        timeout=timedelta(seconds=60),
+        link_qps=args.link_qps,
+        link_bytes=args.link_bytes,
     )
+    comm = world.split(0, key=rank, share=True) if args.share else world
+    if comm is None:
+        raise RuntimeError("split with a color must give a communicator")
     if rank == 0:
-        print(f"{comm}; nodes {comm.topology.nodes}", flush=True)
+        plan = comm.link_plan() if comm.nodes > 1 else None
+        print(f"{comm}; nodes {comm.topology.nodes}; {plan}", flush=True)
     slot = max(*args.sizes, BENCH_SIZES[-1] if args.bench else 0)
     src = comm.window_empty(slot, torch.uint8)
     dst = comm.window_empty(world_size * slot, torch.uint8)
@@ -240,6 +259,7 @@ def main() -> int:
     if rank == 0:
         print(f"{k.cases} cases per rank, {total} failures on all ranks", flush=True)
     comm.close()
+    world.close()
     store.set(f"exit/{rank}", "1")
     if rank == 0:
         store.wait([f"exit/{r}" for r in range(world_size)])

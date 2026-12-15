@@ -336,16 +336,20 @@ def group_check(
         c.check(f"{label}/ring/{n}", out, data[source])
 
 
-def group_phase(c: Checker) -> None:
+def group_phase(c: Checker, share: bool) -> None:
     comm = c.comm
     rank, w = comm.rank, comm.world_size
     topo = comm.topology
-    rails = comm.split(topo.local_rank, key=rank)
-    nodes = comm.split(topo.node, key=rank)
+    rails = comm.split(topo.local_rank, key=rank, share=share)
+    nodes = comm.split(topo.node, key=rank, share=share and comm.local is not None)
     if rails is None or nodes is None:
         raise RuntimeError("split with a color must give a communicator")
+    if rank == 0:
+        print(f"rail split shares the transport: {rails.transport is comm.transport}")
     group_check(c, "rail split", rails, sorted(topo.rail))
     group_check(c, "node split", nodes, sorted(topo.nodes[topo.node]))
+    if share:
+        group_check(c, "parent after shared splits", comm, list(range(w)))
     if w > 2 and rank != w - 1:
         shrunk = comm.shrink([w - 1])
         if rank == 0:
@@ -374,6 +378,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--uneven-only", action="store_true", help="check only all_to_allv"
+    )
+    parser.add_argument(
+        "--share", action="store_true", help="split with share=True in the group checks"
     )
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
@@ -517,7 +524,7 @@ def main() -> int:
         uneven_graph(c)
         part_graphs(c)
     if not args.uneven_only:
-        group_phase(c)
+        group_phase(c, args.share)
     comm.barrier()
     torch.cuda.synchronize()
     store.set(f"failures/{rank}", str(c.failures))

@@ -17,11 +17,12 @@ from torchpyimpl.distributed.comms.pyccl.device import status as S
 
 GMEM = cute.AddressSpace.gmem
 FLAG_BLOCKS: int = 512
-PHASES: int = 6
+PHASES: int = 7
 P2P_READY: int = 2
 P2P_DONE: int = 3
 WINDOW_READY: int = 4
 WINDOW_DONE: int = 5
+ENTRY: int = 6
 
 
 @cute.jit

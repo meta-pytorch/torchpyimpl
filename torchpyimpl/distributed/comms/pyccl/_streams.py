@@ -12,6 +12,9 @@ import torch
 from cuda.bindings import driver
 
 
+NO_STREAM: int = -1
+
+
 def _capture_id(raw: int) -> int:
     err, _status, capture_id, *_ = driver.cuStreamGetCaptureInfo(driver.CUstream(raw))
     if err != driver.CUresult.CUDA_SUCCESS:
@@ -23,7 +26,7 @@ class _Last:
     __slots__ = ("raw", "stream")
 
     def __init__(self) -> None:
-        self.raw = 0
+        self.raw = NO_STREAM
         self.stream: torch.cuda.Stream | None = None
 
 

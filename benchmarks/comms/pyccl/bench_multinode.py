@@ -19,10 +19,10 @@ import torch
 import torch.distributed as dist
 
 from torchpyimpl.distributed.comms.pyccl._multinode import (
+    DEFAULT_LINK_BYTES,
+    DEFAULT_LINK_QPS,
     DEFAULT_NET_CHUNK_BYTES,
     DEFAULT_NET_LAG,
-    DEFAULT_P2P_CHUNK_BYTES,
-    DEFAULT_P2P_QPS_PER_NIC,
     MultiNodeCommunicator,
 )
 
@@ -152,6 +152,43 @@ def _rooted(
     )
 
 
+def _against(
+    args: argparse.Namespace,
+    comm: MultiNodeCommunicator,
+    store: dist.Store,
+    dtype: torch.dtype,
+    node: str | None,
+) -> None:
+    other = MultiNodeCommunicator(
+        dist.PrefixStore("against", store),
+        comm.rank,
+        comm.world_size,
+        comm.device,
+        node=node,
+        link_qps=args.against[0],
+        link_bytes=args.against[1],
+        timeout=timedelta(seconds=60),
+    )
+    if comm.rank == 0 and comm.nodes > 1:
+        print(f"{comm}\nA: {comm.link_plan()}\nB: {other.link_plan()}", flush=True)
+        print(f"{'bytes':>11} {'A us':>9} {'B us':>9} {'A GB/s':>8} {'B GB/s':>8}")
+    nbytes = args.min_bytes
+    while nbytes <= args.max_bytes:
+        ops = [_ops(args.op, c, nbytes, dtype)[0] for c in (comm, other)]
+        best = [float("inf"), float("inf")]
+        for _ in range(3):
+            for i, op in enumerate(ops):
+                best[i] = min(best[i], _graph_us(op, args.iters))
+        a, b = best
+        bw_a, bw_b = (_busbw(args.op, nbytes, t, comm.world_size) for t in best)
+        if comm.rank == 0:
+            print(f"{nbytes:>11} {a:>9.1f} {b:>9.1f} {bw_a:>8.1f} {bw_b:>8.1f}")
+        nbytes *= 4
+    other.close()
+    comm.close()
+    dist.destroy_process_group()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="pyccl multi-node collectives against NCCL (run with torchrun)"
@@ -180,9 +217,19 @@ def main() -> None:
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--gpu-nodes", action="store_true")
     parser.add_argument("--net-chunk-bytes", type=int, default=DEFAULT_NET_CHUNK_BYTES)
-    parser.add_argument("--p2p-chunk-bytes", type=int, default=DEFAULT_P2P_CHUNK_BYTES)
+    parser.add_argument("--p2p-chunk-bytes", type=int, default=None)
     parser.add_argument("--net-lag", type=int, default=DEFAULT_NET_LAG)
-    parser.add_argument("--p2p-qps-per-nic", type=int, default=DEFAULT_P2P_QPS_PER_NIC)
+    parser.add_argument("--p2p-qps-per-nic", type=int, default=None)
+    parser.add_argument("--link-qps", type=int, default=DEFAULT_LINK_QPS)
+    parser.add_argument("--link-bytes", type=int, default=DEFAULT_LINK_BYTES)
+    parser.add_argument(
+        "--against",
+        type=int,
+        nargs=2,
+        metavar=("QPS", "BYTES"),
+        help="also time a communicator with these link budgets, in turns with the "
+        "first one, in CUDA graphs",
+    )
     parser.add_argument("--copy-engine-bytes", type=int, default=-1)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
@@ -198,21 +245,27 @@ def main() -> None:
         is_master=rank == 0,
         timeout=timedelta(seconds=300),
     )
+    node = f"gpu{rank}" if args.gpu_nodes else None
     comm = MultiNodeCommunicator(
         store,
         rank,
         size,
         local_rank,
-        node=f"gpu{rank}" if args.gpu_nodes else None,
+        node=node,
         net_chunk_bytes=args.net_chunk_bytes,
         net_lag=args.net_lag,
         p2p_chunk_bytes=args.p2p_chunk_bytes,
         p2p_qps_per_nic=args.p2p_qps_per_nic,
+        link_qps=args.link_qps,
+        link_bytes=args.link_bytes,
         timeout=timedelta(seconds=60),
     )
     if args.copy_engine_bytes >= 0 and comm.local is not None:
         comm.local._copy_engine_bytes = args.copy_engine_bytes
     dtype = _DTYPES[args.dtype]
+    if args.against:
+        _against(args, comm, store, dtype, node)
+        return
     if rank == 0:
         head = f"{'bytes':>11} {'pyccl us':>10} {'nccl us':>10} {'pyccl GB/s':>10} {'nccl GB/s':>10}"
         if args.graph:
