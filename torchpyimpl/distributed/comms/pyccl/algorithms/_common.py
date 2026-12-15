@@ -15,13 +15,15 @@ from cuda.bindings import driver as cuda_driver
 from cutlass import Float64, Int32, Int64
 
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
-from torchpyimpl.distributed.comms.pyccl.device.sync import GMEM, spin_ns
+from torchpyimpl.distributed.comms.pyccl.device.sync import FLAG_BLOCKS, GMEM, spin_ns
 
 
 THREADS: int = 512
 VEC_BYTES: int = 16
 NO_DELAY: tuple[int, int] = (-1, 0)
 WARMUP: int = -1
+SMALL_LAUNCH_BLOCKS: int = 128
+LARGE_LAUNCH_VECTORS: int = (64 << 20) // VEC_BYTES
 
 CUTE_DTYPES: dict[torch.dtype, type[cutlass.Numeric]] = {
     torch.bfloat16: cutlass.BFloat16,
@@ -41,6 +43,12 @@ COPY_UNITS: dict[int, tuple[type[cutlass.Numeric], int]] = {
     2: (cutlass.Int16, 1),
     1: (cutlass.Uint8, 1),
 }
+
+
+def launch_blocks(n_vec: int, work_vectors: int) -> int:
+    large = work_vectors >= LARGE_LAUNCH_VECTORS
+    cap = FLAG_BLOCKS if large else SMALL_LAUNCH_BLOCKS
+    return max(1, min(cap, -(-n_vec // THREADS)))
 
 
 def copy_unit(*values: int) -> int:

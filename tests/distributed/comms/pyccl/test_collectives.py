@@ -21,8 +21,11 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from torchpyimpl.distributed.comms.pyccl import Communicator
+from torchpyimpl.distributed.comms.pyccl import Communicator, testing as T
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
+from torchpyimpl.distributed.comms.pyccl.algorithms import exchange, reduce_scatter
+from torchpyimpl.distributed.comms.pyccl.algorithms._common import SMALL_LAUNCH_BLOCKS
+from torchpyimpl.distributed.comms.pyccl.device.sync import FLAG_BLOCKS
 
 
 pytestmark = [pytest.mark.gpu]
@@ -210,3 +213,45 @@ def test_invalid_arguments_give_errors(tmp_path: pathlib.Path) -> None:
         "device": "ValueError",
         "layout": "ValueError",
     }
+
+
+def _large_worker(rank: int, size: int, store: dist.Store) -> list[str]:
+    comm = Communicator(store, rank, size, rank, timeout=timedelta(seconds=60))
+    n = (64 << 20) // 2 // size
+    bad = []
+    for op in (ReduceOp.SUM, ReduceOp.AVG):
+        xs = T.make_inputs(
+            T.Pattern.NORMAL, size, size * n, torch.bfloat16, seed=int(op)
+        )
+        parts = [x[rank * n : (rank + 1) * n] for x in xs]
+        for out_dtype in (torch.bfloat16, torch.float32):
+            out = torch.empty(n, dtype=out_dtype, device=comm.device)
+            comm.reduce_scatter(out, xs[rank].to(comm.device), op)
+            want = T.contract(parts, op, None, out_dtype)
+            if T.first_bitwise_mismatch(out.cpu(), want) is not None:
+                bad.append(f"reduce_scatter {op.name} {out_dtype}")
+        x = xs[rank].to(comm.device)
+        comm.reduce(x, 0, op)
+        want = T.contract(xs, op) if rank == 0 else xs[rank]
+        if T.first_bitwise_mismatch(x.cpu(), want) is not None:
+            bad.append(f"reduce {op.name}")
+    xs = T.make_inputs(T.Pattern.NORMAL, size, size * n, torch.bfloat16, seed=5)
+    out = torch.empty(size * n, dtype=torch.bfloat16, device=comm.device)
+    comm.all_to_all(out, xs[rank].to(comm.device))
+    want = torch.cat([x[rank * n : (rank + 1) * n] for x in xs])
+    if T.first_bitwise_mismatch(out.cpu(), want) is not None:
+        bad.append("all_to_all")
+    comm.all_gather(out, xs[rank][:n].to(comm.device))
+    if T.first_bitwise_mismatch(out.cpu(), torch.cat([x[:n] for x in xs])) is not None:
+        bad.append("all_gather")
+    return bad
+
+
+def test_large_launches_use_all_flag_blocks(tmp_path: pathlib.Path) -> None:
+    size = _world.world_size()
+    n_vec = (64 << 20) // size // 16
+    for module in (reduce_scatter, exchange):
+        assert module.blocks(n_vec, size) == FLAG_BLOCKS
+        assert module.blocks(n_vec // 4, size) == SMALL_LAUNCH_BLOCKS
+    per_rank = _world.run(_large_worker, size, tmp_path)
+    assert all(not bad for bad in per_rank), per_rank

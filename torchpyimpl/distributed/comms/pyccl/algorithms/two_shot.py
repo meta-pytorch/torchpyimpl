@@ -26,8 +26,10 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     CUTE_DTYPES,
     debug_delay,
     finish,
+    LARGE_LAUNCH_VECTORS,
     raw_stream,
     reduce_vectors,
+    SMALL_LAUNCH_BLOCKS,
     THREADS,
     vec_tensor,
     WARMUP,
@@ -40,8 +42,6 @@ from torchpyimpl.distributed.comms.pyccl.device.sync import (
 
 
 MAX_BLOCKS: int = FLAG_BLOCKS
-SMALL_LAUNCH_BLOCKS: int = 128
-LARGE_LAUNCH_VECTORS: int = (64 << 20) // 16
 
 
 @cute.jit
