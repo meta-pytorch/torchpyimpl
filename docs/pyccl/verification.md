@@ -206,6 +206,8 @@ python tools/pyccl/mutation_check.py -k p2p
 | Two-shot: the result area in the IN half | the tests with injected delays |
 | Two-shot: segments do not stop at the end of the data | the guard bands |
 | Reduce: each rank writes the result | the contract tests |
+| Exchange: the own part is not written | virtual ranks |
+| Exchange: copy the own IN region too | virtual ranks |
 | Gather: each rank receives | the contract tests |
 | Broadcast and scatter: read the slot of rank 0 | the contract tests (root W-1) |
 | p2p: the sender does not wait for DONE | the tests with injected delays |

@@ -97,6 +97,20 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant("exchange: no barrier before the copy", EXCH, BARRIER_0, "", DELAYS),
     Mutant("exchange: no barrier after the copy", EXCH, BARRIER_1, "", DELAYS),
     Mutant(
+        "exchange: the own part is not written",
+        EXCH,
+        "        copy_own = own_src != own_dst\n",
+        "        copy_own = own_src == own_dst\n",
+        VIRTUAL,
+    ),
+    Mutant(
+        "exchange: copy the own IN region too",
+        EXCH,
+        "                    if Int32(p) != rank:\n",
+        "                    if True:\n",
+        VIRTUAL,
+    ),
+    Mutant(
         "gather: each rank receives",
         EXCH,
         "    if cutlass.const_expr(pattern == Pattern.GATHER):\n        return rank == root",

@@ -47,19 +47,13 @@ class Pattern(enum.IntEnum):
 
 
 _FROM_ROOT = (Pattern.BROADCAST, Pattern.SCATTER)
+_TO_ALL = (Pattern.ALL_GATHER, Pattern.BROADCAST)
 
 
 @cute.jit
 def _sends(rank: Int32, root: Int32, pattern: cutlass.Constexpr[int]) -> Any:
     if cutlass.const_expr(pattern in _FROM_ROOT):
         return rank == root
-    return True
-
-
-@cute.jit
-def _to(q: Any, root: Int32, pattern: cutlass.Constexpr[int]) -> Any:
-    if cutlass.const_expr(pattern == Pattern.GATHER):
-        return root == Int32(q)
     return True
 
 
@@ -111,13 +105,44 @@ def _pyccl_exchange_kernel(
         peers = [peer_base(scratch_table, r) for r in range(world_size)]
         mine = peer_base(scratch_table, rank)
 
+        nbytes = vec * dtype.width // 8
+        own_src = src + Int64(rank * src_stride) * Int64(nbytes)
+        own_dst = dst + Int64(rank * dst_stride) * Int64(nbytes)
+        copy_own = own_src != own_dst
+
         debug_delay(0, delay_phase, delay_ns, debug)
-        if _sends(rank, root, pattern):
+        if cutlass.const_expr(pattern == Pattern.GATHER):
+            target = peer_base(scratch_table, root) + Int64(rank * slot) * Int64(nbytes)
+            if root == rank:
+                target = own_dst
+            if root != rank or copy_own:
+                for i in cutlass.range(start, n_vec, stride):
+                    vec_tensor(target, i, dtype, vec).store(
+                        vec_tensor(src, i, dtype, vec).load()
+                    )
+        elif cutlass.const_expr(pattern in _TO_ALL):
+            if _sends(rank, root, pattern):
+                for i in cutlass.range(start, n_vec, stride):
+                    for q in cutlass.range_constexpr(world_size):
+                        if Int32(q) != rank:
+                            vec_tensor(peers[q], rank * slot + i, dtype, vec).store(
+                                vec_tensor(src, i, dtype, vec).load()
+                            )
+                        if Int32(q) == rank and copy_own:
+                            vec_tensor(own_dst, i, dtype, vec).store(
+                                vec_tensor(src, i, dtype, vec).load()
+                            )
+        elif _sends(rank, root, pattern):
             for q in cutlass.range_constexpr(world_size):
-                if _to(q, root, pattern):
+                if Int32(q) != rank:
                     for i in cutlass.range(start, n_vec, stride):
                         vec_tensor(peers[q], rank * slot + i, dtype, vec).store(
                             vec_tensor(src, q * src_stride + i, dtype, vec).load()
+                        )
+                if Int32(q) == rank and copy_own:
+                    for i in cutlass.range(start, n_vec, stride):
+                        vec_tensor(own_dst, i, dtype, vec).store(
+                            vec_tensor(own_src, i, dtype, vec).load()
                         )
 
         block_barrier(flag_table, rank, 0, deadline, world_size, bounded)
@@ -126,10 +151,11 @@ def _pyccl_exchange_kernel(
         if _receives(rank, root, pattern):
             for p in cutlass.range_constexpr(world_size):
                 if _from(p, root, pattern):
-                    for i in cutlass.range(start, n_vec, stride):
-                        vec_tensor(dst, p * dst_stride + i, dtype, vec).store(
-                            vec_tensor(mine, p * slot + i, dtype, vec).load()
-                        )
+                    if Int32(p) != rank:
+                        for i in cutlass.range(start, n_vec, stride):
+                            vec_tensor(dst, p * dst_stride + i, dtype, vec).store(
+                                vec_tensor(mine, p * slot + i, dtype, vec).load()
+                            )
 
         block_barrier(flag_table, rank, 1, deadline, world_size, bounded)
 
