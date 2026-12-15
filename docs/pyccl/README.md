@@ -71,6 +71,8 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 | `send(tensor, peer)`, `recv(tensor, peer)` | one transfer |
 | `batch_p2p(sends, recvs)` | lists of `(tensor, peer)`; transfers that must occur together |
 | `abort()` | stops the waiting kernels; any thread can call it |
+| `split(color, key=0)` | a new communicator for each color, see [Groups](#groups) |
+| `shrink(exclude, abort=False)` | a new communicator with no excluded ranks, see [Groups](#groups) |
 | `error()`, `check()` | give or raise the `PycclError` of a failure |
 
 All calls are on the current stream and do not block the host. The tensors must
@@ -506,8 +508,13 @@ than one node, it uses two levels:
 
 The ranks find their node from the host name. The variable `PYCCL_NODE` sets a
 different node name. The tests use it to make each GPU a node on one host. The
-nodes are in the order of their smallest rank, and all nodes must have the same
-number of ranks.
+nodes are in the order of their smallest rank.
+
+The two levels need the same number of ranks on each node. If the nodes have
+different numbers of ranks, pyccl logs a warning and makes each rank a node of
+its own. Then all transfers use the network, also between two GPUs of one host.
+This is slower, but the results follow the same contract. A shrink after the
+failure of one GPU gives such a layout.
 
 ### The transport
 
@@ -802,6 +809,63 @@ two nodes (each GPU as a node). After eight AdamW steps, the parameters are
 equal bit for bit. Between 2 hosts with 2 GPUs each, the order of the sums is
 different from NCCL, and the parameters differ by at most 5e-7.
 
+## Groups
+
+`split(color, key=0)` has the semantics of `ncclCommSplit`. All ranks of the
+communicator must call it. The ranks with the same color get a new
+communicator. Their new ranks are in the order of `key`, and then of the old
+rank. A rank with the color `None` gets `None`. The ranks exchange the colors
+and keys through the store, in one `multi_get` for each rank.
+
+`shrink(exclude, abort=False)` has the semantics of `ncclCommShrink`. Only the
+ranks that stay call it, so a failed rank does not have to take part. The ranks
+keep their order. With `abort=True`, the communicator first stops its waiting
+kernels, as `abort()` does. After the new communicator exists, the device is
+idle, so the shrink also frees the old one. Use this when a peer failed.
+Without it, the old communicator stays usable, also with the excluded ranks.
+
+A new communicator gets its own scratch buffer, network transport and links.
+It does not share them with its parent, so the two can run at the same time on
+different streams. This is like `ncclCommSplit` with `splitShare=0`. It uses
+the settings of its parent: the node name, the buffer sizes, the network
+settings and the timeout.
+
+Each split uses a store prefix with a split counter of the parent. All ranks
+call a split, so this counter has the same value on all ranks. A shrink uses a
+separate counter and a hash of the list of ranks that stay. Thus a split after
+a shrink without abort, and two shrinks that keep different ranks, use
+different keys. A rank that gives a negative color gets an error. It first
+writes "no color" to the store, so the other ranks do not wait for it.
+
+The c10d backend supports these calls:
+
+| c10d call | pyccl |
+|---|---|
+| `split_group(parent, split_ranks)` | `PycclBackend.split`, a new communicator for the ranks of this rank. The group rank is the position in the list, as in c10d |
+| `new_group(ranks)` after `init_process_group(device_id=...)` | the same split. A rank out of the group does nothing (`perform_nocolor_split`) |
+| `shrink_group(ranks_to_exclude, group, shrink_flags)` | `shrink`. `SHRINK_ABORT` stops the watchdog and the waiting kernels first |
+| `ProcessGroup.merge_remote_group(store, size)` | `PycclBackend.merge`, a new communicator on the given store |
+
+`merge_remote_group` is the c10d form of `ncclCommGrow`: processes that join
+make a larger group with the processes that were in a group before.
+
+The backend counts the calls of `split` on all ranks, also on the ranks out of
+the new group, so `comm_split_count()` is the same on all ranks. The name of a
+new communicator starts with the name of its parent. After a shrink of the
+default group, c10d gives the new groups the old group names again. The
+parent name is different, so the new communicators do not read the old store
+keys. `split_group` and `merge_remote_group` give their timeout to the new
+communicator. `merge` uses the store of the caller with a fixed name, so both
+sides use the same keys.
+
+With `SHRINK_DEFAULT`, c10d destroys the old group, and `close()` waits for all
+its ranks, also the excluded ranks. Thus a dead rank needs `SHRINK_ABORT`.
+
+For a shrink after a failure, set `PYCCL_ASYNC_ERROR_HANDLING=0`. Otherwise the
+watchdog stops the process at the first kernel failure. The store must stay
+available. Rank 0 of the default group usually has the `TCPStore` server, so a
+failure of rank 0 stops the store too.
+
 ## Not yet in pyccl
 
 - All-to-all with parts of different sizes.
@@ -813,6 +877,8 @@ different from NCCL, and the parameters differ by at most 5e-7.
   overlap.
 - A copy engine exchange with no stage copy, for tensors in symmetric memory.
   The peers could then read the input directly.
-- Backend: options (`pg_options`), `split_group` and a receive from any source.
+- Backend: options (`pg_options`) and a receive from any source.
+- Split with shared resources (`splitShare=1`), to use less memory for many
+  groups.
 - A host-side timeout for the setup of a point-to-point link. The setup uses
   the store, and waits until the store timeout if the peer is not there.

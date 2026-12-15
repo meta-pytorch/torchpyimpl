@@ -16,6 +16,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PKG = "torchpyimpl/distributed/comms/pyccl"
 TESTS = "tests/distributed/comms/pyccl"
+BACKEND_TESTS = "tests/distributed/backends/pyccl"
 ALGO = f"{PKG}/algorithms"
 ONE = f"{ALGO}/one_shot.py"
 TWO = f"{ALGO}/two_shot.py"
@@ -31,6 +32,9 @@ NET_P2P = f"{ALGO}/net_p2p.py"
 NET_PIPE = f"{ALGO}/net_pipeline.py"
 MLX5 = f"{PKG}/device/mlx5.py"
 STATUS = f"{PKG}/device/status.py"
+GROUPS = f"{PKG}/_groups.py"
+BACKEND = "torchpyimpl/distributed/backends/pyccl/_backend.py"
+MULTI = f"{PKG}/_multinode.py"
 BARRIER_0 = (
     "        block_barrier(flag_table, rank, 0, deadline, world_size, bounded)\n"
 )
@@ -51,6 +55,7 @@ class Mutant:
     old: str
     new: str
     tests: str
+    where: str = TESTS
 
 
 MUTANTS: tuple[Mutant, ...] = (
@@ -402,6 +407,50 @@ MUTANTS: tuple[Mutant, ...] = (
         VIRTUAL,
     ),
     Mutant(
+        "groups: split orders the ranks by the old rank only",
+        GROUPS,
+        "    return [r for c, _, r in sorted(entries) if c == color]",
+        "    return [r for c, _, r in sorted(entries, key=lambda e: e[2]) if c == color]",
+        "split_members or split_orders",
+    ),
+    Mutant(
+        "groups: shrink with abort does not stop the parent",
+        MULTI,
+        "        ranks = survivors(self.world_size, self.rank, exclude)\n        if abort:\n            self.abort()",
+        "        ranks = survivors(self.world_size, self.rank, exclude)",
+        "shrink_leaves_out and network-True",
+    ),
+    Mutant(
+        "groups: backend split orders the ranks by number",
+        BACKEND,
+        "        members = list(ranks)\n",
+        "        members = sorted(ranks)\n",
+        "split_group_and_new_group",
+        BACKEND_TESTS,
+    ),
+    Mutant(
+        "groups: backend split counts only on members",
+        BACKEND,
+        "        split = self._splits\n        self._splits += 1\n        members = list(ranks)\n        if self.rank() not in members:\n            return None\n",
+        "        split = self._splits\n        members = list(ranks)\n        if self.rank() not in members:\n            return None\n        self._splits += 1\n",
+        "split_group_and_new_group",
+        BACKEND_TESTS,
+    ),
+    Mutant(
+        "groups: shrink uses the split counter",
+        MULTI,
+        "        self.shrinks += 1\n",
+        "        self.splits += 1\n",
+        "shrink_leaves_out and network-False",
+    ),
+    Mutant(
+        "groups: nodes of different sizes keep their layout",
+        MULTI,
+        "        nodes = tuple((r,) for r in range(world_size))\n",
+        "",
+        "different_sizes",
+    ),
+    Mutant(
         "oracle: an fp8 tie rounds up",
         NUMERICS,
         "    up = (hi - mag < mag - lo) | ((hi - mag == mag - lo) & (codes[i] % 2 == 0))",
@@ -427,7 +476,7 @@ def _run(mutant: Mutant, timeout: int) -> tuple[bool, str]:
                 "-x",
                 "-p",
                 "no:cacheprovider",
-                TESTS,
+                mutant.where,
                 "-k",
                 mutant.tests,
             ],

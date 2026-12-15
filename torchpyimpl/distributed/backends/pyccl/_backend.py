@@ -11,6 +11,7 @@ import logging
 import os
 import sys
 import threading
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,7 +26,6 @@ from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from datetime import timedelta
 
     from torch._C._distributed_c10d import (
         _DistributedBackendOptions,
@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
 
 BACKEND_NAME: str = "pyccl"
+SHRINK_DEFAULT: int = 0
+SHRINK_ABORT: int = 1
 ERROR_HANDLING_ENV: str = "PYCCL_ASYNC_ERROR_HANDLING"
 WATCHDOG_INTERVAL_S: float = 0.1
 logger: logging.Logger = logging.getLogger(__name__)
@@ -91,7 +93,7 @@ class _Window:
 class PycclBackend(BackendBase):
     def __init__(
         self,
-        store: dist.Store,
+        store: dist.Store | None,
         rank: int,
         size: int,
         device: torch.device,
@@ -100,10 +102,17 @@ class PycclBackend(BackendBase):
         name: str = BACKEND_NAME,
         scratch_bytes: int = DEFAULT_SCRATCH_BYTES,
         teardown: bool = True,
+        comm: MultiNodeCommunicator | None = None,
     ) -> None:
         super().__init__(rank, size)
         self._device = device
-        self._comm = MultiNodeCommunicator(
+        self._name = name
+        self._timeout = timeout
+        self._scratch_bytes = scratch_bytes
+        self._teardown = teardown
+        if comm is None and store is None:
+            raise ValueError("PycclBackend needs a store or a communicator")
+        self._comm = comm or MultiNodeCommunicator(
             store,
             rank,
             size,
@@ -112,6 +121,7 @@ class PycclBackend(BackendBase):
             scratch_bytes=scratch_bytes,
             timeout=timeout,
         )
+        self._splits = 0
         self._stream = torch.cuda.Stream(device=device)
         self._window: _Window | None = None
         self._watchdog = _Watchdog(self._comm, teardown=teardown)
@@ -141,6 +151,88 @@ class PycclBackend(BackendBase):
     @property
     def supports_coalescing(self) -> bool:
         return True
+
+    @property
+    def options(self) -> None:
+        return None
+
+    @property
+    def supports_splitting(self) -> bool:
+        return True
+
+    @property
+    def supports_shrinking(self) -> bool:
+        return True
+
+    def comm_split_count(self) -> int:
+        return self._splits
+
+    def perform_nocolor_split(self, device: torch.device) -> None:
+        pass
+
+    def split(
+        self, store: dist.Store, ranks: Sequence[int], opts: object
+    ) -> PycclBackend | None:
+        split = self._splits
+        self._splits += 1
+        members = list(ranks)
+        if self.rank() not in members:
+            return None
+        group = getattr(opts, "group_name", "") or "group"
+        return self._derived(
+            store,
+            members.index(self.rank()),
+            len(members),
+            f"{self._comm.name}/split{split}/{group}",
+            _timeout(opts, self._timeout),
+        )
+
+    def merge(
+        self, store: dist.Store, opts: object, rank: int, size: int
+    ) -> PycclBackend:
+        return self._derived(
+            store, rank, size, "pyccl/merge", _timeout(opts, self._timeout)
+        )
+
+    def shrink(
+        self,
+        ranks_to_exclude: Sequence[int],
+        shrink_flags: int = 0,
+        opts_override: object = None,
+    ) -> PycclBackend:
+        if opts_override is not None:
+            raise TypeError("pyccl does not take pg_options")
+        if shrink_flags not in (SHRINK_DEFAULT, SHRINK_ABORT):
+            raise ValueError(f"pyccl: unknown shrink flags {shrink_flags}")
+        abort = shrink_flags == SHRINK_ABORT
+        if abort:
+            self._watchdog.stop()
+        comm = self._comm.shrink(ranks_to_exclude, abort=abort)
+        return PycclBackend(
+            None,
+            comm.rank,
+            comm.world_size,
+            self._device,
+            timeout=self._timeout,
+            name=comm.name,
+            scratch_bytes=self._scratch_bytes,
+            teardown=self._teardown,
+            comm=comm,
+        )
+
+    def _derived(
+        self, store: dist.Store, rank: int, size: int, name: str, timeout: timedelta
+    ) -> PycclBackend:
+        return PycclBackend(
+            store,
+            rank,
+            size,
+            self._device,
+            timeout=timeout,
+            name=name,
+            scratch_bytes=self._scratch_bytes,
+            teardown=self._teardown,
+        )
 
     def allreduce(
         self, tensors: Sequence[torch.Tensor], opts: AllreduceOptions
@@ -551,20 +643,34 @@ def resolve_device(opts: _DistributedBackendOptions) -> torch.device:
     return device
 
 
+def _timeout(opts: object, default: timedelta) -> timedelta:
+    timeout = getattr(opts, "_timeout", None)
+    return (
+        timeout
+        if isinstance(timeout, timedelta) and timeout > timedelta(0)
+        else default
+    )
+
+
+def _group_name(dist_opts: _DistributedBackendOptions) -> str:
+    parent = getattr(dist_opts.split_from, "communicator", None)
+    if parent is None:
+        return f"pyccl/{dist_opts.group_id}"
+    return f"{parent.name}/{dist_opts.group_id}"
+
+
 def _create_backend(
     dist_opts: _DistributedBackendOptions, pg_options: object
 ) -> PycclBackend:
     if pg_options is not None:
         raise TypeError("pyccl does not take pg_options")
-    if dist_opts.split_from is not None:
-        raise NotImplementedError("pyccl does not split a group")
     return PycclBackend(
         dist_opts.store,
         dist_opts.group_rank,
         dist_opts.group_size,
         resolve_device(dist_opts),
         timeout=dist_opts.timeout,
-        name=f"pyccl/{dist_opts.group_id}",
+        name=_group_name(dist_opts),
         teardown=os.environ.get(ERROR_HANDLING_ENV, "1") != "0",
     )
 

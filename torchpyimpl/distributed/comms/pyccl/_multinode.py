@@ -29,6 +29,11 @@ from torchpyimpl.distributed.comms.pyccl._communicator import (
     DEFAULT_TIMEOUT,
     p2p_rounds,
 )
+from torchpyimpl.distributed.comms.pyccl._groups import (
+    shrink_tag,
+    split_members,
+    survivors,
+)
 from torchpyimpl.distributed.comms.pyccl._ops import LEVEL_ONE_OPS, ReduceOp
 from torchpyimpl.distributed.comms.pyccl._status import PycclError, Status
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
@@ -79,12 +84,15 @@ def discover(
     for r, name in enumerate(names):
         groups.setdefault(name, []).append(r)
     nodes = tuple(tuple(g) for g in sorted(groups.values(), key=lambda g: g[0]))
-    sizes = {len(g) for g in nodes}
-    if len(sizes) != 1:
-        raise RuntimeError(
-            f"pyccl: all nodes must have the same number of ranks, got "
-            f"{[len(g) for g in nodes]}"
-        )
+    if len({len(g) for g in nodes}) != 1:
+        if rank == 0:
+            logger.warning(
+                "pyccl %s: the nodes have different numbers of ranks %s. Each rank "
+                "uses the network for all its transfers",
+                prefix,
+                [len(g) for g in nodes],
+            )
+        nodes = tuple((r,) for r in range(world_size))
     return Topology(rank, world_size, nodes)
 
 
@@ -158,8 +166,22 @@ class MultiNodeCommunicator:
         if part_bytes <= 0:
             raise ValueError(f"part_bytes must be positive, got {part_bytes}")
         index = _device_index(device)
+        node = node or os.environ.get("PYCCL_NODE") or socket.gethostname()
         self.name = name
         self._store = store
+        self._settings: dict[str, Any] = {
+            "node": node,
+            "scratch_bytes": scratch_bytes,
+            "net_chunk_bytes": net_chunk_bytes,
+            "ll_bytes": ll_bytes,
+            "net_lag": net_lag,
+            "p2p_chunk_bytes": p2p_chunk_bytes,
+            "p2p_qps_per_nic": p2p_qps_per_nic,
+            "part_bytes": part_bytes,
+            "timeout": timeout,
+        }
+        self.splits = 0
+        self.shrinks = 0
         self._p2p_chunk_bytes = p2p_chunk_bytes
         self._p2p_qps_per_nic = p2p_qps_per_nic
         self._part_bytes = part_bytes
@@ -168,13 +190,7 @@ class MultiNodeCommunicator:
         self.world_size = world_size
         self.device = torch.device("cuda", index)
         self._index = index
-        self.topology = discover(
-            store,
-            f"{name}/topology",
-            rank,
-            world_size,
-            node or os.environ.get("PYCCL_NODE") or socket.gethostname(),
-        )
+        self.topology = discover(store, f"{name}/topology", rank, world_size, node)
         topo = self.topology
         self.nodes = len(topo.nodes)
         self.local_size = topo.local_size
@@ -241,6 +257,44 @@ class MultiNodeCommunicator:
             f"world_size={self.world_size}, nodes={self.nodes}, "
             f"local_size={self.local_size}, device={self.device})"
         )
+
+    def split(self, color: int | None, key: int = 0) -> MultiNodeCommunicator | None:
+        child = self.splits
+        self.splits += 1
+        prefix = f"{self.name}/split{child}"
+        members = split_members(
+            self._store, prefix, self.rank, self.world_size, color, key
+        )
+        if color is None:
+            return None
+        return MultiNodeCommunicator(
+            dist.PrefixStore(f"{prefix}/{color}", self._store),
+            members.index(self.rank),
+            len(members),
+            self._index,
+            name=f"{self.name}.split{child}.{color}",
+            **self._settings,
+        )
+
+    def shrink(
+        self, exclude: Sequence[int], *, abort: bool = False
+    ) -> MultiNodeCommunicator:
+        ranks = survivors(self.world_size, self.rank, exclude)
+        if abort:
+            self.abort()
+        child = f"shrink{self.shrinks}.{shrink_tag(ranks)}"
+        self.shrinks += 1
+        comm = MultiNodeCommunicator(
+            dist.PrefixStore(f"{self.name}/{child}", self._store),
+            ranks.index(self.rank),
+            len(ranks),
+            self._index,
+            name=f"{self.name}.{child}",
+            **self._settings,
+        )
+        if abort:
+            self.close()
+        return comm
 
     def abort(self) -> None:
         self._status.abort()

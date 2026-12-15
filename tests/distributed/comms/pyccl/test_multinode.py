@@ -267,14 +267,6 @@ def test_discover_groups_ranks_by_node() -> None:
     assert (topo.node, topo.local_rank, topo.rail) == (1, 1, (2, 3))
 
 
-def test_discover_needs_equal_nodes() -> None:
-    store = dist.HashStore()
-    for rank, name in enumerate(["a", "a", "b"]):
-        store.set(f"u/node/{rank}", name.encode())
-    with pytest.raises(RuntimeError, match="same number of ranks"):
-        discover(store, "u", 0, 3, "a")
-
-
 def test_load_config_reads_nccl_conf(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

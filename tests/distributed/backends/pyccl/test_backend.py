@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import _backend_world as _world
 import pytest
 import torch
@@ -287,3 +289,68 @@ def _groups_worker(rank: int, size: int) -> None:
 @pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
 def test_new_groups_have_their_own_communicator(nodes: int) -> None:
     _world.spawn(_groups_worker, nodes=nodes)
+
+
+@_world.pyccl_worker
+def _split_worker(rank: int, size: int) -> None:
+    dev = torch.device("cuda", rank)
+    assert dist.group.WORLD._get_backend(dev).supports_splitting
+    backend = dist.group.WORLD._get_backend(dev)
+    whole = dist.split_group(split_ranks=[list(range(size))])
+    alone = dist.split_group(split_ranks=[[r] for r in range(size)])
+    backwards = list(reversed(range(size)))
+    reverse = dist.split_group(split_ranks=[backwards])
+    first_only = dist.split_group(split_ranks=[[0]])
+    assert (first_only is None or first_only == dist.GroupMember.NON_GROUP_MEMBER) == (
+        rank != 0
+    )
+    assert backend.comm_split_count() == 4
+    again = backend.communicator.split(0, key=rank)
+    x = torch.full((10,), float(rank + 1), device=dev)
+    again.all_reduce(x)
+    _same(x, torch.full((10,), float(size * (size + 1) // 2)), "library split")
+    assert reverse is not None
+    assert reverse.rank() == backwards.index(rank)
+    x = torch.full((7,), float(rank), device=dev)
+    dist.broadcast(x, src=backwards[0], group=reverse)
+    _same(x, torch.full((7,), float(backwards[0])), "broadcast in a reversed group")
+    for group, ranks in (
+        (whole, list(range(size))),
+        (alone, [rank]),
+        (reverse, backwards),
+    ):
+        assert group is not None
+        assert dist.get_backend(group) == "pyccl"
+        assert group.rank() == ranks.index(rank)
+        assert group._get_backend(dev).rank() == group.rank()
+        xs = [_inputs(size, 999, torch.float32, seed=r)[r] for r in ranks]
+        x = xs[group.rank()].to(dev)
+        dist.all_reduce(x, group=group)
+        _same(x, T.contract(xs), f"split group of {len(ranks)}")
+    first = dist.new_group([0])
+    if rank == 0:
+        x = torch.arange(5.0, device=dev)
+        dist.all_reduce(x, group=first)
+        _same(x, torch.arange(5.0), "new group of rank 0")
+
+
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_split_group_and_new_group_split_the_communicator(nodes: int) -> None:
+    _world.spawn(_split_worker, nodes=nodes)
+
+
+@_world.pyccl_worker
+def _merge_worker(rank: int, size: int) -> None:
+    dev = torch.device("cuda", rank)
+    singles = [dist.new_group([r]) for r in range(size)]
+    store = dist.PrefixStore("merge", dist.distributed_c10d._get_default_store())
+    merged = singles[rank].merge_remote_group(store, size, timedelta(seconds=60))
+    assert merged.size() == size
+    x = torch.ones(5, device=dev)
+    merged._get_backend(dev).allreduce([x], dist.AllreduceOptions()).wait()
+    _same(x, torch.full((5,), float(size)), "merged group")
+
+
+@pytest.mark.parametrize("nodes", _world.NODE_COUNTS)
+def test_merge_remote_group_joins_groups(nodes: int) -> None:
+    _world.spawn(_merge_worker, nodes=nodes)

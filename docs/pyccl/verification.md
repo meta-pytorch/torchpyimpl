@@ -165,6 +165,35 @@ A kernel loads at the first call that uses it. The load cannot occur in a
 capture, so the first call with a new collective, dtype and op must occur
 before the capture. A test checks that pyccl gives a clear error in that case.
 
+## Groups
+
+`test_groups.py` runs the communicator tests in three ways: `Communicator`,
+`MultiNodeCommunicator` on one node, and one node for each GPU.
+
+- Split: a split with the key `-rank` puts the ranks in the reverse order.
+  A split with the color `rank` gives groups of one rank. A rank with the
+  color `None` gets `None`, and a negative color raises `ValueError`. Each
+  child and the parent then do an all-reduce, and the result must be
+  bitwise equal to the contract. All ranks must count 4 splits.
+- Shrink: rank 0 leaves out rank 1, and rank 1 does not call `shrink`. With
+  `abort=True`, the parent is busy first and must report the abort after
+  the shrink. With `abort=False`, the parent and a later split must still
+  work on both ranks. A shrink that leaves out the calling rank raises.
+- The host functions: `split_members` with six ranks, colors and keys,
+  `survivors` with bad lists, and `discover` with nodes of different sizes
+  (one node for each rank).
+
+`test_backend.py` checks `split_group`, `new_group` and
+`merge_remote_group` through `torch.distributed`, with one node and with
+one node for each GPU. `test_backend_failures.py` checks `shrink_group`
+with `SHRINK_DEFAULT` and `SHRINK_ABORT`.
+
+`tools/pyccl/multinode_check.py` splits the world by rail and by node
+between two hosts, and checks all-reduce, all-gather, reduce-scatter and a
+ring of `batch_p2p` in each child. With more than two ranks, it also leaves
+out the last rank with `shrink` and checks the child. `--groups-only` runs
+only these checks.
+
 ## Failures
 
 Each spin has a deadline. `test_failures.py` leaves out one rank and checks
@@ -250,6 +279,12 @@ python tools/pyccl/mutation_check.py -k p2p
 | Oracle: unsigned 64-bit `MIN`/`MAX` with a signed compare | virtual-rank contract tests |
 | Oracle: unsigned 64-bit `AVG` with a signed division | virtual-rank contract tests |
 | Oracle: an fp8 tie rounds up | `test_numerics.py` fp8 tests |
+| Groups: split orders the ranks by the old rank only | `test_split_members_groups_by_color_and_orders_by_key` |
+| Groups: shrink with abort does not stop the parent | `test_shrink_leaves_out_a_missing_peer[network-True]` |
+| Groups: backend split orders the ranks by number | `test_split_group_and_new_group_split_the_communicator` |
+| Groups: backend split counts only on members | `test_split_group_and_new_group_split_the_communicator` (hang) |
+| Groups: shrink uses the split counter | `test_shrink_leaves_out_a_missing_peer[network-False]` |
+| Groups: nodes of different sizes keep their layout | `test_nodes_of_different_sizes_use_one_node_for_each_rank` |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.
