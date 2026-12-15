@@ -139,13 +139,17 @@ class MultiNodeCommunicator:
         net_lag: int = DEFAULT_NET_LAG,
         p2p_chunk_bytes: int = DEFAULT_P2P_CHUNK_BYTES,
         p2p_qps_per_nic: int = DEFAULT_P2P_QPS_PER_NIC,
+        part_bytes: int = PART_BYTES,
         timeout: timedelta = DEFAULT_TIMEOUT,
     ) -> None:
+        if part_bytes <= 0:
+            raise ValueError(f"part_bytes must be positive, got {part_bytes}")
         index = _device_index(device)
         self.name = name
         self._store = store
         self._p2p_chunk_bytes = p2p_chunk_bytes
         self._p2p_qps_per_nic = p2p_qps_per_nic
+        self._part_bytes = part_bytes
         self._links: dict[int, _Link] = {}
         self.rank = rank
         self.world_size = world_size
@@ -495,7 +499,7 @@ class MultiNodeCommunicator:
             work[tensor.numel() :].zero_()
         flat = work.view(-1)
         level_one = LEVEL_ONE_OPS.get(op, op)
-        parts = max(1, min(MAX_PARTS, _nbytes(flat) // PART_BYTES))
+        parts = max(1, min(MAX_PARTS, _nbytes(flat) // self._part_bytes))
         per = -(-padded // parts // align) * align
         bounds = [(s, min(per, padded - s)) for s in range(0, padded, per)]
         if len(bounds) == 1:
@@ -539,12 +543,57 @@ class MultiNodeCommunicator:
             done.record(side)
             reduced.append(done)
 
-        start(0)
-        for c, (s, n) in enumerate(bounds):
-            if c + 1 < len(bounds):
-                start(c + 1)
-            main.wait_event(reduced[c])
-            local.all_gather(flat[s : s + n], shards[c])
+        try:
+            start(0)
+            for c, (s, n) in enumerate(bounds):
+                if c + 1 < len(bounds):
+                    start(c + 1)
+                main.wait_event(reduced[c])
+                local.all_gather(flat[s : s + n], shards[c])
+        finally:
+            main.wait_stream(side)
+
+    def _parts(self, n: int, itemsize: int) -> list[tuple[int, int]]:
+        parts = max(
+            1, min(MAX_PARTS, self.world_size * n * itemsize // self._part_bytes)
+        )
+        align = max(1, VEC_BYTES // itemsize)
+        per = -(-n // parts // align) * align
+        return [(s, min(per, n - s)) for s in range(0, n, per)]
+
+    def _overlap(
+        self,
+        count: int,
+        main_step: Callable[[int], None],
+        side_step: Callable[[int], None],
+        *,
+        side_first: bool,
+    ) -> None:
+        main = torch.cuda.current_stream(self._index)
+        side = self._net_stream
+        try:
+            if side_first:
+                side.wait_stream(main)
+                done = []
+                with torch.cuda.stream(side):
+                    for c in range(count):
+                        side_step(c)
+                        event = torch.cuda.Event()
+                        event.record(side)
+                        done.append(event)
+                for c in range(count):
+                    main.wait_event(done[c])
+                    main_step(c)
+            else:
+                for c in range(count):
+                    main_step(c)
+                    ready = torch.cuda.Event()
+                    ready.record(main)
+                    side.wait_event(ready)
+                    with torch.cuda.stream(side):
+                        side_step(c)
+        finally:
+            main.wait_stream(side)
 
     def _all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
         if self.local is None:
@@ -572,32 +621,59 @@ class MultiNodeCommunicator:
         topo = self.topology
         root_node, root_local = self._place[root]
         n = input.numel()
+        bounds = self._parts(n, input.element_size())
         if topo.node != root_node:
-            self.batch_p2p([(input, topo.nodes[root_node][topo.local_rank])], [])
+            peer = topo.nodes[root_node][topo.local_rank]
+            for s, k in bounds:
+                self.batch_p2p([(input[s : s + k], peer)], [])
             return
-        if self.local is None and output is not None:
-            parts = output.view(-1)
-        else:
-            parts = torch.empty(self.nodes * n, dtype=input.dtype, device=self.device)
-        recvs = [
-            (parts[m * n : (m + 1) * n], topo.nodes[m][topo.local_rank])
-            for m in range(self.nodes)
-            if m != root_node
-        ]
-        self.batch_p2p([], recvs)
-        parts[root_node * n : (root_node + 1) * n].copy_(input)
+        peers = [(m, topo.nodes[m][topo.local_rank]) for m in range(self.nodes)]
         if self.local is None:
+            if output is not None:
+                rows = output.view(self.world_size, n)
+                for s, k in bounds:
+                    self.batch_p2p(
+                        [],
+                        [(rows[m, s : s + k], p) for m, p in peers if m != root_node],
+                    )
+                rows[root_node].copy_(input)
             return
-        gathered = None
-        if output is not None:
-            gathered = torch.empty(
-                self.world_size * n, dtype=input.dtype, device=self.device
+        local = self.local
+        parts = [
+            torch.empty(self.nodes * k, dtype=input.dtype, device=self.device)
+            for _, k in bounds
+        ]
+
+        def receive(c: int) -> None:
+            k = bounds[c][1]
+            self.batch_p2p(
+                [],
+                [
+                    (parts[c][m * k : (m + 1) * k], p)
+                    for m, p in peers
+                    if m != root_node
+                ],
             )
-        self.local.gather(gathered, parts, root_local)
-        if output is not None and gathered is not None:
-            output.view(self.world_size, n).index_copy_(
-                0, self._order_index, gathered.view(-1, n)
-            )
+
+        def gather(c: int) -> None:
+            s, k = bounds[c]
+            parts[c][root_node * k : (root_node + 1) * k].copy_(input[s : s + k])
+            gathered = None
+            if output is not None:
+                gathered = torch.empty(
+                    self.world_size * k, dtype=input.dtype, device=self.device
+                )
+            local.gather(gathered, parts[c], root_local)
+            if output is not None and gathered is not None:
+                output.view(self.world_size, n)[:, s : s + k].index_copy_(
+                    0, self._order_index, gathered.view(-1, k)
+                )
+
+        if len(bounds) == 1:
+            receive(0)
+            gather(0)
+            return
+        self._overlap(len(bounds), gather, receive, side_first=True)
 
     def _lean_scatter(
         self, output: torch.Tensor, input: torch.Tensor | None, root: int
@@ -605,24 +681,58 @@ class MultiNodeCommunicator:
         topo = self.topology
         root_node, root_local = self._place[root]
         n = output.numel()
+        bounds = self._parts(n, output.element_size())
         if topo.node != root_node:
-            self.batch_p2p([], [(output, topo.nodes[root_node][topo.local_rank])])
+            peer = topo.nodes[root_node][topo.local_rank]
+            for s, k in bounds:
+                self.batch_p2p([], [(output[s : s + k], peer)])
             return
-        if self.local is None and input is not None:
-            parts = input.view(-1)
-        else:
-            parts = torch.empty(self.nodes * n, dtype=output.dtype, device=self.device)
+        peers = [(m, topo.nodes[m][topo.local_rank]) for m in range(self.nodes)]
+        if self.local is None:
+            if input is not None:
+                rows = input.view(self.world_size, n)
+                for s, k in bounds:
+                    self.batch_p2p(
+                        [(rows[m, s : s + k], p) for m, p in peers if m != root_node],
+                        [],
+                    )
+                output.copy_(rows[root_node])
+            return
+        local = self.local
+        parts = [
+            torch.empty(self.nodes * k, dtype=output.dtype, device=self.device)
+            for _, k in bounds
+        ]
+
+        def scatter(c: int) -> None:
+            s, k = bounds[c]
             ordered = None
             if input is not None:
-                ordered = self._rail_order(input.view(-1), n)
-            self._local().scatter(parts, ordered, root_local)
-        sends = [
-            (parts[m * n : (m + 1) * n], topo.nodes[m][topo.local_rank])
-            for m in range(self.nodes)
-            if m != root_node
-        ]
-        self.batch_p2p(sends, [])
-        output.copy_(parts[root_node * n : (root_node + 1) * n])
+                ordered = torch.empty(
+                    self.world_size * k, dtype=output.dtype, device=self.device
+                )
+                ordered.view(self.world_size, k).index_copy_(
+                    0, self._rail_position, input.view(self.world_size, n)[:, s : s + k]
+                )
+            local.scatter(parts[c], ordered, root_local)
+            output[s : s + k].copy_(parts[c][root_node * k : (root_node + 1) * k])
+
+        def send(c: int) -> None:
+            k = bounds[c][1]
+            self.batch_p2p(
+                [
+                    (parts[c][m * k : (m + 1) * k], p)
+                    for m, p in peers
+                    if m != root_node
+                ],
+                [],
+            )
+
+        if len(bounds) == 1:
+            scatter(0)
+            send(0)
+            return
+        self._overlap(len(bounds), scatter, send, side_first=False)
 
     def _reduce_scatter(
         self, output: torch.Tensor, input: torch.Tensor, op: ReduceOp, scale: float
@@ -653,11 +763,14 @@ class MultiNodeCommunicator:
 
     def _net_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
         shard = input.numel()
-        if self._fits_ll(self.nodes * shard) and output.data_ptr() % VEC_BYTES == 0:
+        if self._fits_ll(self.nodes * shard):
             me = self._net()[1].me
             src = torch.zeros(self.nodes * shard, dtype=torch.uint8, device=self.device)
             src[me * shard : (me + 1) * shard].copy_(input)
-            self._ll(src.view(torch.int32), src.numel(), ReduceOp.SUM, 1.0, output)
+            out = _aligned(output, VEC_BYTES, copy=False)
+            self._ll(src.view(torch.int32), src.numel(), ReduceOp.SUM, 1.0, out)
+            if out is not output:
+                output.copy_(out)
             return
         unit = copy_unit(shard)
         src = _aligned(input, unit)
@@ -669,10 +782,13 @@ class MultiNodeCommunicator:
     def _net_broadcast(self, tensor: torch.Tensor, root_node: int) -> None:
         raw = tensor.view(torch.uint8)
         nbytes = raw.numel()
-        if self._fits_ll(nbytes) and raw.data_ptr() % VEC_BYTES == 0:
+        if self._fits_ll(nbytes):
             root = self._net()[1].me == root_node
-            src = raw if root else torch.zeros_like(raw)
-            self._ll(src.view(torch.int32), nbytes, ReduceOp.SUM, 1.0, raw)
+            work = _aligned(raw, VEC_BYTES, copy=root)
+            src = work if root else torch.zeros_like(work)
+            self._ll(src.view(torch.int32), nbytes, ReduceOp.SUM, 1.0, work)
+            if work is not raw:
+                raw.copy_(work)
             return
         unit = copy_unit(nbytes)
         work = _aligned(raw, unit)
