@@ -10,6 +10,8 @@ import dataclasses
 
 import torch
 
+from torchpyimpl.distributed.comms.pyccl._ops import ACC_DTYPES, ReduceOp
+
 
 _PRECISION: dict[torch.dtype, int] = {
     torch.float16: 11,
@@ -28,8 +30,11 @@ _BITS_VIEW: dict[torch.dtype, torch.dtype] = {
     torch.bfloat16: torch.int16,
     torch.float32: torch.int32,
     torch.float64: torch.int64,
+    torch.int8: torch.int8,
+    torch.uint8: torch.uint8,
+    torch.int32: torch.int32,
+    torch.int64: torch.int64,
 }
-_OPS: tuple[str, ...] = ("sum", "avg", "max", "min", "prod")
 
 
 def precision(dtype: torch.dtype) -> int:
@@ -88,46 +93,113 @@ def round_to(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return torch.where(x == 0, near, out)
 
 
-def reference(inputs: list[torch.Tensor], op: str = "sum") -> torch.Tensor:
-    if op not in _OPS:
-        raise ValueError(f"op must be one of {_OPS}, got {op!r}")
-    acc = inputs[0].to(torch.float64).clone()
+def _min_max(a: torch.Tensor, b: torch.Tensor, op: ReduceOp) -> torch.Tensor:
+    if not a.dtype.is_floating_point:
+        return torch.maximum(a, b) if op is ReduceOp.MAX else torch.minimum(a, b)
+    if op is ReduceOp.MAX:
+        tie, pick = bits(a) & bits(b), torch.fmax(a, b)
+    else:
+        tie, pick = bits(a) | bits(b), torch.fmin(a, b)
+    return torch.where(a == b, tie.view(a.dtype), pick)
+
+
+def _combine(a: torch.Tensor, b: torch.Tensor, op: ReduceOp) -> torch.Tensor:
+    if op is ReduceOp.PRODUCT:
+        return a * b
+    if op in (ReduceOp.MIN, ReduceOp.MAX):
+        return _min_max(a, b, op)
+    return a + b
+
+
+def _fold(inputs: list[torch.Tensor], op: ReduceOp, dtype: torch.dtype) -> torch.Tensor:
+    acc = inputs[0].to(dtype)
     for x in inputs[1:]:
-        y = x.to(torch.float64)
-        if op in ("sum", "avg"):
-            acc = acc + y
-        elif op == "prod":
-            acc = acc * y
-        elif op == "max":
-            acc = torch.maximum(acc, y)
-        else:
-            acc = torch.minimum(acc, y)
-    if op == "avg":
-        acc = acc / len(inputs)
+        acc = _combine(acc, x.to(dtype), op)
     return acc
 
 
-def fp32_accumulated_sum(inputs: list[torch.Tensor]) -> torch.Tensor:
-    acc = inputs[0].to(torch.float32)
-    for x in inputs[1:]:
-        acc = acc + x.to(torch.float32)
-    return acc.to(inputs[0].dtype)
-
-
-def sum_error_bound(
-    inputs: list[torch.Tensor], acc_dtype: torch.dtype, out_dtype: torch.dtype
+def reference(
+    inputs: list[torch.Tensor],
+    op: ReduceOp = ReduceOp.SUM,
+    factor: float | None = None,
 ) -> torch.Tensor:
+    if not inputs[0].dtype.is_floating_point:
+        return contract(inputs, op, factor)
+    acc = _fold(inputs, op, torch.float64)
+    if op is ReduceOp.AVG:
+        acc = acc / len(inputs)
+    if op is ReduceOp.PREMUL_SUM:
+        acc = acc * _factor(factor)
+    return acc
+
+
+def contract(
+    inputs: list[torch.Tensor],
+    op: ReduceOp = ReduceOp.SUM,
+    factor: float | None = None,
+) -> torch.Tensor:
+    dtype = inputs[0].dtype
+    acc_dtype = ACC_DTYPES[dtype]
+    acc = _fold(inputs, op, acc_dtype)
+    if op is ReduceOp.AVG:
+        if dtype.is_floating_point:
+            acc = acc / torch.tensor(len(inputs), dtype=acc_dtype)
+        else:
+            acc = torch.div(acc, len(inputs), rounding_mode="trunc").to(acc_dtype)
+    if op is ReduceOp.PREMUL_SUM:
+        acc = acc * torch.tensor(_factor(factor), dtype=torch.float64).to(acc_dtype)
+    return acc.to(dtype)
+
+
+def sum_overflows(inputs: list[torch.Tensor]) -> torch.Tensor:
+    acc_dtype = ACC_DTYPES[inputs[0].dtype]
+    total = _fold(inputs, ReduceOp.SUM, torch.float64).abs()
+    return total >= torch.finfo(acc_dtype).max
+
+
+def _factor(factor: float | None) -> float:
+    if factor is None:
+        raise ValueError("PREMUL_SUM needs a factor")
+    return factor
+
+
+def _smallest_subnormal(dtype: torch.dtype) -> float:
+    return 2.0 ** (_MIN_EXPONENT[dtype] - precision(dtype) + 1)
+
+
+def _gamma(k: int, u: float) -> float:
+    return k * u / (1 - k * u)
+
+
+def error_bound(
+    inputs: list[torch.Tensor],
+    op: ReduceOp = ReduceOp.SUM,
+    factor: float | None = None,
+    *,
+    acc_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    out_dtype = inputs[0].dtype
+    acc_dtype = acc_dtype or ACC_DTYPES[out_dtype]
     n = len(inputs)
-    abs_sum = torch.zeros_like(inputs[0], dtype=torch.float64)
-    for x in inputs:
-        abs_sum = abs_sum + x.to(torch.float64).abs()
-    k = n - 1
     u = unit_roundoff(acc_dtype)
-    bound = (k * u / (1 - k * u)) * abs_sum
-    bound = bound + n * unit_roundoff(torch.float64) * abs_sum
+    ref = reference(inputs, op, factor).abs()
+    abs_sum = _fold([x.abs() for x in inputs], ReduceOp.SUM, torch.float64)
+    sum_err = _gamma(n - 1, u) * abs_sum + n * unit_roundoff(torch.float64) * abs_sum
+    if op is ReduceOp.SUM:
+        bound = sum_err
+    elif op is ReduceOp.AVG:
+        bound = sum_err / n + u * (ref + sum_err / n)
+    elif op is ReduceOp.PREMUL_SUM:
+        f = abs(_factor(factor))
+        bound = (1 + u) * f * sum_err + 2 * u * (ref + f * sum_err)
+    elif op is ReduceOp.PRODUCT:
+        bound = _gamma(n, u) * ref
+    else:
+        bound = torch.zeros_like(ref)
+    if op in (ReduceOp.AVG, ReduceOp.PREMUL_SUM, ReduceOp.PRODUCT):
+        bound = bound + n * _smallest_subnormal(acc_dtype)
     if precision(out_dtype) < precision(acc_dtype):
-        mag = reference(inputs).abs() + bound
-        bound = bound + 0.5 * ulp(mag, out_dtype)
+        bound = bound + 0.5 * ulp(ref + bound, out_dtype)
     return bound
 
 

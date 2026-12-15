@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from torchpyimpl.distributed.comms.pyccl import testing as T
+from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
 
 
 _LOW = [torch.bfloat16, torch.float16]
@@ -116,7 +117,7 @@ def test_sum_bound_holds_for_fp32_accumulation(
 ) -> None:
     inputs = T.make_inputs(pattern, world_size, 50_000, dtype)
     ref = T.reference(inputs)
-    bound = T.sum_error_bound(inputs, torch.float32, dtype)
+    bound = T.error_bound(inputs)
     stats = T.error_stats(_fp32_accumulate(inputs, dtype), ref, bound)
     assert stats.bound_violations == 0, stats
     assert stats.nonfinite_mismatches == 0, stats
@@ -125,7 +126,7 @@ def test_sum_bound_holds_for_fp32_accumulation(
 @pytest.mark.parametrize("dtype", _LOW)
 def test_sum_bound_rejects_rounding_after_each_step(dtype: torch.dtype) -> None:
     inputs = T.make_inputs(T.Pattern.CANCEL, 8, 50_000, dtype)
-    bound = T.sum_error_bound(inputs, torch.float32, dtype)
+    bound = T.error_bound(inputs)
     stats = T.error_stats(_rounded_each_step(inputs, dtype), T.reference(inputs), bound)
     assert stats.bound_violations > 0, stats
 
@@ -133,7 +134,7 @@ def test_sum_bound_rejects_rounding_after_each_step(dtype: torch.dtype) -> None:
 def test_error_stats_counts_each_kind_of_error() -> None:
     inputs = T.make_inputs(T.Pattern.NORMAL, 4, 1000, torch.bfloat16)
     ref = T.reference(inputs)
-    bound = T.sum_error_bound(inputs, torch.float32, torch.bfloat16)
+    bound = T.error_bound(inputs)
     out = _fp32_accumulate(inputs, torch.bfloat16)
     clean = T.error_stats(out, ref, bound)
     assert clean.bound_violations == 0
@@ -183,3 +184,75 @@ def test_make_input_is_deterministic(pattern: T.Pattern) -> None:
     if pattern is not T.Pattern.NEG_ZERO:
         c = T.make_input(pattern, 2, 4, 512, torch.bfloat16, seed=3)
         assert T.first_bitwise_mismatch(a, c) is not None
+
+
+_FLOAT_OPS = [op for op in ReduceOp if op is not ReduceOp.SUM]
+_SCALED = (ReduceOp.AVG, ReduceOp.PREMUL_SUM)
+
+
+@pytest.mark.parametrize("op", _SCALED)
+def test_scaled_ops_overflow_when_the_sum_overflows(op: ReduceOp) -> None:
+    big = torch.full((1,), torch.finfo(torch.bfloat16).max, dtype=torch.bfloat16)
+    assert T.sum_overflows([big, big]).all()
+    out = T.contract([big, big], op, 0.5 if op is ReduceOp.PREMUL_SUM else None)
+    assert torch.isinf(out).all()
+
+
+@pytest.mark.parametrize("dtype", [*_ALL, torch.float64])
+def test_min_max_skip_nan_and_order_signed_zeros(dtype: torch.dtype) -> None:
+    nan, inf = float("nan"), float("inf")
+    a = torch.tensor([nan, 1.0, nan, -0.0, 0.0, 1.0], dtype=dtype)
+    b = torch.tensor([1.0, nan, nan, 0.0, -0.0, -inf], dtype=dtype)
+    for xs in ([a, b], [b, a]):
+        hi = T.contract(xs, ReduceOp.MAX)
+        lo = T.contract(xs, ReduceOp.MIN)
+        assert torch.isnan(hi).tolist() == [False, False, True, False, False, False]
+        assert hi[[0, 1, 3, 4, 5]].tolist() == [1.0, 1.0, 0.0, 0.0, 1.0]
+        assert not torch.signbit(hi[[3, 4]]).any()
+        assert lo[[0, 1, 3, 4, 5]].tolist() == [1.0, 1.0, -0.0, -0.0, -inf]
+        assert torch.signbit(lo[[3, 4]]).all()
+
+
+def test_integer_avg_truncates_toward_zero() -> None:
+    x = torch.tensor([7, -7, 5, 1], dtype=torch.int32)
+    assert T.contract([x, 2 * x], ReduceOp.AVG).tolist() == [10, -10, 7, 1]
+
+
+@pytest.mark.parametrize("op", [ReduceOp.SUM, ReduceOp.AVG, ReduceOp.PRODUCT])
+def test_integer_ops_wrap_around(op: ReduceOp) -> None:
+    x = torch.tensor([100, -100], dtype=torch.int8)
+    want = {
+        ReduceOp.SUM: [-56, 56],
+        ReduceOp.AVG: [-28, 28],
+        ReduceOp.PRODUCT: [16, 16],
+    }
+    assert T.contract([x, x], op).tolist() == want[op]
+
+
+def test_premul_sum_rounds_one_time() -> None:
+    x = torch.tensor([1.0, 3.0], dtype=torch.bfloat16)
+    out = T.contract([x, x], ReduceOp.PREMUL_SUM, 0.1)
+    assert out.float().tolist() == [0.2001953125, 0.6015625]
+    ref = T.reference([x, x], ReduceOp.PREMUL_SUM, 0.1)
+    assert torch.equal(T.bits(out), T.bits(T.round_to(ref, torch.bfloat16)))
+
+
+@pytest.mark.parametrize("op", _FLOAT_OPS)
+@pytest.mark.parametrize("dtype", [*_ALL, torch.float64])
+@pytest.mark.parametrize(
+    "pattern", [T.Pattern.NORMAL, T.Pattern.CANCEL, T.Pattern.SPECIAL]
+)
+@pytest.mark.parametrize("world_size", [2, 3, 8])
+def test_contract_is_within_the_error_bound(
+    op: ReduceOp, dtype: torch.dtype, pattern: T.Pattern, world_size: int
+) -> None:
+    factor = 1 / 3 if op is ReduceOp.PREMUL_SUM else None
+    inputs = T.make_inputs(pattern, world_size, 20_000, dtype)
+    keep = ~T.sum_overflows(inputs) if op in _SCALED else slice(None)
+    stats = T.error_stats(
+        T.contract(inputs, op, factor)[keep],
+        T.reference(inputs, op, factor)[keep],
+        T.error_bound(inputs, op, factor)[keep],
+    )
+    assert stats.bound_violations == 0, stats
+    assert stats.nonfinite_mismatches == 0, stats

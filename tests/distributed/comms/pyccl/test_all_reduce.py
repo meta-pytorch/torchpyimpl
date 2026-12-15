@@ -44,14 +44,11 @@ def _on_device(
 def _check_case(
     comm: Communicator, rank: int, inputs: list[torch.Tensor], offset: int
 ) -> dict[str, Any]:
-    dtype = inputs[0].dtype
     _buf, x = _on_device(inputs[rank], rank, offset)
     comm.all_reduce(x)
     out = x.cpu()
-    stats = T.error_stats(
-        out, T.reference(inputs), T.sum_error_bound(inputs, torch.float32, dtype)
-    )
-    result = _world.compare(out, T.fp32_accumulated_sum(inputs))
+    stats = T.error_stats(out, T.reference(inputs), T.error_bound(inputs))
+    result = _world.compare(out, T.contract(inputs))
     result["equal"] = result["equal"] and _world.guards_intact(x)
     result["violations"] = stats.bound_violations
     result["nonfinite"] = stats.nonfinite_mismatches
@@ -126,7 +123,7 @@ def _stress_worker(rank: int, size: int, store: dist.Store, iters: int) -> list[
         outs.append(x)
     torch.cuda.synchronize()
     return [
-        _world.compare(out, T.fp32_accumulated_sum(inputs))["mismatch"]
+        _world.compare(out, T.contract(inputs))["mismatch"]
         if _world.guards_intact(out)
         else "guard band changed"
         for out, inputs in zip(outs, cases)
@@ -170,7 +167,7 @@ def _graph_worker(rank: int, size: int, store: dist.Store, replays: int) -> list
             inputs.append(eager_in)
         torch.cuda.synchronize()
         for out, inp in zip(outs, inputs):
-            results.append(_world.compare(out, T.fp32_accumulated_sum(inp))["mismatch"])
+            results.append(_world.compare(out, T.contract(inp))["mismatch"])
     return results
 
 
@@ -192,10 +189,7 @@ def _streams_worker(rank: int, size: int, store: dist.Store, iters: int) -> list
             comm.all_reduce(x)
         cases.append((x, inputs))
     torch.cuda.synchronize()
-    return [
-        _world.compare(x, T.fp32_accumulated_sum(inputs))["mismatch"]
-        for x, inputs in cases
-    ]
+    return [_world.compare(x, T.contract(inputs))["mismatch"] for x, inputs in cases]
 
 
 def test_calls_on_two_streams_are_ordered(tmp_path: pathlib.Path) -> None:
@@ -213,9 +207,7 @@ def _two_comms_worker(rank: int, size: int, store: dist.Store) -> list[Any]:
             inputs = T.make_inputs(T.Pattern.NORMAL, size, 5000, torch.bfloat16, seed=i)
             _buf, x = _on_device(inputs[rank], rank)
             comm.all_reduce(x)
-            results.append(
-                _world.compare(x, T.fp32_accumulated_sum(inputs))["mismatch"]
-            )
+            results.append(_world.compare(x, T.contract(inputs))["mismatch"])
     return results
 
 
@@ -232,7 +224,7 @@ def _errors_worker(rank: int, size: int, store: dist.Store) -> dict[str, str]:
     errors = {"copy": str(x.tolist() == list(range(10)))}
     bad = {
         "device": torch.zeros(4, device="cpu"),
-        "dtype": torch.zeros(4, dtype=torch.int32, device="cuda:0"),
+        "dtype": torch.zeros(4, dtype=torch.bool, device="cuda:0"),
         "layout": torch.zeros(4, 4, device="cuda:0").t(),
     }
     for name, t in bad.items():

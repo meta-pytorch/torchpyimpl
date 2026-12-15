@@ -16,7 +16,9 @@ from cutlass._mlir.dialects import llvm
 
 GMEM = cute.AddressSpace.gmem
 FLAG_BLOCKS: int = 128
-PHASES: int = 2
+PHASES: int = 4
+P2P_READY: int = 2
+P2P_DONE: int = 3
 
 
 @cute.jit
@@ -86,6 +88,43 @@ def block_barrier(
         signal(flag_ptr(peer, phase, bidx, rank, world_size), deadline, bounded)
         mine = peer_base(flag_table, rank)
         wait(flag_ptr(mine, phase, bidx, tidx, world_size), deadline, bounded)
+    cute.arch.sync_threads()
+
+
+@cute.jit
+def block_notify(
+    flag_table: Int64,
+    peer: Int32,
+    phase: cutlass.Constexpr[int],
+    src: Int32,
+    deadline: Int64,
+    world_size: cutlass.Constexpr[int],
+    bounded: cutlass.Constexpr[bool],
+) -> None:
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    cute.arch.sync_threads()
+    if tidx == 0:
+        cute.arch.fence_acq_rel_sys()
+        flags = peer_base(flag_table, peer)
+        signal(flag_ptr(flags, phase, bidx, src, world_size), deadline, bounded)
+
+
+@cute.jit
+def block_wait(
+    flag_table: Int64,
+    rank: Int32,
+    phase: cutlass.Constexpr[int],
+    src: Int32,
+    deadline: Int64,
+    world_size: cutlass.Constexpr[int],
+    bounded: cutlass.Constexpr[bool],
+) -> None:
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    if tidx == 0:
+        flags = peer_base(flag_table, rank)
+        wait(flag_ptr(flags, phase, bidx, src, world_size), deadline, bounded)
     cute.arch.sync_threads()
 
 

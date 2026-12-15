@@ -1,0 +1,212 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+from __future__ import annotations
+
+import dataclasses
+import random
+from datetime import timedelta
+from typing import Any, TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    import pathlib
+
+import _cases
+import _world
+import pytest
+import torch
+import torch.distributed as dist
+
+from torchpyimpl.distributed.comms.pyccl import Communicator
+from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
+
+
+pytestmark = [pytest.mark.gpu]
+
+_SCRATCH = 256 << 10
+_SAME_ON_ALL_RANKS = ("all_reduce", "all_gather", "broadcast")
+
+
+def _comm(rank: int, size: int, store: dist.Store) -> Communicator:
+    return Communicator(
+        store, rank, size, rank, scratch_bytes=_SCRATCH, timeout=timedelta(seconds=60)
+    )
+
+
+def _family_worker(
+    rank: int, size: int, store: dist.Store, family: str
+) -> list[dict[str, Any]]:
+    comm = _comm(rank, size, store)
+    results = []
+    for case in _cases.cases(family, size):
+        xs = _cases.inputs(case, size)
+        b = _cases.prepare(case, rank, size, xs, comm.device)
+        _cases.run(comm, case, b)
+        torch.cuda.synchronize()
+        results.append(_cases.check(case, rank, size, xs, b))
+    return results
+
+
+@pytest.mark.parametrize("family", list(_cases.FAMILIES))
+def test_matches_the_contract_bit_for_bit(family: str, tmp_path: pathlib.Path) -> None:
+    per_rank = _world.run(_family_worker, _world.world_size(), tmp_path, family)
+    for results in zip(*per_rank):
+        name = results[0]["case"]
+        for rank, r in enumerate(results):
+            assert r["mismatch"] is None, (name, rank, r["mismatch"])
+        if name.split("/")[0] in _SAME_ON_ALL_RANKS:
+            assert len({r["digest"] for r in results}) == 1, name
+
+
+def _stress_worker(rank: int, size: int, store: dist.Store, count: int) -> list[Any]:
+    comm = _comm(rank, size, store)
+    rng = random.Random(rank)
+    plan = []
+    for case in _cases.random_cases(size, count, seed=size):
+        xs = _cases.inputs(case, size)
+        plan.append((case, xs, _cases.prepare(case, rank, size, xs, comm.device)))
+    torch.cuda.synchronize()
+    for i, (case, _, b) in enumerate(plan):
+        comm._debug_delay = (rng.choice([-1, 0, 1, 2]), rng.randrange(0, 200_000))
+        comm._algorithm = ("one_shot", "two_shot", None)[i % 3]
+        _cases.run(comm, case, b)
+    torch.cuda.synchronize()
+    return [_cases.check(case, rank, size, xs, b)["mismatch"] for case, xs, b in plan]
+
+
+def test_mixed_collectives_back_to_back_with_injected_delays(
+    tmp_path: pathlib.Path,
+) -> None:
+    per_rank = _world.run(_stress_worker, _world.world_size(), tmp_path, 300)
+    for rank, mismatches in enumerate(per_rank):
+        bad = [(i, m) for i, m in enumerate(mismatches) if m is not None]
+        assert not bad, (rank, bad[:3])
+
+
+def _graph_worker(rank: int, size: int, store: dist.Store, replays: int) -> list[Any]:
+    comm = _comm(rank, size, store)
+    root = size - 1
+    plan = [
+        _cases.Case("all_reduce", torch.bfloat16, 70_001, ReduceOp.MAX),
+        _cases.Case("all_reduce", torch.int32, 4096, ReduceOp.AVG),
+        _cases.Case("reduce", torch.float32, 3000, ReduceOp.PREMUL_SUM, root=root),
+        _cases.Case("reduce_scatter", torch.float16, 9000, ReduceOp.AVG, offset=1),
+        _cases.Case("all_gather", torch.bfloat16, 37),
+        _cases.Case("all_to_all", torch.int8, 40_000),
+        _cases.Case("broadcast", torch.float32, 5000, root=root),
+        _cases.Case("gather", torch.int64, 300, root=root),
+        _cases.Case("scatter", torch.bfloat16, 3000, root=root),
+        _cases.Case("ring", torch.float32, 9000),
+        _cases.Case("all_pairs", torch.uint8, 333),
+    ]
+    staged = []
+    for case in plan:
+        xs = _cases.inputs(case, size)
+        b = _cases.prepare(case, rank, size, xs, comm.device)
+        _cases.run(comm, case, b)
+        staged.append((case, b))
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for case, b in staged:
+            _cases.run(comm, case, b)
+
+    results = []
+    for i in range(replays):
+        inputs = []
+        for case, b in staged:
+            xs = _cases.inputs(dataclasses.replace(case, seed=i + 1), size)
+            b.input.copy_(xs[rank])
+            inputs.append(xs)
+        graph.replay()
+        if i % 3 == 0:
+            comm.barrier()
+            comm.all_reduce(torch.ones(17, device=comm.device), ReduceOp.MIN)
+        torch.cuda.synchronize()
+        for (case, b), xs in zip(staged, inputs):
+            results.append(_cases.check(case, rank, size, xs, b)["mismatch"])
+    return results
+
+
+def test_cuda_graph_capture_and_replay(tmp_path: pathlib.Path) -> None:
+    per_rank = _world.run(_graph_worker, _world.world_size(), tmp_path, 12)
+    for rank, mismatches in enumerate(per_rank):
+        bad = [(i, m) for i, m in enumerate(mismatches) if m is not None]
+        assert not bad, (rank, bad[:3])
+
+
+def _first_call_in_capture_worker(rank: int, size: int, store: dist.Store) -> str:
+    comm = _comm(rank, size, store)
+    x = torch.ones(64, dtype=torch.float64, device=comm.device)
+    graph = torch.cuda.CUDAGraph()
+    error = ""
+    try:
+        with torch.cuda.graph(graph):
+            comm.all_reduce(x, ReduceOp.PRODUCT)
+    except RuntimeError as e:
+        error = str(e)
+    comm.all_reduce(x, ReduceOp.PRODUCT)
+    torch.cuda.synchronize()
+    return error
+
+
+def test_the_first_call_in_a_capture_gives_a_clear_error(
+    tmp_path: pathlib.Path,
+) -> None:
+    per_rank = _world.run(_first_call_in_capture_worker, _world.world_size(), tmp_path)
+    for error in per_rank:
+        assert "before the capture" in error, error
+
+
+def _errors_worker(rank: int, size: int, store: dist.Store) -> dict[str, str]:
+    comm = Communicator(store, 0, 1, 0, scratch_bytes=_SCRATCH)
+    dev = comm.device
+    x = torch.arange(10, dtype=torch.float32, device=dev)
+    calls = {
+        "bool": lambda: comm.all_reduce(torch.zeros(4, dtype=torch.bool, device=dev)),
+        "premul_int": lambda: comm.all_reduce(
+            torch.zeros(4, dtype=torch.int32, device=dev),
+            ReduceOp.PREMUL_SUM,
+            factor=2.0,
+        ),
+        "premul_no_factor": lambda: comm.all_reduce(x, ReduceOp.PREMUL_SUM),
+        "factor_with_sum": lambda: comm.all_reduce(x, factor=2.0),
+        "root": lambda: comm.broadcast(x, 1),
+        "peer_self": lambda: comm.send(x, 0),
+        "rs_sizes": lambda: comm.reduce_scatter(x[:3], x),
+        "ag_dtype": lambda: comm.all_gather(x.double(), x),
+        "a2a_sizes": lambda: comm.all_to_all(x[:7], x[:6]),
+        "gather_none": lambda: comm.gather(None, x, 0),
+        "device": lambda: comm.all_gather(x.cpu(), x),
+        "layout": lambda: comm.broadcast(torch.zeros(4, 4, device=dev).t(), 0),
+    }
+    errors = {}
+    for name, call in calls.items():
+        try:
+            call()
+            errors[name] = ""
+        except (TypeError, ValueError) as e:
+            errors[name] = type(e).__name__
+    return errors
+
+
+def test_invalid_arguments_give_errors(tmp_path: pathlib.Path) -> None:
+    (errors,) = _world.run(_errors_worker, 1, tmp_path)
+    assert errors == {
+        "bool": "TypeError",
+        "premul_int": "TypeError",
+        "premul_no_factor": "ValueError",
+        "factor_with_sum": "ValueError",
+        "root": "ValueError",
+        "peer_self": "ValueError",
+        "rs_sizes": "ValueError",
+        "ag_dtype": "TypeError",
+        "a2a_sizes": "ValueError",
+        "gather_none": "ValueError",
+        "device": "ValueError",
+        "layout": "ValueError",
+    }

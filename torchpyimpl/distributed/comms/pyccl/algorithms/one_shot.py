@@ -17,22 +17,22 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cuda.bindings import driver as cuda_driver  # noqa: TC002
-from cutlass import Float32, Int32, Int64
+from cutlass import Float64, Int32, Int64
 
 from torchpyimpl.distributed.comms.pyccl._jit import compile_and_load
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
+    acc_type,
     compile_stream,
     CUTE_DTYPES,
+    debug_delay,
+    finish,
     raw_stream,
+    reduce_vectors,
     THREADS,
     vec_tensor,
     WARMUP,
 )
-from torchpyimpl.distributed.comms.pyccl.device.sync import (
-    block_barrier,
-    peer_base,
-    spin_ns,
-)
+from torchpyimpl.distributed.comms.pyccl.device.sync import block_barrier, peer_base
 
 
 MAX_BLOCKS: int = 32
@@ -46,13 +46,17 @@ def _pyccl_one_shot_all_reduce_kernel(
     flag_table: Int64,
     rank: Int32,
     n_vec: Int32,
+    slot: Int32,
+    scale: Float64,
     timeout_ns: Int64,
+    delay_phase: Int32,
     delay_ns: Int64,
     world_size: cutlass.Constexpr[int],
     dtype: cutlass.Constexpr,
     vec: cutlass.Constexpr[int],
+    op: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
-    delay_phase: cutlass.Constexpr[int],
+    debug: cutlass.Constexpr[bool],
 ) -> None:
     if n_vec >= 0:
         tidx, _, _ = cute.arch.thread_idx()
@@ -64,21 +68,28 @@ def _pyccl_one_shot_all_reduce_kernel(
         stride = gdim * bdim
         peers = [peer_base(scratch_table, r) for r in range(world_size)]
         mine = peer_base(scratch_table, rank)
+        acc_t = acc_type(dtype)
 
-        if cutlass.const_expr(delay_phase == 0):
-            spin_ns(delay_ns)
+        debug_delay(0, delay_phase, delay_ns, debug)
         for v in cutlass.range(start, n_vec, stride):
-            vec_tensor(mine, v, dtype, vec).store(vec_tensor(src, v, dtype, vec).load())
+            vec_tensor(mine, rank * slot + v, dtype, vec).store(
+                vec_tensor(src, v, dtype, vec).load()
+            )
 
         block_barrier(flag_table, rank, 0, deadline, world_size, bounded)
 
-        if cutlass.const_expr(delay_phase == 1):
-            spin_ns(delay_ns)
+        debug_delay(1, delay_phase, delay_ns, debug)
         for v in cutlass.range(start, n_vec, stride):
-            acc = vec_tensor(peers[0], v, dtype, vec).load().to(Float32)
-            for r in cutlass.range_constexpr(1, world_size):
-                acc = acc + vec_tensor(peers[r], v, dtype, vec).load().to(Float32)
-            vec_tensor(dst, v, dtype, vec).store(acc.to(dtype))
+            acc = reduce_vectors(
+                [
+                    vec_tensor(peers[r], r * slot + v, dtype, vec)
+                    for r in range(world_size)
+                ],
+                acc_t,
+                op,
+            )
+            out = finish(acc, scale, acc_t, dtype, op, world_size)
+            vec_tensor(dst, v, dtype, vec).store(out)
 
         block_barrier(flag_table, rank, 1, deadline, world_size, bounded)
 
@@ -91,14 +102,18 @@ def _launch(
     flag_table: Int64,
     rank: Int32,
     n_vec: Int32,
+    slot: Int32,
+    scale: Float64,
     timeout_ns: Int64,
+    delay_phase: Int32,
     delay_ns: Int64,
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
     dtype: cutlass.Constexpr,
     vec: cutlass.Constexpr[int],
+    op: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
-    delay_phase: cutlass.Constexpr[int],
+    debug: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _pyccl_one_shot_all_reduce_kernel(
@@ -108,13 +123,17 @@ def _launch(
         flag_table,
         rank,
         n_vec,
+        slot,
+        scale,
         timeout_ns,
+        delay_phase,
         delay_ns,
         world_size,
         dtype,
         vec,
+        op,
         bounded,
-        delay_phase,
+        debug,
     ).launch(grid=[blocks, 1, 1], block=[THREADS, 1, 1], smem=0, stream=stream)
 
 
@@ -127,8 +146,9 @@ def kernel(
     world_size: int,
     dtype: torch.dtype,
     vec: int,
+    op: int,
     bounded: bool,
-    delay_phase: int,
+    debug: bool,
     device: int,
 ) -> Callable[..., None]:
     with torch.cuda.device(device):
@@ -141,15 +161,19 @@ def kernel(
                 Int64(0),
                 Int32(0),
                 Int32(0),
+                Int32(0),
+                Float64(0),
                 Int64(0),
+                Int32(0),
                 Int64(0),
                 Int32(0),
                 world_size,
                 CUTE_DTYPES[dtype],
                 vec,
+                op,
                 bounded,
-                delay_phase,
+                debug,
                 compile_stream(),
             ),
-            (0, 0, 0, 0, 0, WARMUP, 0, 0, 1, raw_stream()),
+            (0, 0, 0, 0, 0, WARMUP, 0, 1.0, 0, 0, 0, 1, raw_stream()),
         )
