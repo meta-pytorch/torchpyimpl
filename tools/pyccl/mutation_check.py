@@ -46,6 +46,46 @@ FAILURES = "virtual_rank_reports or stops_a_waiting_virtual"
 VIRTUAL = "virtual_ranks_match"
 NET_RS = "net_reduce_scatter or net_mixed"
 COPY_ENGINE = "copy_engine"
+ONE_SIDED = f"{ALGO}/one_sided.py"
+ONE_SIDED_HOST = f"{PKG}/_one_sided.py"
+PUTS_LOCAL = "moves_the_bytes and local"
+PUTS_NET = "moves_the_bytes and network"
+SLOW_NET = "slow_writer and network"
+WAIT_ALL_LANES = "    for q in cutlass.range(Int32(lanes)):\n"
+WAIT_LANE_ZERO = "    for q in cutlass.range(Int32(1)):\n"
+NET_WRITES = (
+    "        for c in cutlass.range(chunks):\n"
+    "            off = Int64(c) * Int64(M.MAX_WQE_BYTES)\n"
+    "            M.post_write(\n"
+    "                sq,\n"
+    "                sq_mask,\n"
+    "                pi,\n"
+    "                qpn,\n"
+    "                M.OP_RDMA_WRITE,\n"
+    "                Int64(0),\n"
+    "                remote + off,\n"
+    "                rkey,\n"
+    "                local + off,\n"
+    "                lkey,\n"
+    "                _clamp(length - off, Int64(M.MAX_WQE_BYTES)),\n"
+    "            )\n"
+    "            pi = pi + Int64(1)\n"
+)
+NET_FETCH_ADD = (
+    "        M.post_fetch_add(\n"
+    "            sq,\n"
+    "            sq_mask,\n"
+    "            pi,\n"
+    "            qpn,\n"
+    "            Int64(M.CQ_UPDATE),\n"
+    "            _cell(sig_table, row, REMOTE) + sig_off + row * Int64(8),\n"
+    "            _cell(sig_table, row, RKEY),\n"
+    "            M.field(table, row, F.LOCAL) + row * Int64(M.ATOMIC_BYTES),\n"
+    "            M.field(table, row, F.LKEY),\n"
+    "            Int64(1),\n"
+    "        )\n"
+    "        pi = pi + Int64(1)\n"
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,7 +95,9 @@ class Mutant:
     old: str
     new: str
     tests: str
+    _: dataclasses.KW_ONLY
     where: str = TESTS
+    extra: tuple[tuple[str, str], ...] = ()
 
 
 MUTANTS: tuple[Mutant, ...] = (
@@ -426,7 +468,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "        members = list(ranks)\n",
         "        members = sorted(ranks)\n",
         "split_group_and_new_group",
-        BACKEND_TESTS,
+        where=BACKEND_TESTS,
     ),
     Mutant(
         "groups: backend split counts only on members",
@@ -434,7 +476,7 @@ MUTANTS: tuple[Mutant, ...] = (
         "        split = self._splits\n        self._splits += 1\n        members = list(ranks)\n        if self.rank() not in members:\n            return None\n",
         "        split = self._splits\n        members = list(ranks)\n        if self.rank() not in members:\n            return None\n        self._splits += 1\n",
         "split_group_and_new_group",
-        BACKEND_TESTS,
+        where=BACKEND_TESTS,
     ),
     Mutant(
         "groups: shrink uses the split counter",
@@ -457,15 +499,133 @@ MUTANTS: tuple[Mutant, ...] = (
         "    up = (hi - mag < mag - lo) | (hi - mag == mag - lo)",
         "fp8",
     ),
+    Mutant(
+        "one-sided: the last block signals before the copy",
+        ONE_SIDED,
+        "        if delay_ns > Int64(0):\n"
+        "            spin_ns(delay_ns)\n"
+        "        for i in cutlass.range(bidx * THREADS + tidx, n, blocks * THREADS):\n"
+        "            vec_tensor(dst, i, dtype, vec).store(vec_tensor(src, i, dtype, vec).load())\n"
+        "        cute.arch.sync_threads()\n"
+        "        if tidx == 0:\n"
+        "            _last_block_releases(counter, done, control, blocks)\n",
+        "        if tidx == 0:\n"
+        "            _last_block_releases(counter, done, control, blocks)\n"
+        "        if delay_ns > Int64(0):\n"
+        "            spin_ns(delay_ns)\n"
+        "        for i in cutlass.range(bidx * THREADS + tidx, n, blocks * THREADS):\n"
+        "            vec_tensor(dst, i, dtype, vec).store(vec_tensor(src, i, dtype, vec).load())\n"
+        "        cute.arch.sync_threads()\n",
+        "slow_writer",
+    ),
+    Mutant(
+        "one-sided: the network fetch-add comes before the data",
+        ONE_SIDED,
+        NET_WRITES + NET_FETCH_ADD,
+        NET_FETCH_ADD + NET_WRITES,
+        PUTS_NET,
+    ),
+    Mutant(
+        "one-sided: the wait does not update the expected value",
+        ONE_SIDED,
+        "    cute.arch.store(slot.llvm_ptr, want)\n",
+        "",
+        PUTS_LOCAL,
+    ),
+    Mutant(
+        "one-sided: the wait ignores the abort word",
+        ONE_SIDED,
+        "                if S.check_flag(control, deadline, addr, bounded):\n"
+        "                    stop = Int32(1)\n",
+        "                if cute.arch.globaltimer() > deadline:\n"
+        "                    if S.check_flag(control, deadline, addr, bounded):\n"
+        "                        stop = Int32(1)\n",
+        "abort_stops_a_waiting_wait_signal and local",
+    ),
+    Mutant(
+        "one-sided: a put on the node ignores the offset",
+        ONE_SIDED_HOST,
+        "                int(src.data_ptr()), window.ptrs[peer] + offset, nbytes, peer, signal",
+        "                int(src.data_ptr()), window.ptrs[peer], nbytes, peer, signal",
+        PUTS_LOCAL,
+    ),
+    Mutant(
+        "one-sided: a network put ignores the offset",
+        ONE_SIDED_HOST,
+        "            offset,\n            int(sig.net[peer].data_ptr()),",
+        "            0,\n            int(sig.net[peer].data_ptr()),",
+        PUTS_NET,
+    ),
+    Mutant(
+        "one-sided: every block adds to the counter",
+        ONE_SIDED,
+        "    if seen == Int64(blocks - Int32(1)):",
+        "    if seen >= Int64(0):",
+        PUTS_LOCAL,
+    ),
+    Mutant(
+        "one-sided: register does not wait for the device",
+        ONE_SIDED_HOST,
+        "    def _register(self, tensor: torch.Tensor) -> Window:\n"
+        "        torch.cuda.synchronize(self._index)\n",
+        "    def _register(self, tensor: torch.Tensor) -> Window:\n",
+        "pending_writes",
+    ),
+    Mutant(
+        "one-sided: register does not check the mappings of the peers",
+        ONE_SIDED_HOST,
+        "        verdicts = self._world.all_gather_object(self._probe(ptrs, probe, gathered))\n",
+        '        verdicts = self._world.all_gather_object("")\n',
+        "windows_match",
+    ),
+    Mutant(
+        "one-sided: close leaves the windows open",
+        ONE_SIDED_HOST,
+        "            window.open = False\n            for mr in window.mrs:\n",
+        "            for mr in window.mrs:\n",
+        "reuse_the_source and one_node",
+    ),
+    Mutant(
+        "one-sided: the wait does not merge repeated pairs",
+        ONE_SIDED_HOST,
+        "        for (peer, signal), count in merged.items():\n",
+        "        for peer, signal, count in waits:\n",
+        "repeated",
+    ),
+    Mutant(
+        "one-sided: the wait reads only lane 0",
+        ONE_SIDED,
+        WAIT_ALL_LANES,
+        WAIT_LANE_ZERO,
+        SLOW_NET,
+    ),
+    Mutant(
+        "one-sided: all lanes share one counter",
+        ONE_SIDED,
+        "            _cell(sig_table, row, REMOTE) + sig_off + row * Int64(8),\n",
+        "            _cell(sig_table, row, REMOTE) + sig_off,\n",
+        SLOW_NET,
+        extra=((WAIT_ALL_LANES, WAIT_LANE_ZERO),),
+    ),
+    Mutant(
+        "one-sided: a network put does not wait for its fetch-adds",
+        ONE_SIDED,
+        "        _drain(table, state, row, Int64(0), 0, deadline, control, bounded)\n",
+        "",
+        "reuse_the_source and network",
+    ),
 )
 
 
 def _run(mutant: Mutant, timeout: int) -> tuple[bool, str]:
     path = ROOT / mutant.path
     original = path.read_text()
-    if original.count(mutant.old) != 1:
-        return False, "mutation text not found exactly once"
-    path.write_text(original.replace(mutant.old, mutant.new))
+    text = original
+    for old, new in ((mutant.old, mutant.new), *mutant.extra):
+        if text.count(old) != 1:
+            return False, "mutation text not found exactly once"
+        text = text.replace(old, new)
+    path.write_text(text)
     try:
         proc = subprocess.run(
             [

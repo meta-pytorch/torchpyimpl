@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 import torch
 import torch.distributed as dist
 
+from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.comms.pyccl import _ops
 from torchpyimpl.distributed.comms.pyccl._communicator import (
     _device_index,
@@ -33,6 +34,13 @@ from torchpyimpl.distributed.comms.pyccl._groups import (
     shrink_tag,
     split_members,
     survivors,
+)
+from torchpyimpl.distributed.comms.pyccl._one_sided import (
+    DEFAULT_RMA_QPS_PER_NIC,
+    DEFAULT_SIGNALS,
+    MAX_RMA_QPS_PER_NIC,
+    OneSided,
+    Window,
 )
 from torchpyimpl.distributed.comms.pyccl._ops import LEVEL_ONE_OPS, ReduceOp
 from torchpyimpl.distributed.comms.pyccl._status import PycclError, Status
@@ -162,9 +170,16 @@ class MultiNodeCommunicator:
         p2p_qps_per_nic: int = DEFAULT_P2P_QPS_PER_NIC,
         part_bytes: int = PART_BYTES,
         timeout: timedelta = DEFAULT_TIMEOUT,
+        signals: int = DEFAULT_SIGNALS,
+        rma_qps_per_nic: int = DEFAULT_RMA_QPS_PER_NIC,
     ) -> None:
         if part_bytes <= 0:
             raise ValueError(f"part_bytes must be positive, got {part_bytes}")
+        if not 1 <= rma_qps_per_nic <= MAX_RMA_QPS_PER_NIC:
+            raise ValueError(
+                f"rma_qps_per_nic must be in the range [1, {MAX_RMA_QPS_PER_NIC}], "
+                f"got {rma_qps_per_nic}"
+            )
         index = _device_index(device)
         node = node or os.environ.get("PYCCL_NODE") or socket.gethostname()
         self.name = name
@@ -179,6 +194,8 @@ class MultiNodeCommunicator:
             "p2p_qps_per_nic": p2p_qps_per_nic,
             "part_bytes": part_bytes,
             "timeout": timeout,
+            "signals": signals,
+            "rma_qps_per_nic": rma_qps_per_nic,
         }
         self.splits = 0
         self.shrinks = 0
@@ -186,6 +203,9 @@ class MultiNodeCommunicator:
         self._p2p_qps_per_nic = p2p_qps_per_nic
         self._part_bytes = part_bytes
         self._links: dict[int, _Link] = {}
+        self._signal_count = signals
+        self._rma_qps_per_nic = rma_qps_per_nic
+        self._one_sided: OneSided | None = None
         self.rank = rank
         self.world_size = world_size
         self.device = torch.device("cuda", index)
@@ -317,6 +337,8 @@ class MultiNodeCommunicator:
 
     def _error_parts(self) -> list[Any]:
         parts: list[Any] = [link.transport for link in list(self._links.values())]
+        if self._one_sided is not None:
+            parts += self._one_sided.parts()
         if self.transport is not None:
             parts.append(self.transport)
         if self.local is not None:
@@ -332,11 +354,12 @@ class MultiNodeCommunicator:
         transports = [link.transport for link in self._links.values()]
         if self.transport is not None:
             transports.append(self.transport)
-        if transports and not self._status.stopped:
+        rma = [] if self._one_sided is None else list(self._one_sided.links.values())
+        if (transports or rma) and not self._status.stopped:
             flush = self._kernel(net.flush_kernel, self._bounded)
             with torch.cuda.device(self._index):
                 stream = torch.cuda.current_stream().cuda_stream
-                for t in transports:
+                for t in [*transports, *rma]:
                     flush(
                         t.table_ptr,
                         t.state_ptr,
@@ -354,6 +377,8 @@ class MultiNodeCommunicator:
         torch.cuda.synchronize(self._index)
         for t in transports:
             t.close()
+        if self._one_sided is not None:
+            self._one_sided.close()
         self._links = {}
         self.transport = None
 
@@ -1099,6 +1124,82 @@ class MultiNodeCommunicator:
         )
         self._links[peer] = link
         return link
+
+    def register_window(self, tensor: torch.Tensor) -> Window:
+        self.check()
+        with torch.cuda.device(self._index):
+            return self._engine().register(tensor)
+
+    def window_empty(self, numel: int, dtype: torch.dtype = torch.float32) -> Window:
+        with torch.cuda.device(self._index):
+            tensor = symm_mem.empty(numel, dtype=dtype, device=self.device)
+            tensor.zero_()
+        return self.register_window(tensor)
+
+    def deregister_window(self, window: Window) -> None:
+        self._call(self._engine().deregister, window)
+
+    def put_signal(
+        self,
+        src: torch.Tensor,
+        peer: int,
+        window: Window,
+        offset: int = 0,
+        signal: int = 0,
+    ) -> None:
+        self._call(self._engine().put_signal, src, peer, window, offset, signal)
+
+    def signal(self, peer: int, signal: int = 0) -> None:
+        self._call(self._engine().signal, peer, signal)
+
+    def wait_signal(self, waits: Sequence[tuple[int, int, int]]) -> None:
+        self._call(self._engine().wait_signal, list(waits))
+
+    def _call(self, fn: Callable[..., None], *args: Any) -> None:
+        self.check()
+        with torch.cuda.device(self._index):
+            fn(*args)
+
+    def _engine(self) -> OneSided:
+        if self._one_sided is None:
+            topo = self.topology
+            self._one_sided = OneSided(
+                name=self.name,
+                rank=self.rank,
+                world_size=self.world_size,
+                device=self._index,
+                status=self._status,
+                timeout_ns=self._timeout_ns,
+                signals=self._signal_count,
+                store=self._store,
+                local_ranks=topo.nodes[topo.node],
+                group=None if self.local is None else self.local._group,
+                stream=self._stream,
+                make_link=self._rma_link,
+            )
+        return self._one_sided
+
+    def _rma_link(self, peer: int) -> Any:
+        from torchpyimpl.distributed.comms.pyccl.net._memory import PAGE
+        from torchpyimpl.distributed.comms.pyccl.net._nic import load_config
+        from torchpyimpl.distributed.comms.pyccl.net._transport import Transport
+
+        low, high = sorted((self.rank, peer))
+        transport = Transport(
+            self._store,
+            f"{self.name}/rma/{low}-{high}",
+            int(self.rank == high),
+            2,
+            self._index,
+            PAGE,
+            config=dataclasses.replace(
+                load_config(), qps_per_nic=self._rma_qps_per_nic
+            ),
+            status=self._status,
+            atomics=True,
+        )
+        transport.peer_names = [low, high]
+        return transport
 
     def _check_root(self, name: str, root: int) -> None:
         if not 0 <= root < self.world_size:

@@ -14,6 +14,7 @@ torchpyimpl/distributed/comms/pyccl/
   __init__.py          Communicator
   _communicator.py     setup, kernel loading, chunks, host launch path
   _multinode.py        MultiNodeCommunicator: node groups, levels, network calls
+  _one_sided.py        windows, put_signal, signal and wait_signal (host side)
   _ops.py              ReduceOp and the accumulation dtypes
   _streams.py          the order of calls across streams
   _jit.py              compile a kernel with TVM-FFI and load it
@@ -28,6 +29,7 @@ torchpyimpl/distributed/comms/pyccl/
     net_p2p.py         send and receive kernel between nodes
     net.py             network kernels: barrier, flush, pipelined and LL all-reduce
     net_pipeline.py    pipelined network reduce-scatter and all-gather
+    one_sided.py       put, network put (fetch-add signals) and wait kernels
   device/
     sync.py            flags, block barrier, point-to-point flags, deadlines
     mlx5.py            mlx5 work requests, doorbells and completions from the GPU
@@ -366,6 +368,190 @@ and `DONE`, for each block and each peer.
 Each spin has a deadline (`timeout`). The section "Failures and abort" tells
 what occurs after the deadline.
 
+## Windows and one-sided transfers
+
+A window is a tensor in symmetric memory that the peers can write. The
+one-sided calls follow `ncclCommWindowRegister`, `ncclPutSignal`, `ncclSignal`
+and `ncclWaitSignal` of NCCL 2.32. `Communicator` and `MultiNodeCommunicator`
+have the same calls.
+
+```python
+win = comm.window_empty(numel, torch.bfloat16)
+comm.put_signal(src, peer, win, offset_bytes, signal=0)
+comm.wait_signal([(peer, 0, 1)])
+```
+
+| Method | Semantics |
+|---|---|
+| `register_window(tensor)` | collective. The tensor must come from `symm_mem.empty()`. Returns a `Window` |
+| `window_empty(numel, dtype)` | allocates a zeroed tensor in symmetric memory and registers it |
+| `deregister_window(window)` | collective. Waits for the device. All ranks must give the same window |
+| `put_signal(src, peer, window, offset, signal=0)` | writes the bytes of `src` to the window of `peer` at byte `offset`, then adds 1 to the counter `(rank, signal)` of `peer` |
+| `signal(peer, signal=0)` | adds 1 to the counter `(rank, signal)` of `peer`, with no data |
+| `wait_signal([(peer, signal, count), ...])` | waits on the current stream until each counter grew by `count` since the previous waits. If a pair `(peer, signal)` is in the list more than one time, the counts add |
+
+All calls are on the current stream and do not block the host. A call ends on
+the stream when `src` can change again. The first `register_window` makes the
+signal counters and the network links, so call it before the first `signal`
+or `wait_signal`, and outside a CUDA graph capture. The constructor setting
+`signals` (default 64) gives the number of signal indices. All ranks must use
+the same value, and the first `register_window` raises on all ranks if not.
+
+The windows must be symmetric: the same size and the same offset in the
+symmetric segment on all ranks, registered in the same order. Thus allocate
+and register the windows in the same order on all ranks. `register_window`
+does these steps:
+
+1. It waits for the device. Writes to the tensor that are not complete, on
+   any stream, are then in memory before a peer can write the window. This
+   includes the zero fill of `window_empty`.
+2. The ranks exchange the window index, the size, the offset in the segment
+   and the size of the segment. If a value is different on a rank, all ranks
+   raise the same `ValueError`.
+3. Each rank on the same node writes a random token to the first 8 bytes of
+   its window. Each rank reads the tokens of the other ranks of the node
+   through its own mapping of their windows. A different token shows that the
+   mapping goes to a different segment, for example after a cached
+   rendezvous of a different tensor. Then all ranks raise the same
+   `ValueError`. Each rank puts back its first 8 bytes before the last
+   barrier.
+
+A window of a closed communicator is not open, and a call with it raises
+`ValueError`.
+
+A `Window` keeps the address of the window of each rank on the same node, the
+size of the window, and for each network peer a device table with
+the remote address, the remote key and the local key for each queue pair. It
+keeps no state of a call, so later zero-copy collectives can use it.
+
+### Signal counters
+
+Each communicator has one int64 array in symmetric memory: one counter for each
+source rank, signal index and lane. A rank on the same node uses lane 0. A
+network peer uses one lane for each queue pair of its link (8 by default: 4
+queue pairs on each of 2 NICs). The expected values are in a second array in
+device memory. The wait kernel adds `count` to the expected value, and then
+waits until each lane counter is at the expected value or more. No host counter
+is on the path, so a CUDA graph can replay a put and a wait any number of
+times.
+
+### Ordering on one node
+
+1. Each block of the put kernel copies its part with normal stores to the peer
+   window over NVLink. Then thread 0 runs `fence.acq_rel.sys` and adds 1 to a
+   done counter with a relaxed atomic at GPU scope.
+2. The block that reads `blocks - 1` from the done counter is the last block.
+   It runs `fence.acq_rel.sys`, sets the done counter to 0, and adds 1 to the
+   peer counter with `atom.release.sys`.
+3. In the PTX memory model, the fence of each block synchronizes with the fence
+   of the last block through the done counter. The fences are cumulative, so
+   all stores of all blocks come before the release add.
+4. The wait reads the counter with `ld.acquire.sys`. When it reads the new
+   value, all stores of the put are visible. The wait kernel runs
+   `fence.acq_rel.sys` before it ends, and the next kernel on the stream starts
+   after it.
+
+The put kernels of a communicator share the done counter, the expected values
+and the queue pairs of the links. Thus two one-sided kernels of a
+communicator must not run at the same time. For eager calls, `StreamOrder`
+gives this: when the stream changes, the new stream waits for an event of the
+previous stream. `StreamOrder` orders the calls when they are enqueued. It
+does not order the replay of a CUDA graph. Thus do not replay a graph with
+one-sided calls while one-sided calls of the same communicator run on a
+different stream, and do not replay two such graphs at the same time. The
+collectives share the scratch buffer and the barrier flags, and have the same
+rule.
+
+### Ordering between nodes
+
+This fabric can put the RDMA writes of a queue pair in a different order (see
+"The transport"). A plain write of a flag after the data is therefore not a
+signal. pyccl uses an RDMA fetch-add instead:
+
+1. The put kernel has one block for each lane. Lane `q` writes stripe `q` of
+   the data, and then posts a fetch-add of 1 to the counter
+   `(rank, signal, q)` of the peer, on the same queue pair.
+2. The receiving NIC runs the requests of one queue pair in order. The
+   fetch-add is a read and then a write of GPU memory. A PCIe read cannot pass
+   the earlier posted writes of the same NIC, also with relaxed ordering. Thus
+   the data of the lane is in GPU memory before the counter changes. The NIC
+   also holds the atomic until the earlier writes are acknowledged (measured).
+3. The wait waits for every lane counter of the source. A queue pair runs its
+   requests in order, so the counter of lane `q` counts the puts whose lane
+   `q` is complete, in the order of the puts. When all lane counters are at
+   `k` or more, the first `k` puts are complete. This does not need step 4.
+   One counter for all lanes is correct only with step 4 and with put kernels
+   that do not overlap: else lane 0 of the next put can add to the counter
+   before lane 1 of this put. Thus each put uses all lanes, also a put of 0
+   bytes and a `signal`.
+4. The lane waits for the completion of its fetch-add before the kernel ends.
+   Then `src` can change.
+
+The queue pairs of a link have `REMOTE_ATOMIC` access and up to 16 atomics in
+flight. All memory regions have `RELAXED_ORDERING`. The counters use the byte
+order of the host, as the fetch-add of these NICs does.
+
+### Links and memory registration
+
+The first `register_window` makes one link for each network peer, in the
+order of the pair `(min, max)`, so that the link setup cannot deadlock. A link
+has 4 queue pairs on each NIC (`rma_qps_per_nic`, 1 to 16) and no staging
+buffer. Each
+window gets one DMA-BUF memory region for each link and NIC. A put to a network
+peer needs a source tensor in a window of the communicator, because the NIC
+needs a key for the source. A put to a rank on the same node accepts any
+tensor on the device.
+
+An abort or a missing peer stops a wait with the usual status record. The
+error names the signal and the rank, for example "rank 0: waited 2 s for
+signal 0 from rank 1. Rank 1 did not send it". A put kernel exits at its start
+when `DEAD` is set, and a stopped rank adds to no counter.
+
+### Cost of the links
+
+Each network peer gets its own link. Thus the cost grows with the number of
+network peers, `(nodes - 1) * gpus_per_node` for each rank. The table gives
+the cost for each rank, with `K = rma_qps_per_nic * nics` queue pairs for
+each peer. The last column is an example: 16 nodes of 8 GPUs, 2 NICs for
+each GPU and the default `rma_qps_per_nic` of 4, thus 120 network peers.
+
+| Item | For each network peer | Example |
+|---|---|---|
+| Verbs device contexts and protection domains | 1 for each NIC | 240 |
+| Queue pairs | `K` | 960 |
+| Completion queues (256 entries) | `2 * K` | 1920 |
+| Queue and doorbell mappings to the GPU | `K` | 960 |
+| Memory regions for the link | 1 for each NIC | 240 |
+| Memory regions for each window | 1 for each NIC | 240 |
+
+All ranks of a node share the NICs, so a NIC has the queue pairs of all its
+ranks. A smaller `rma_qps_per_nic` makes the queue pairs and completion
+queues fewer, but large puts are then slower. One shared link for each peer
+node is not done.
+
+### Performance of the one-sided calls
+
+Two GB200 hosts, CUDA graphs. Rank 0 puts the bytes and waits for a signal of
+8 bytes back (`put_signal` with an ack). The send column is `send` of the same
+bytes and `recv` of 8 bytes back. Time for each round trip in us
+(`tools/pyccl/one_sided_check.py --bench`).
+
+| Bytes | NVLink put | NVLink send | Network put | Network send |
+|---|---|---|---|---|
+| 8 | 15.3 | 19.9 | 170 | 79 |
+| 4 KiB | 15.3 | 19.8 | 176 | 85 |
+| 1 MiB | 17.3 | 28.8 | 204 | 115 |
+| 16 MiB | 39.9 | 55.2 | 375 | 279 |
+| 256 MiB | 397 (677 GB/s) | 588 | 2998 (89.5 GB/s) | 2865 |
+
+On NVLink, `put_signal` writes the window directly and has no stage copy, so it
+is faster than `send` at all sizes. Between nodes, large puts use the two NICs
+like `send`. A small put takes about one round trip more than `send`: the NIC
+holds the fetch-add until the data writes are acknowledged. `send` signals
+with a write with immediate, which needs a receive queue on the receiver. A
+signal with a write with immediate would need the wait kernel to read the
+receive queues, and is not done.
+
 ## Failures and abort
 
 Each communicator has a status record of eight words in pinned host memory,
@@ -494,6 +680,7 @@ A call costs about 5 us of host time. These decisions keep it low:
   can wait for a kernel that spins.
 - `StreamOrder` orders calls on different streams. It records an event only
   when the stream changes, on the previous stream. A capture has its own state.
+  It orders the calls when they are enqueued, not when a CUDA graph replays.
 - The launch uses pointers, not tensor views.
 
 ## Between nodes
@@ -691,6 +878,7 @@ writes and credits, then waits for all ranks, then destroys the queue pairs.
 | `net_chunk_bytes`, `net_lag`, `ll_bytes` | Arguments of `MultiNodeCommunicator` for the collectives. |
 | `p2p_chunk_bytes`, `p2p_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the links. |
 | `part_bytes` | Argument of `MultiNodeCommunicator`: the minimum size of a part of `all_reduce`, `gather` and `scatter` (default 32 MiB). |
+| `signals`, `rma_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the one-sided calls: the signal indices (default 64) and the queue pairs for each NIC and network peer (default 4, 1 to 16). |
 
 pyccl reads the NCCL names from the environment and then from
 `/etc/nccl.conf`.
@@ -880,5 +1068,10 @@ failure of rank 0 stops the store too.
 - Backend: options (`pg_options`) and a receive from any source.
 - Split with shared resources (`splitShare=1`), to use less memory for many
   groups.
+- One-sided calls between nodes: a small put takes one round trip more than
+  `send`, because the signal is a fetch-add. A put needs a source tensor in a
+  window. Each network peer gets its own link with 8 queue pairs, so the
+  links grow with the number of nodes (see "Cost of the links").
+- One-sided calls in the c10d backend. c10d has no put and signal API.
 - A host-side timeout for the setup of a point-to-point link. The setup uses
   the store, and waits until the store timeout if the peer is not there.

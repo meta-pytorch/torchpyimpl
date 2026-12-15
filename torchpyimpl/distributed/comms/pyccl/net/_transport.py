@@ -19,7 +19,7 @@ import torch
 from torchpyimpl.distributed.comms.pyccl._status import Finding, Record, Status
 from torchpyimpl.distributed.comms.pyccl.device import status as S
 from torchpyimpl.distributed.comms.pyccl.net import _fields as F
-from torchpyimpl.distributed.comms.pyccl.net._memory import DeviceBuffer
+from torchpyimpl.distributed.comms.pyccl.net._memory import DeviceBuffer, register_range
 from torchpyimpl.distributed.comms.pyccl.net._nic import (
     list_nics,
     load_config,
@@ -34,6 +34,7 @@ from torchpyimpl.distributed.comms.pyccl.net._queues import map_queues
 QUEUE_DEPTH: int = 256
 MAX_QPS_PER_NIC: int = 8
 MAX_ROWS: int = 32
+RD_ATOMIC: int = 16
 SYNDROMES: dict[int, str] = {
     0x01: "local length error",
     0x02: "local QP operation error",
@@ -90,6 +91,7 @@ class Transport:
         *,
         config: NetConfig | None = None,
         status: Status | None = None,
+        atomics: bool = False,
     ) -> None:
         if nodes < 2:
             raise ValueError(
@@ -110,6 +112,10 @@ class Transport:
             | ib.AccessFlags.REMOTE_WRITE
             | ib.AccessFlags.REMOTE_READ
         )
+        self.rd_atomic = 1
+        if atomics:
+            self.access |= int(ib.AccessFlags.REMOTE_ATOMIC)
+            self.rd_atomic = RD_ATOMIC
         nics = select_nics(list_nics(ib), device, config)
         self.nics = [_Device(ib, n.name, config) for n in nics]
         self.qps_per_peer = qps_per_nic(nodes, len(nics), config) * len(nics)
@@ -133,14 +139,22 @@ class Transport:
             self._qps.append(qp)
         with torch.cuda.device(device):
             self.region = DeviceBuffer(region_bytes, device)
-        mr_access = self.access | int(ib.AccessFlags.RELAXED_ORDERING)
-        self._mrs = [self.region.register(nic.pd, mr_access) for nic in self.nics]
+        self.mr_access = self.access | int(ib.AccessFlags.RELAXED_ORDERING)
+        self._mrs = [self.region.register(nic.pd, self.mr_access) for nic in self.nics]
         self._exchange(store, prefix)
         rows, receives, self._maps, self._bells = map_queues(self._qps)
         self._finish(store, prefix, rows, receives)
 
     def _nic(self, row: int) -> _Device:
-        return self.nics[(row % self.qps_per_peer) % len(self.nics)]
+        return self.nics[self.nic_of(row)]
+
+    def nic_of(self, row: int) -> int:
+        return (row % self.qps_per_peer) % len(self.nics)
+
+    def register(self, ptr: int, nbytes: int) -> list[Any]:
+        return [
+            register_range(nic.pd, ptr, nbytes, self.mr_access) for nic in self.nics
+        ]
 
     def node_of(self, row: int) -> int:
         peer = row // self.qps_per_peer
@@ -174,8 +188,9 @@ class Transport:
                 mtu=min(nic.mtu, int(remote.mtu)),
                 hop_limit=self.config.hop_limit,
                 traffic_class=self.config.traffic_class,
+                max_dest_rd_atomic=self.rd_atomic,
             )
-            qp.to_rts(0)
+            qp.to_rts(0, max_rd_atomic=self.rd_atomic)
 
     def _finish(
         self,

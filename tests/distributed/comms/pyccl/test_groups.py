@@ -82,6 +82,16 @@ def _split_worker(rank: int, size: int, store: dist.Store, kind: str) -> dict[st
     }
     if nocolor is not None:
         result["nocolor_sum"] = _sum(nocolor, [rank], 77)
+    src = swapped.window_empty(4096, torch.float32)
+    dst = swapped.window_empty(4096, torch.float32)
+    src.tensor.copy_(torch.full((4096,), float(rank + 1)))
+    peer = 1 - swapped.rank
+    swapped.put_signal(src.tensor, peer, dst, 0, signal=3)
+    swapped.wait_signal([(peer, 3, 1)])
+    torch.cuda.synchronize()
+    result["put"] = float(dst.tensor[0]), float(dst.tensor[-1])
+    swapped.deregister_window(src)
+    swapped.deregister_window(dst)
     store.set(f"split-done/{rank}", "1")
     store.wait([f"split-done/{r}" for r in range(size)], LONG)
     return result
@@ -99,6 +109,8 @@ def test_split_orders_ranks_by_key_and_keeps_the_parent(
         assert r["alone"] == [0, 1]
         assert r["swapped_sum"] and r["alone_sum"] and r["parent_sum"]
         assert r["splits"] == 4
+    assert results[0]["put"] == [2.0, 2.0]
+    assert results[1]["put"] == [1.0, 1.0]
     assert results[1]["lone"] == 1
     assert results[0]["nocolor"] is None
     assert results[1]["nocolor"] == [0, 1]
