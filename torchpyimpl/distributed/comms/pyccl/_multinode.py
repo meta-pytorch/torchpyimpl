@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 import socket
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from torchpyimpl.distributed.comms.pyccl._communicator import (
     p2p_rounds,
 )
 from torchpyimpl.distributed.comms.pyccl._ops import LEVEL_ONE_OPS, ReduceOp
+from torchpyimpl.distributed.comms.pyccl._status import PycclError, Status
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
 from torchpyimpl.distributed.comms.pyccl.algorithms import net, net_p2p, net_pipeline
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import copy_unit, VEC_BYTES
@@ -103,6 +105,9 @@ def _aligned(t: torch.Tensor, unit: int, *, copy: bool = True) -> torch.Tensor:
     return staging
 
 
+logger: logging.Logger = logging.getLogger(__name__)
+
+
 class _Link(NamedTuple):
     transport: Any
     layout: net_p2p.LinkLayout
@@ -157,6 +162,7 @@ class MultiNodeCommunicator:
         self.nodes = len(topo.nodes)
         self.local_size = topo.local_size
         self._timeout_ns = int(timeout.total_seconds() * 1e9)
+        self._status = Status(self.device)
         self._lag = net_lag
         self._bounded = self._timeout_ns > 0
         self._order = StreamOrder(index)
@@ -172,7 +178,10 @@ class MultiNodeCommunicator:
                 name=f"{name}.local{topo.node}",
                 scratch_bytes=scratch_bytes,
                 timeout=timeout,
+                status=self._status,
+                rank_names=topo.nodes[topo.node],
             )
+            self.local.error_parts = self._error_parts
         self.transport: Any = None
         self.layout: net.Layout | None = None
         if self.nodes > 1:
@@ -186,7 +195,11 @@ class MultiNodeCommunicator:
                 self.nodes,
                 index,
                 self.layout.nbytes,
+                status=self._status,
             )
+            self.transport.peer_names = [
+                topo.nodes[m][topo.local_rank] for m in range(self.nodes)
+            ]
             self._region = self.transport.region.tensor
         self._contiguous = all(
             ranks == tuple(range(m * self.local_size, (m + 1) * self.local_size))
@@ -212,11 +225,43 @@ class MultiNodeCommunicator:
             f"local_size={self.local_size}, device={self.device})"
         )
 
+    def abort(self) -> None:
+        self._status.abort()
+        try:
+            self._store.set(f"{self.name}/closed/{self.rank}", "1")
+        except Exception:
+            logger.warning(
+                "pyccl %s: rank %d could not tell the peers about the abort",
+                self.name,
+                self.rank,
+                exc_info=True,
+            )
+
+    def error(self) -> PycclError | None:
+        if not self._status.stopped:
+            return None
+        return self._status.error(
+            self.name, self.rank, self._timeout_ns / 1e9, self._error_parts()
+        )
+
+    def _error_parts(self) -> list[Any]:
+        parts: list[Any] = [link.transport for link in list(self._links.values())]
+        if self.transport is not None:
+            parts.append(self.transport)
+        if self.local is not None:
+            parts.append(self.local)
+        return parts
+
+    def check(self) -> None:
+        error = self.error()
+        if error is not None:
+            raise error
+
     def close(self) -> None:
         transports = [link.transport for link in self._links.values()]
         if self.transport is not None:
             transports.append(self.transport)
-        if transports:
+        if transports and not self._status.stopped:
             flush = self._kernel(net.flush_kernel, self._bounded)
             with torch.cuda.device(self._index):
                 stream = torch.cuda.current_stream().cuda_stream
@@ -224,14 +269,18 @@ class MultiNodeCommunicator:
                     flush(
                         t.table_ptr,
                         t.state_ptr,
-                        t.err_ptr,
+                        t.status_ptr,
                         t.rows,
                         self._timeout_ns,
                         stream,
                     )
                 torch.cuda.synchronize()
         self._store.set(f"{self.name}/closed/{self.rank}", "1")
-        self._store.wait([f"{self.name}/closed/{r}" for r in range(self.world_size)])
+        if not self._status.stopped:
+            self._store.wait(
+                [f"{self.name}/closed/{r}" for r in range(self.world_size)]
+            )
+        torch.cuda.synchronize(self._index)
         for t in transports:
             t.close()
         self._links = {}
@@ -385,9 +434,12 @@ class MultiNodeCommunicator:
         sends: Sequence[tuple[torch.Tensor, int]],
         recvs: Sequence[tuple[torch.Tensor, int]],
     ) -> None:
+        if not sends and not recvs:
+            return
         if self.nodes == 1:
             self._local().batch_p2p(sends, recvs)
             return
+        self.check()
         for tensor, peer in (*sends, *recvs):
             self._check("batch_p2p", tensor)
             if not 0 <= peer < self.world_size or peer == self.rank:
@@ -411,6 +463,7 @@ class MultiNodeCommunicator:
                 self._net_p2p(*remote)
 
     def barrier(self) -> None:
+        self.check()
         if self.nodes == 1:
             self._local().barrier()
             return
@@ -422,7 +475,7 @@ class MultiNodeCommunicator:
             kernel(
                 t.table_ptr,
                 t.state_ptr,
-                t.err_ptr,
+                t.status_ptr,
                 t.rows,
                 self._timeout_ns,
                 self._stream(),
@@ -586,7 +639,7 @@ class MultiNodeCommunicator:
         kernel(
             t.table_ptr,
             t.state_ptr,
-            t.err_ptr,
+            t.status_ptr,
             t.region.ptr,
             src.data_ptr(),
             out.data_ptr(),
@@ -635,7 +688,7 @@ class MultiNodeCommunicator:
         kernel(
             t.table_ptr,
             t.state_ptr,
-            t.err_ptr,
+            t.status_ptr,
             t.region.ptr,
             src.data_ptr(),
             out.data_ptr(),
@@ -741,7 +794,7 @@ class MultiNodeCommunicator:
         args = (
             t.table_ptr,
             t.state_ptr,
-            t.err_ptr,
+            t.status_ptr,
             t.region.ptr,
             staged.data_ptr(),
             nbytes,
@@ -782,7 +835,9 @@ class MultiNodeCommunicator:
             config=dataclasses.replace(
                 load_config(), qps_per_nic=2 * self._p2p_qps_per_nic
             ),
+            status=self._status,
         )
+        transport.peer_names = [low, high]
         lanes = transport.qps_per_peer // 2
         link = _Link(
             transport,
@@ -840,7 +895,7 @@ class MultiNodeCommunicator:
             t.table_ptr,
             t.state_ptr,
             t.counter_ptr,
-            t.err_ptr,
+            t.status_ptr,
             t.region.ptr,
             work.data_ptr(),
             (work if out is None else out).data_ptr(),
@@ -878,7 +933,7 @@ class MultiNodeCommunicator:
         kernel(
             t.table_ptr,
             t.state_ptr,
-            t.err_ptr,
+            t.status_ptr,
             t.region.ptr,
             ptr,
             ptr,
@@ -914,6 +969,7 @@ class MultiNodeCommunicator:
             )
 
     def _check(self, name: str, *tensors: torch.Tensor) -> None:
+        self.check()
         for t in tensors:
             if t.device != self.device:
                 raise ValueError(

@@ -69,6 +69,8 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 | `barrier()` | a device barrier on the current stream |
 | `send(tensor, peer)`, `recv(tensor, peer)` | one transfer |
 | `batch_p2p(sends, recvs)` | lists of `(tensor, peer)`; transfers that must occur together |
+| `abort()` | stops the waiting kernels; any thread can call it |
+| `error()`, `check()` | give or raise the `PycclError` of a failure |
 
 All calls are on the current stream and do not block the host. The tensors must
 be contiguous and on the device of the communicator. The reductions accept
@@ -257,8 +259,81 @@ collectives use the same barrier flags. This is safe because all ranks make the
 same calls in the same order. Point-to-point uses two more flag phases, `READY`
 and `DONE`, for each block and each peer.
 
-Each spin has a deadline (`timeout`). After the deadline the kernel stops with a
-trap, and CUDA reports an error on the next synchronization.
+Each spin has a deadline (`timeout`). The section "Failures and abort" tells
+what occurs after the deadline.
+
+## Failures and abort
+
+Each communicator has a status record of eight words in pinned host memory,
+and a control block of four words in device memory. The control block holds
+the address of the record, a `DEAD` word and a lock word. The kernels get the
+address of the control block: the local kernels at `flag_table[world_size]`,
+the network kernels as an argument.
+
+A spin reads the `ABORT` word, the `DEAD` word and the clock after each 16
+failed polls. Thus a call that does not wait reads no host memory. A spin
+stops when `ABORT` or `DEAD` is not zero, or when the deadline of the kernel
+is past. Then it sets `DEAD`. A kernel does not trap, so the CUDA context
+stays usable after a failure.
+
+When a spin passes its deadline, the kernel writes a record and sets `ABORT`:
+
+| Word | Contents |
+|---|---|
+| `CODE` | `FLAG_TIMEOUT`, `CQ_TIMEOUT`, `CQE_ERROR` or `LL_TIMEOUT` |
+| `WHERE` | the address of the flag, the completion queue or the LL word |
+| `A`, `B` | network only: the CQE opcode and syndrome, or the queue index and the last CQE word |
+
+A spin writes the record only if `ABORT` is still zero, so usually the first
+failure writes it. A flag spin writes only `WHERE` and `CODE`: the owner of
+the flag tells if it was a signal or a wait. A network spin also writes `A`
+and `B`, and the lock word lets only the first network failure write them.
+
+After a spin stops, the rank sends nothing more to its peers:
+
+- After a barrier, the block uses `bar.red.or` to find if a spin of the block
+  stopped. If one did, all threads of the block execute `exit`.
+- Each local kernel first reads `DEAD`. If it is not zero, the kernel exits
+  before it writes to a peer.
+- A network kernel does not post a write when `DEAD` is not zero.
+
+Without these rules, the later kernels of an aborted rank would skip their
+waits but still write and signal. Then a peer that is late, but healthy,
+could complete its call with wrong data and no error. With the rules, a
+healthy peer gets correct data or an error. Tests check both cases: a peer
+that arrives after the abort, and a peer that is slow between two barriers.
+
+The slow path of a flag spin loads the control block address from the flag
+table and writes no lock. A first version with the lock made the two-shot
+kernel use 38 registers in place of 32. Then only 3 blocks of 512 threads
+fit on an SM, and a 256 MiB all-reduce took 8% more time.
+
+The host decodes the record into a `PycclError`. The error tells the rank,
+the peer and the cause. For example: `rank 0: waited 2 s for a signal from
+rank 1 (flag phase 0, block 3). Rank 1 did not arrive`. A network error tells
+the queue row and the CQE syndrome, for example `transport retry count
+exceeded`.
+
+- `comm.error()` gives the `PycclError`, or `None`.
+- Each call starts with `comm.check()`, which raises the `PycclError`.
+- `comm.abort()` sets `ABORT` from any thread, and the waiting kernels stop.
+  It frees nothing, so it is safe while another thread starts calls. A
+  `MultiNodeCommunicator` also tells the peers that it sends no more data.
+- `comm.close()` frees the resources. After a failure, it does not wait for
+  the peers.
+
+A `MultiNodeCommunicator` has one status record for the local communicator,
+the rail transport and the point-to-point links. Thus one failure or one
+`abort()` stops all its kernels. After a failure, make a new communicator with
+a new name. The tests make a new communicator in the same process and get
+correct results from it.
+
+A call that the host enqueued before the failure also stops, and its output
+is not correct. A CUDA graph replay after a failure stops at once. Use
+`comm.error()` after a replay if you must know the result is correct.
+
+The LL wait compares the low 32 bits of the call number. Before, it compared
+a sign-extended value, and after 2^31 LL calls the wait could never end.
 
 ## Performance
 
@@ -576,6 +651,14 @@ Each process group gets its own `MultiNodeCommunicator`. On one node, it is a
   from the device, so it cannot occur in a CUDA graph capture.
 - An op with `async_op=True` runs on an internal stream that waits for the
   current stream. `Work.wait()` makes the current stream wait for the op.
+- A watchdog thread reads the status record each 100 ms. After a kernel
+  failure, it logs the `PycclError` and stops the process with `os.abort()`.
+  This is the same as the default of `ProcessGroupNCCL`. Set
+  `PYCCL_ASYNC_ERROR_HANDLING=0` to keep the process. Then the next call
+  raises the `PycclError`.
+- `abort()` (for example from `_abort_process_group`) stops the watchdog and
+  the waiting kernels. It does not free the resources, because another
+  process group can still use the GPU. `shutdown()` frees them.
 - The backend has the method names of the torch 2.17 nightly
   (`all_gather_single`, `reduce_scatter_single`, `all_to_all_single`) and also
   the older names.
@@ -598,6 +681,6 @@ different from NCCL, and the parameters differ by at most 5e-7.
   `all_to_all` on many nodes needs a smaller `p2p_chunk_bytes`.
 - A two-shot with warp specialization, so that the push, the reduce and the copy
   overlap.
-- Backend: options (`pg_options`), `split_group`, a receive from any source,
-  and an abort of a communicator. A kernel that passes its deadline stops with
-  a trap, and the process must restart.
+- Backend: options (`pg_options`), `split_group` and a receive from any source.
+- A host-side timeout for the setup of a point-to-point link. The setup uses
+  the store, and waits until the store timeout if the peer is not there.

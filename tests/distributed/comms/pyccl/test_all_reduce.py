@@ -244,26 +244,3 @@ def test_single_rank_and_invalid_inputs(tmp_path: pathlib.Path) -> None:
         "dtype": "TypeError",
         "layout": "ValueError",
     }
-
-
-def _timeout_worker(rank: int, size: int, store: dist.Store) -> str:
-    comm = _comm(rank, size, store, timeout=timedelta(seconds=2))
-    group_done = dist.PrefixStore("timeout-test", store)
-    if rank != 0:
-        group_done.wait(["rank0-done"], timedelta(seconds=60))
-        return ""
-    x = torch.ones(1024, device="cuda:0")
-    error = ""
-    try:
-        comm.all_reduce(x)
-        torch.cuda.synchronize()
-    except RuntimeError as e:
-        error = str(e)
-    group_done.set("rank0-done", "1")
-    return error
-
-
-@pytest.mark.multi_gpu
-def test_a_missing_peer_gives_a_timeout_error(tmp_path: pathlib.Path) -> None:
-    per_rank = _world.run(_timeout_worker, 2, tmp_path)
-    assert "CUDA" in per_rank[0], per_rank[0]

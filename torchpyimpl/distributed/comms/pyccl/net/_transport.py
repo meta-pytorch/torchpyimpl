@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 import torch
 
+from torchpyimpl.distributed.comms.pyccl._status import Finding, Record, Status
+from torchpyimpl.distributed.comms.pyccl.device import status as S
 from torchpyimpl.distributed.comms.pyccl.net import _fields as F
 from torchpyimpl.distributed.comms.pyccl.net._memory import DeviceBuffer
 from torchpyimpl.distributed.comms.pyccl.net._nic import (
@@ -32,6 +34,20 @@ from torchpyimpl.distributed.comms.pyccl.net._queues import map_queues
 QUEUE_DEPTH: int = 256
 MAX_QPS_PER_NIC: int = 8
 MAX_ROWS: int = 32
+SYNDROMES: dict[int, str] = {
+    0x01: "local length error",
+    0x02: "local QP operation error",
+    0x04: "local protection error",
+    0x05: "work request flushed",
+    0x10: "bad response",
+    0x11: "local access error",
+    0x12: "remote invalid request",
+    0x13: "remote access error",
+    0x14: "remote operation error",
+    0x15: "transport retry count exceeded",
+    0x16: "RNR retry count exceeded",
+    0x22: "aborted",
+}
 
 
 def _ibverbs() -> Any:
@@ -73,6 +89,7 @@ class Transport:
         region_bytes: int,
         *,
         config: NetConfig | None = None,
+        status: Status | None = None,
     ) -> None:
         if nodes < 2:
             raise ValueError(
@@ -85,6 +102,9 @@ class Transport:
         self.nodes = nodes
         self.device = device
         self.config = config
+        self.status = status or Status(torch.device("cuda", device))
+        self.status_ptr = self.status.ptr
+        self.peer_names = list(range(nodes))
         self.access = int(
             ib.AccessFlags.LOCAL_WRITE
             | ib.AccessFlags.REMOTE_WRITE
@@ -184,29 +204,55 @@ class Transport:
                 table[row, name] = value
             state[row, F.RQ_PI] = receives[row]
         dev = torch.device("cuda", self.device)
+        self._rows_cpu = table
         self.table = table.to(dev)
         self.state = state.to(dev)
         self.counter = torch.zeros(8, dtype=torch.int64, device=dev)
-        self.err = torch.zeros(F.ERR_WORDS, dtype=torch.int64, pin_memory=True)
         torch.cuda.synchronize(self.device)
         self.table_ptr = int(self.table.data_ptr())
         self.state_ptr = int(self.state.data_ptr())
         self.counter_ptr = int(self.counter.data_ptr())
-        self.err_ptr = int(self.err.data_ptr())
         store.set(f"{prefix}/ready/{self.me}", "1")
         store.wait([f"{prefix}/ready/{n}" for n in range(self.nodes)])
 
-    def error(self) -> dict[str, int] | None:
-        words = self.err.tolist()
-        if not words[F.ERR_CODE]:
+    def describe(self, record: Record, timeout: str) -> Finding | None:
+        if record.code == S.LL_TIMEOUT:
+            if not 0 <= record.where - self.region.ptr < self.region.nbytes:
+                return None
+            peer = self.peer_names[record.a]
+            return Finding(
+                f"waited {timeout} for small-message data from rank {peer} "
+                f"over the network",
+                peer,
+            )
+        if record.code not in (S.CQ_TIMEOUT, S.CQE_ERROR):
             return None
-        return {
-            "code": words[F.ERR_CODE],
-            "row": words[F.ERR_ROW],
-            "node": self.node_of(words[F.ERR_ROW]),
-            "a": words[F.ERR_A],
-            "b": words[F.ERR_B],
-        }
+        for row in range(self.rows):
+            fields = self._rows_cpu[row]
+            if record.where == int(fields[F.CQ]):
+                queue = "send"
+            elif record.where == int(fields[F.RCQ]):
+                queue = "receive"
+            else:
+                continue
+            peer = self.peer_names[self.node_of(row)]
+            where = f"network {queue} queue row {row}"
+            if record.code == S.CQE_ERROR:
+                syndrome = (record.b >> 56) & 0xFF
+                vendor = (record.b >> 48) & 0xFF
+                name = SYNDROMES.get(syndrome, "unknown error")
+                return Finding(
+                    f"the {where} to rank {peer} reported {name} (opcode "
+                    f"{record.a}, syndrome 0x{syndrome:02x}, vendor syndrome "
+                    f"0x{vendor:02x})",
+                    peer,
+                )
+            if queue == "send":
+                text = f"waited {timeout} for the network to complete a send to rank {peer}"
+            else:
+                text = f"waited {timeout} for network data from rank {peer}"
+            return Finding(f"{text} ({where}). Rank {peer} did not respond", peer)
+        return None
 
     def close(self) -> None:
         torch.cuda.synchronize(self.device)

@@ -33,9 +33,3 @@ FIELDS: int = 24
 
 PI, SQ_DONE, CQ_PI, CQ_CI, RQ_PI, RCQ_CI, SENT = range(7)
 STATE: int = 8
-
-ERR_CODE, ERR_ROW, ERR_A, ERR_B = range(4)
-ERR_WORDS: int = 8
-ERR_CQ_TIMEOUT: int = 1
-ERR_CQE: int = 2
-ERR_LL_TIMEOUT: int = 3

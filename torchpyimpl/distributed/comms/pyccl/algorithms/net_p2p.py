@@ -33,6 +33,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms.net import (
     _copy_units,
     _post,
     _receive,
+    BLOCKS_PER_SM,
     SKIP,
 )
 from torchpyimpl.distributed.comms.pyccl.device import mlx5 as M
@@ -82,7 +83,7 @@ def link_layout(chunk_bytes: int, lanes: int, slots: int = SLOTS) -> LinkLayout:
 def _send_lane(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     nbytes: Int64,
@@ -115,7 +116,7 @@ def _send_lane(
             if tidx == 0:
                 credited = M.load_i64(state, s + F.RCQ_CI)
                 while sent + w - credited >= Int64(slots):
-                    _receive(table, state, row, deadline, err, bounded)
+                    _receive(table, state, row, deadline, status, bounded)
                     credited = credited + Int64(1)
             cute.arch.sync_threads()
             _copy_units(
@@ -133,7 +134,7 @@ def _send_lane(
                     True,
                     2 * slots,
                     deadline,
-                    err,
+                    status,
                     bounded,
                 )
     if tidx == 0:
@@ -146,7 +147,7 @@ def _send_lane(
 def _recv_lane(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     dst: Int64,
     nbytes: Int64,
@@ -177,7 +178,7 @@ def _recv_lane(
         if length > Int64(0):
             p = (received + w) % Int64(slots)
             if tidx == 0:
-                _receive(table, state, row, deadline, err, bounded)
+                _receive(table, state, row, deadline, status, bounded)
             cute.arch.sync_threads()
             _copy_units(
                 dst + base + off,
@@ -198,7 +199,7 @@ def _recv_lane(
                     True,
                     2 * slots,
                     deadline,
-                    err,
+                    status,
                     bounded,
                 )
 
@@ -350,6 +351,7 @@ def _launch(
         block=[THREADS, 1, 1],
         smem=0,
         stream=stream,
+        min_blocks_per_mp=BLOCKS_PER_SM,
     )
 
 

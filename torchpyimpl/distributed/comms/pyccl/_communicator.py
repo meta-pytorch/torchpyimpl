@@ -20,6 +20,13 @@ import torch.distributed as dist
 from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.comms.pyccl import _ops
 from torchpyimpl.distributed.comms.pyccl._ops import ReduceOp
+from torchpyimpl.distributed.comms.pyccl._status import (
+    Finding,
+    Part,
+    PycclError,
+    Record,
+    Status,
+)
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
 from torchpyimpl.distributed.comms.pyccl.algorithms import (
     exchange,
@@ -34,7 +41,8 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     VEC_BYTES,
 )
 from torchpyimpl.distributed.comms.pyccl.algorithms.exchange import Pattern
-from torchpyimpl.distributed.comms.pyccl.device.sync import flag_slots
+from torchpyimpl.distributed.comms.pyccl.device import status as S
+from torchpyimpl.distributed.comms.pyccl.device.sync import FLAG_BLOCKS, flag_slots
 
 
 DEFAULT_SCRATCH_BYTES: int = 256 << 20
@@ -112,6 +120,8 @@ class Communicator:
         name: str = "pyccl",
         scratch_bytes: int = DEFAULT_SCRATCH_BYTES,
         timeout: timedelta = DEFAULT_TIMEOUT,
+        status: Status | None = None,
+        rank_names: Sequence[int] | None = None,
     ) -> None:
         index = _device_index(device)
         _slot_bytes(scratch_bytes, world_size)
@@ -130,7 +140,11 @@ class Communicator:
         self._buffer = buffer
         self._handle = handle
         bases = [p + handle.offset for p in handle.buffer_ptrs]
-        self._setup(name, rank, world_size, index, bases, scratch_bytes, timeout)
+        self._setup(
+            name, rank, world_size, index, bases, scratch_bytes, timeout, status
+        )
+        if rank_names is not None:
+            self._rank_names = list(rank_names)
         group.barrier()
 
     @classmethod
@@ -147,7 +161,9 @@ class Communicator:
         self._buffer = buffers
         bases = [int(b.data_ptr()) for b in buffers]
         index = _device_index(buffers.device)
-        self._setup("virtual", rank, world_size, index, bases, scratch_bytes, timeout)
+        self._setup(
+            "virtual", rank, world_size, index, bases, scratch_bytes, timeout, None
+        )
         return self
 
     def _setup(
@@ -159,6 +175,7 @@ class Communicator:
         bases: list[int],
         scratch_bytes: int,
         timeout: timedelta,
+        status: Status | None,
     ) -> None:
         if any(b % _ALIGN for b in bases):
             raise RuntimeError(f"Communicator: unaligned buffer bases {bases}")
@@ -176,10 +193,14 @@ class Communicator:
         self._two_shot_blocks: int | None = None
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self._order = StreamOrder(index)
+        self._bases = list(bases)
+        self._rank_names = list(range(world_size))
+        self._status = status or Status(self.device)
+        self.error_parts: Callable[[], Sequence[Part]] = lambda: [self]
         flag_bytes = flag_area_bytes(world_size)
         with torch.cuda.device(index):
             self._flag_table = torch.tensor(
-                bases, dtype=torch.int64, device=self.device
+                [*bases, self._status.ptr], dtype=torch.int64, device=self.device
             )
             self._scratch_table = torch.tensor(
                 [b + flag_bytes for b in bases], dtype=torch.int64, device=self.device
@@ -311,7 +332,50 @@ class Communicator:
         if rounds:
             self._run(self._batch_p2p, rounds)
 
+    def abort(self) -> None:
+        self._status.abort()
+
+    def error(self) -> PycclError | None:
+        return self._status.error(
+            self.name,
+            self._rank_names[self.rank],
+            self.timeout_ms / 1000,
+            list(self.error_parts()),
+        )
+
+    def check(self) -> None:
+        error = self.error()
+        if error is not None:
+            raise error
+
+    def describe(self, record: Record, timeout: str) -> Finding | None:
+        if record.code != S.FLAG_TIMEOUT:
+            return None
+        w = self.world_size
+        for owner, base in enumerate(self._bases):
+            index, rest = divmod(record.where - base, 4)
+            if rest or not 0 <= index < flag_slots(w):
+                continue
+            phase, src = divmod(index, w)
+            phase, block = divmod(phase, FLAG_BLOCKS)
+            where = f"flag phase {phase}, block {block}"
+            if owner == self.rank:
+                peer = self._rank_names[src]
+                return Finding(
+                    f"waited {timeout} for a signal from rank {peer} ({where}). "
+                    f"Rank {peer} did not arrive",
+                    peer,
+                )
+            peer = self._rank_names[owner]
+            return Finding(
+                f"could not signal rank {peer} in {timeout} ({where}). "
+                f"Rank {peer} did not take the previous signal",
+                peer,
+            )
+        return None
+
     def _run(self, fn: Callable[..., None], *args: Any) -> None:
+        self.check()
         if torch.cuda.current_device() == self._index:
             fn(*args)
         else:

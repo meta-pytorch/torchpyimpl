@@ -29,6 +29,8 @@ NUMERICS = f"{PKG}/testing/numerics.py"
 NET = f"{ALGO}/net.py"
 NET_P2P = f"{ALGO}/net_p2p.py"
 NET_PIPE = f"{ALGO}/net_pipeline.py"
+MLX5 = f"{PKG}/device/mlx5.py"
+STATUS = f"{PKG}/device/status.py"
 BARRIER_0 = (
     "        block_barrier(flag_table, rank, 0, deadline, world_size, bounded)\n"
 )
@@ -36,6 +38,7 @@ BARRIER_1 = (
     "        block_barrier(flag_table, rank, 1, deadline, world_size, bounded)\n"
 )
 DELAYS = "injected_delays"
+FAILURES = "virtual_rank_reports or stops_a_waiting_virtual"
 VIRTUAL = "virtual_ranks_match"
 NET_RS = "net_reduce_scatter or net_mixed"
 
@@ -167,9 +170,59 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "barrier: wait does not wait",
         SYNC,
-        '    _spin_cas(flag, 1, 0, "acquire", deadline, bounded)',
-        "    pass",
+        '    return _spin_cas(addr, 1, 0, "acquire", deadline, flag_table, world_size, bounded)',
+        "    return Int32(0)",
         DELAYS,
+    ),
+    Mutant(
+        "status: ignore the abort word",
+        STATUS,
+        "    stop = stopped(control)\n",
+        "    stop = cutlass.Boolean(False)\n",
+        FAILURES,
+    ),
+    Mutant(
+        "status: no record of the failure",
+        STATUS,
+        "    _store(record, CODE, Int64(code))\n",
+        "    _store(record, WHERE, Int64(code))\n",
+        FAILURES,
+    ),
+    Mutant(
+        "communicator: no status check before a call",
+        COMM,
+        "    def _run(self, fn: Callable[..., None], *args: Any) -> None:\n"
+        "        self.check()\n",
+        "    def _run(self, fn: Callable[..., None], *args: Any) -> None:\n",
+        FAILURES,
+    ),
+    Mutant(
+        "net poll: do not stop",
+        MLX5,
+        "            tail = Int64(S.STOPPED)\n            op_own = owner\n",
+        "            tail = tail\n",
+        "abort_stops_a_waiting_network",
+    ),
+    Mutant(
+        "kernel start: ignore the dead word",
+        SYNC,
+        "    _leave_if(Int32(S.dead(control) != Int64(0)))\n",
+        "    _leave_if(Int32(0))\n",
+        "healthy_peer_never and True",
+    ),
+    Mutant(
+        "barrier: go on after a stopped spin",
+        SYNC,
+        "                bounded,\n            )\n    _leave_if(stop)\n\n\n@cute.jit\ndef block_notify(",
+        "                bounded,\n            )\n    _leave_if(Int32(0))\n\n\n@cute.jit\ndef block_notify(",
+        "healthy_peer_never and False",
+    ),
+    Mutant(
+        "net post: post after a stop",
+        NET,
+        "        if dead == Int64(0):\n            M.ring(",
+        "        if True:\n            M.ring(",
+        "healthy_network_peer_never",
     ),
     Mutant(
         "communicator: drop the all-reduce tail",
@@ -204,7 +257,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "net reduce-scatter: reduce before the data arrives",
         NET_PIPE,
-        "                    _receive_all(\n                        table, state, err, k, "
+        "                    _receive_all(\n                        table, state, status, k, "
         "deadline, nodes, per_peer, bounded\n                    )\n"
         "                    bases = []",
         "                    bases = []",
@@ -230,7 +283,7 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "net all-gather: copy before the data arrives",
         NET_PIPE,
-        "                    _receive_all(\n                        table, state, err, k, "
+        "                    _receive_all(\n                        table, state, status, k, "
         "deadline, nodes, per_peer, bounded\n                    )\n"
         "                    for q in cutlass.range_constexpr(nodes - 1):\n"
         "                        n = _peer_node(q, me)\n                        if (root",
@@ -250,8 +303,10 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "net LL: read the words without the call number check",
         NET,
-        "                    while (v >> Int64(32)) != flag:",
-        "                    while (v >> Int64(32)) != (v >> Int64(32)):",
+        "                    while ((v >> Int64(32)) & Int64(0xFFFFFFFF)) != flag:",
+        "                    while ((v >> Int64(32)) & Int64(0xFFFFFFFF)) != (\n"
+        "                        (v >> Int64(32)) & Int64(0xFFFFFFFF)\n"
+        "                    ):",
         "net_all_reduce",
     ),
     Mutant(

@@ -161,7 +161,7 @@ def _barriers(rank: int, size: int, store: dist.Store) -> bool:
     for _ in range(20):
         comm.barrier()
     torch.cuda.synchronize()
-    ok = comm.transport.error() is None
+    ok = comm.error() is None
     comm.close()
     return ok
 

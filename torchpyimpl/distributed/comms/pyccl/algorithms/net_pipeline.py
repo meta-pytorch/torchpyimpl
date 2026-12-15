@@ -37,6 +37,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms.net import (
     _peer_node,
     _post,
     _receive,
+    BLOCKS_PER_SM,
     SKIP,
     slots,
     UNROLL,
@@ -47,7 +48,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms.net import (
 def _receive_all(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     k: Int64,
     deadline: Int64,
     nodes: cutlass.Constexpr[int],
@@ -57,7 +58,7 @@ def _receive_all(
     tidx, _, _ = cute.arch.thread_idx()
     if tidx == 0:
         for q in cutlass.range_constexpr(nodes - 1):
-            _receive(table, state, Int64(q * per_peer) + k, deadline, err, bounded)
+            _receive(table, state, Int64(q * per_peer) + k, deadline, status, bounded)
     cute.arch.sync_threads()
 
 
@@ -65,7 +66,7 @@ def _receive_all(
 def _credit_all(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     k: Int64,
     deadline: Int64,
     keep: cutlass.Constexpr[int],
@@ -86,7 +87,7 @@ def _credit_all(
                 True,
                 keep,
                 deadline,
-                err,
+                status,
                 bounded,
             )
 
@@ -95,7 +96,7 @@ def _credit_all(
 def _pyccl_net_reduce_scatter_kernel(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     out: Int64,
@@ -159,7 +160,7 @@ def _pyccl_net_reduce_scatter_kernel(
                             True,
                             keep,
                             deadline,
-                            err,
+                            status,
                             bounded,
                         )
             j = i - Int64(lag)
@@ -168,7 +169,7 @@ def _pyccl_net_reduce_scatter_kernel(
                     p = j % Int64(count)
                     length = _clamp(_clamp(shard - j * split, split) - off, sub)
                     _receive_all(
-                        table, state, err, k, deadline, nodes, per_peer, bounded
+                        table, state, status, k, deadline, nodes, per_peer, bounded
                     )
                     bases = []
                     for n in cutlass.range_constexpr(nodes):
@@ -204,13 +205,21 @@ def _pyccl_net_reduce_scatter_kernel(
                         vec_tensor(dst, u, out_dtype, vec).store(res)
                     cute.arch.sync_threads()
                     _credit_all(
-                        table, state, err, k, deadline, keep, nodes, per_peer, bounded
+                        table,
+                        state,
+                        status,
+                        k,
+                        deadline,
+                        keep,
+                        nodes,
+                        per_peer,
+                        bounded,
                     )
             g = i - Int64(2 * lag)
             if g >= Int64(0):
                 if g < windows:
                     _receive_all(
-                        table, state, err, k, deadline, nodes, per_peer, bounded
+                        table, state, status, k, deadline, nodes, per_peer, bounded
                     )
 
 
@@ -218,7 +227,7 @@ def _pyccl_net_reduce_scatter_kernel(
 def _pyccl_net_all_gather_kernel(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     out: Int64,
@@ -282,7 +291,7 @@ def _pyccl_net_all_gather_kernel(
                             True,
                             keep,
                             deadline,
-                            err,
+                            status,
                             bounded,
                         )
             j = i - Int64(lag)
@@ -291,7 +300,7 @@ def _pyccl_net_all_gather_kernel(
                     p = j % Int64(count)
                     length = _clamp(_clamp(shard - j * split, split) - off, sub)
                     _receive_all(
-                        table, state, err, k, deadline, nodes, per_peer, bounded
+                        table, state, status, k, deadline, nodes, per_peer, bounded
                     )
                     for q in cutlass.range_constexpr(nodes - 1):
                         n = _peer_node(q, me)
@@ -305,13 +314,21 @@ def _pyccl_net_all_gather_kernel(
                             )
                     cute.arch.sync_threads()
                     _credit_all(
-                        table, state, err, k, deadline, keep, nodes, per_peer, bounded
+                        table,
+                        state,
+                        status,
+                        k,
+                        deadline,
+                        keep,
+                        nodes,
+                        per_peer,
+                        bounded,
                     )
             g = i - Int64(2 * lag)
             if g >= Int64(0):
                 if g < windows:
                     _receive_all(
-                        table, state, err, k, deadline, nodes, per_peer, bounded
+                        table, state, status, k, deadline, nodes, per_peer, bounded
                     )
 
 
@@ -319,7 +336,7 @@ def _pyccl_net_all_gather_kernel(
 def _launch_reduce_scatter(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     out: Int64,
@@ -346,7 +363,7 @@ def _launch_reduce_scatter(
     _pyccl_net_reduce_scatter_kernel(
         table,
         state,
-        err,
+        status,
         region,
         src,
         out,
@@ -368,14 +385,20 @@ def _launch_reduce_scatter(
         out_dtype,
         lag,
         bounded,
-    ).launch(grid=[per_peer, 1, 1], block=[THREADS, 1, 1], smem=0, stream=stream)
+    ).launch(
+        grid=[per_peer, 1, 1],
+        block=[THREADS, 1, 1],
+        smem=0,
+        stream=stream,
+        min_blocks_per_mp=BLOCKS_PER_SM,
+    )
 
 
 @cute.jit
 def _launch_all_gather(
     table: Int64,
     state: Int64,
-    err: Int64,
+    status: Int64,
     region: Int64,
     src: Int64,
     out: Int64,
@@ -400,7 +423,7 @@ def _launch_all_gather(
     _pyccl_net_all_gather_kernel(
         table,
         state,
-        err,
+        status,
         region,
         src,
         out,
@@ -420,7 +443,13 @@ def _launch_all_gather(
         vec,
         lag,
         bounded,
-    ).launch(grid=[per_peer, 1, 1], block=[THREADS, 1, 1], smem=0, stream=stream)
+    ).launch(
+        grid=[per_peer, 1, 1],
+        block=[THREADS, 1, 1],
+        smem=0,
+        stream=stream,
+        min_blocks_per_mp=BLOCKS_PER_SM,
+    )
 
 
 @cache
