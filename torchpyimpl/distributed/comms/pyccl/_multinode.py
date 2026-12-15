@@ -39,6 +39,10 @@ DEFAULT_LL_BYTES: int = 256 << 10
 DEFAULT_NET_LAG: int = 4
 DEFAULT_P2P_CHUNK_BYTES: int = 4 << 20
 DEFAULT_P2P_QPS_PER_NIC: int = 8
+BLOCK_BYTES: int = 32 << 20
+LL_EXCHANGE_BYTES: int = 64 << 10
+PART_BYTES: int = 32 << 20
+MAX_PARTS: int = 4
 
 
 @dataclass(frozen=True)
@@ -156,6 +160,7 @@ class MultiNodeCommunicator:
         self._lag = net_lag
         self._bounded = self._timeout_ns > 0
         self._order = StreamOrder(index)
+        self._net_stream = torch.cuda.Stream(device=self.device)
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self.local: Communicator | None = None
         if self.local_size > 1 or self.nodes == 1:
@@ -183,6 +188,10 @@ class MultiNodeCommunicator:
                 self.layout.nbytes,
             )
             self._region = self.transport.region.tensor
+        self._contiguous = all(
+            ranks == tuple(range(m * self.local_size, (m + 1) * self.local_size))
+            for m, ranks in enumerate(topo.nodes)
+        )
         self._place = {
             r: (m, ranks.index(r)) for m, ranks in enumerate(topo.nodes) for r in ranks
         }
@@ -433,15 +442,58 @@ class MultiNodeCommunicator:
             work = torch.empty(padded, dtype=tensor.dtype, device=self.device)
             work[: tensor.numel()].copy_(tensor.view(-1))
             work[tensor.numel() :].zero_()
-        shard = torch.empty(
-            padded // local_size, dtype=tensor.dtype, device=self.device
-        )
+        flat = work.view(-1)
         level_one = LEVEL_ONE_OPS.get(op, op)
-        self.local.reduce_scatter(shard, work.view(-1), level_one)
-        self._net_all_reduce(shard, op, scale)
-        self.local.all_gather(work.view(-1), shard)
+        parts = max(1, min(MAX_PARTS, _nbytes(flat) // PART_BYTES))
+        per = -(-padded // parts // align) * align
+        bounds = [(s, min(per, padded - s)) for s in range(0, padded, per)]
+        if len(bounds) == 1:
+            shard = torch.empty(
+                padded // local_size, dtype=tensor.dtype, device=self.device
+            )
+            self.local.reduce_scatter(shard, flat, level_one)
+            self._net_all_reduce(shard, op, scale)
+            self.local.all_gather(flat, shard)
+        else:
+            self._overlapped_all_reduce(flat, bounds, op, scale, level_one)
         if work is not tensor:
             tensor.view(-1).copy_(work[: tensor.numel()])
+
+    def _overlapped_all_reduce(
+        self,
+        flat: torch.Tensor,
+        bounds: list[tuple[int, int]],
+        op: ReduceOp,
+        scale: float,
+        level_one: ReduceOp,
+    ) -> None:
+        local = self._local()
+        main = torch.cuda.current_stream(self._index)
+        side = self._net_stream
+        shards = [
+            torch.empty(n // self.local_size, dtype=flat.dtype, device=self.device)
+            for _, n in bounds
+        ]
+        reduced: list[torch.cuda.Event] = []
+
+        def start(c: int) -> None:
+            s, n = bounds[c]
+            local.reduce_scatter(shards[c], flat[s : s + n], level_one)
+            ready = torch.cuda.Event()
+            ready.record(main)
+            side.wait_event(ready)
+            with torch.cuda.stream(side):
+                self._net_all_reduce(shards[c], op, scale)
+            done = torch.cuda.Event()
+            done.record(side)
+            reduced.append(done)
+
+        start(0)
+        for c, (s, n) in enumerate(bounds):
+            if c + 1 < len(bounds):
+                start(c + 1)
+            main.wait_event(reduced[c])
+            local.all_gather(flat[s : s + n], shards[c])
 
     def _all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
         if self.local is None:
@@ -450,6 +502,11 @@ class MultiNodeCommunicator:
         n = input.numel()
         rail = torch.empty(self.nodes * n, dtype=input.dtype, device=self.device)
         self._net_all_gather(rail.view(torch.uint8), input.view(torch.uint8))
+        if self._contiguous and _nbytes(output) >= BLOCK_BYTES:
+            blocks = output.view(self.nodes, self.local_size * n)
+            for m in range(self.nodes):
+                self.local.all_gather(blocks[m], rail[m * n : (m + 1) * n])
+            return
         gathered = torch.empty(
             self.local_size * self.nodes * n, dtype=input.dtype, device=self.device
         )
@@ -465,13 +522,27 @@ class MultiNodeCommunicator:
             self._net_reduce_scatter(output, input, op, scale)
             return
         n = output.numel()
-        ordered = input.view(self.world_size, n).index_select(0, self._order_index)
+        level_one = LEVEL_ONE_OPS.get(op, op)
         rail = torch.empty(self.nodes * n, dtype=output.dtype, device=self.device)
-        self.local.reduce_scatter(rail, ordered.view(-1), LEVEL_ONE_OPS.get(op, op))
+        if self._contiguous and _nbytes(input) >= BLOCK_BYTES:
+            blocks = input.view(self.nodes, self.local_size * n)
+            for m in range(self.nodes):
+                self.local.reduce_scatter(
+                    rail[m * n : (m + 1) * n], blocks[m], level_one
+                )
+        else:
+            ordered = input.view(self.world_size, n).index_select(0, self._order_index)
+            self.local.reduce_scatter(rail, ordered.view(-1), level_one)
         self._net_reduce_scatter(output, rail, op, scale)
 
     def _net_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
         shard = input.numel()
+        if self._fits_ll(self.nodes * shard) and output.data_ptr() % VEC_BYTES == 0:
+            me = self._net()[1].me
+            src = torch.zeros(self.nodes * shard, dtype=torch.uint8, device=self.device)
+            src[me * shard : (me + 1) * shard].copy_(input)
+            self._ll(src.view(torch.int32), src.numel(), ReduceOp.SUM, 1.0, output)
+            return
         unit = copy_unit(shard)
         src = _aligned(input, unit)
         out = _aligned(output, unit, copy=False)
@@ -482,6 +553,11 @@ class MultiNodeCommunicator:
     def _net_broadcast(self, tensor: torch.Tensor, root_node: int) -> None:
         raw = tensor.view(torch.uint8)
         nbytes = raw.numel()
+        if self._fits_ll(nbytes) and raw.data_ptr() % VEC_BYTES == 0:
+            root = self._net()[1].me == root_node
+            src = raw if root else torch.zeros_like(raw)
+            self._ll(src.view(torch.int32), nbytes, ReduceOp.SUM, 1.0, raw)
+            return
         unit = copy_unit(nbytes)
         work = _aligned(raw, unit)
         self._gather(work, work, nbytes, 0, root_node, unit)
@@ -534,6 +610,12 @@ class MultiNodeCommunicator:
         itemsize = input.element_size()
         widen = output.element_size() // itemsize
         shard = output.numel() * itemsize
+        if widen == 1 and self._fits_ll(self.nodes * shard):
+            src = _aligned(input, VEC_BYTES)
+            work = torch.empty_like(src)
+            self._ll(src.view(-1), self.nodes * shard, op, scale, work)
+            output.view(-1).copy_(work.view(self.nodes, -1)[t.me])
+            return
         unit = VEC_BYTES if shard % VEC_BYTES == 0 else itemsize
         src = _aligned(input, unit)
         out = _aligned(output, unit * widen, copy=False)
@@ -570,6 +652,10 @@ class MultiNodeCommunicator:
         )
         if out is not output:
             output.copy_(out)
+
+    def _fits_ll(self, nbytes: int) -> bool:
+        layout, _ = self._net()
+        return nbytes <= min(layout.ll_cap, LL_EXCHANGE_BYTES) and nbytes % 4 == 0
 
     def _windows(self, shard: int) -> tuple[int, int, int]:
         layout, t = self._net()
@@ -728,7 +814,14 @@ class MultiNodeCommunicator:
         self._order.enter(stream)
         return stream
 
-    def _ll(self, work: torch.Tensor, nbytes: int, op: ReduceOp, scale: float) -> None:
+    def _ll(
+        self,
+        work: torch.Tensor,
+        nbytes: int,
+        op: ReduceOp,
+        scale: float,
+        out: torch.Tensor | None = None,
+    ) -> None:
         layout, t = self._net()
         itemsize = work.element_size()
         vec = VEC_BYTES // itemsize if nbytes % VEC_BYTES == 0 else 1
@@ -743,15 +836,14 @@ class MultiNodeCommunicator:
             self._bounded,
         )
         stream = self._stream()
-        ptr = work.data_ptr()
         kernel(
             t.table_ptr,
             t.state_ptr,
             t.counter_ptr,
             t.err_ptr,
             t.region.ptr,
-            ptr,
-            ptr,
+            work.data_ptr(),
+            (work if out is None else out).data_ptr(),
             t.me,
             nbytes,
             layout.ll_cap,
