@@ -181,6 +181,14 @@ def main() -> int:
                 out,
                 T.contract_levels(slots, op),
             )
+            if dtype in (torch.bfloat16, torch.float16):
+                out = torch.empty(n, dtype=torch.float32, device=comm.device)
+                comm.reduce_scatter(out, inputs[rank].cuda(), op)
+                c.check(
+                    f"reduce_scatter/{dtype}->float32/{op.name}/{n}",
+                    out,
+                    T.contract_levels(slots, op, out_dtype=torch.float32),
+                )
     for dtype in DTYPES:
         for n in GATHER_SIZES:
             inputs = [make(r, n, dtype, ReduceOp.SUM) for r in range(w)]

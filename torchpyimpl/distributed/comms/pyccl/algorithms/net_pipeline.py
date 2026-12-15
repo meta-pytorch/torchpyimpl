@@ -114,6 +114,7 @@ def _pyccl_net_reduce_scatter_kernel(
     dtype: cutlass.Constexpr,
     vec: cutlass.Constexpr[int],
     op: cutlass.Constexpr[int],
+    out_dtype: cutlass.Constexpr,
     lag: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
 ) -> None:
@@ -124,6 +125,7 @@ def _pyccl_net_reduce_scatter_kernel(
         deadline = cute.arch.globaltimer() + timeout_ns
         count = slots(lag)
         keep = 2 * count
+        widen = out_dtype.width // dtype.width
         k = Int64(bidx)
         off = k * sub
         line = Int64(nodes) * slot
@@ -174,7 +176,7 @@ def _pyccl_net_reduce_scatter_kernel(
                         if Int32(n) == me:
                             b = src + Int64(me) * shard + j * split + off
                         bases.append(b)
-                    dst = out + j * split + off
+                    dst = out + (j * split + off) * Int64(widen)
                     units = Int32(length // Int64(vec * dtype.width // 8))
                     step = bdim * Int32(UNROLL)
                     full = units // step * step
@@ -191,15 +193,15 @@ def _pyccl_net_reduce_scatter_kernel(
                             for r in range(UNROLL)
                         ]
                         for r in cutlass.range_constexpr(UNROLL):
-                            vec_tensor(dst, u + Int32(r) * bdim, dtype, vec).store(
-                                finish(accs[r], scale, acc_t, dtype, op, world_size)
+                            vec_tensor(dst, u + Int32(r) * bdim, out_dtype, vec).store(
+                                finish(accs[r], scale, acc_t, out_dtype, op, world_size)
                             )
                     for u in cutlass.range(full + tidx, units, bdim):
                         acc = reduce_vectors(
                             [vec_tensor(b, u, dtype, vec) for b in bases], acc_t, op
                         )
-                        res = finish(acc, scale, acc_t, dtype, op, world_size)
-                        vec_tensor(dst, u, dtype, vec).store(res)
+                        res = finish(acc, scale, acc_t, out_dtype, op, world_size)
+                        vec_tensor(dst, u, out_dtype, vec).store(res)
                     cute.arch.sync_threads()
                     _credit_all(
                         table, state, err, k, deadline, keep, nodes, per_peer, bounded
@@ -336,6 +338,7 @@ def _launch_reduce_scatter(
     dtype: cutlass.Constexpr,
     vec: cutlass.Constexpr[int],
     op: cutlass.Constexpr[int],
+    out_dtype: cutlass.Constexpr,
     lag: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
@@ -362,6 +365,7 @@ def _launch_reduce_scatter(
         dtype,
         vec,
         op,
+        out_dtype,
         lag,
         bounded,
     ).launch(grid=[per_peer, 1, 1], block=[THREADS, 1, 1], smem=0, stream=stream)
@@ -427,6 +431,7 @@ def reduce_scatter_kernel(
     dtype: torch.dtype,
     vec: int,
     op: int,
+    out_dtype: torch.dtype,
     lag: int,
     bounded: bool,
     device: int,
@@ -447,6 +452,7 @@ def reduce_scatter_kernel(
                 CUTE_DTYPES[dtype],
                 vec,
                 op,
+                CUTE_DTYPES[out_dtype],
                 lag,
                 bounded,
                 compile_stream(),

@@ -50,3 +50,11 @@ def check(name: str, op: ReduceOp, dtype: torch.dtype, factor: float | None) -> 
             raise ValueError(f"{name}: PREMUL_SUM needs a factor")
     elif factor is not None:
         raise ValueError(f"{name}: only PREMUL_SUM uses a factor, the op is {op.name}")
+
+
+def check_output(name: str, input: torch.dtype, output: torch.dtype) -> None:
+    if output not in (input, ACC_DTYPES.get(input)):
+        raise TypeError(
+            f"{name}: the output dtype must be the input dtype {input} or its "
+            f"accumulation dtype {ACC_DTYPES.get(input)}, got {output}"
+        )

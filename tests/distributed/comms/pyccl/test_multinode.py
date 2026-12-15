@@ -333,6 +333,20 @@ def test_contract_levels(op: ReduceOp) -> None:
     )
 
 
+def test_contract_levels_keeps_fp32_partials() -> None:
+    xs = [_input(r, 513, torch.bfloat16, ReduceOp.SUM) for r in range(4)]
+    a, b, c, d = (x.float() for x in xs)
+    want = (a + b) + (c + d)
+    got = T.contract_levels([xs[:2], xs[2:]], out_dtype=torch.float32)
+    assert torch.equal(got, want)
+    assert not torch.equal(got, T.contract_levels([xs[:2], xs[2:]]).float())
+    one = torch.tensor([1.0], dtype=torch.bfloat16)
+    tiny = torch.tensor([2.0**-8], dtype=torch.bfloat16)
+    zero = torch.zeros(1, dtype=torch.bfloat16)
+    exact = T.contract_levels([[one, tiny], [tiny, zero]], out_dtype=torch.float32)
+    assert exact.item() == 1 + 2.0**-7
+
+
 GATHER_SIZES: tuple[int, ...] = (1, 7, 4096, 300_001)
 
 
@@ -401,6 +415,50 @@ def test_net_reduce_scatter_matches_contract(tmp_path: pathlib.Path) -> None:
         assert all(c["equal"] and c["guards"] for c in case), case
 
 
+WIDE_OPS: tuple[tuple[torch.dtype, ReduceOp], ...] = (
+    (torch.bfloat16, ReduceOp.SUM),
+    (torch.bfloat16, ReduceOp.AVG),
+    (torch.bfloat16, ReduceOp.MAX),
+    (torch.float16, ReduceOp.PREMUL_SUM),
+    (torch.float16, ReduceOp.SUM),
+)
+
+
+def _wide_reduce_scatter_cases(
+    rank: int, size: int, store: dist.Store
+) -> list[dict[str, Any]]:
+    comm = _comm(rank, size, store)
+    results = []
+    for dtype, op in WIDE_OPS:
+        factor = FACTOR if op is ReduceOp.PREMUL_SUM else None
+        for n in (*GATHER_SIZES, 3 << 20):
+            for offset in (0, 1):
+                inputs = [_input(r, size * n, dtype, op) for r in range(size)]
+                src = _world.guarded(inputs[rank], comm.device, offset)
+                out = _world.guarded(torch.zeros(n), comm.device, offset)
+                comm.reduce_scatter(out, src, op, factor=factor)
+                torch.cuda.synchronize()
+                parts = [x.view(size, n)[rank] for x in inputs]
+                result = _world.compare(
+                    out, T.contract(parts, op, factor, torch.float32)
+                )
+                result.update(
+                    case=f"reduce_scatter {dtype}->float32 {op.name} n={n} "
+                    f"offset={offset}",
+                    guards=_world.guards_intact(out),
+                )
+                results.append(result)
+    comm.close()
+    return results
+
+
+@needs_net
+def test_net_reduce_scatter_to_float32(tmp_path: pathlib.Path) -> None:
+    ranks = _world.run(_wide_reduce_scatter_cases, 2, tmp_path)
+    for case in zip(*ranks):
+        assert all(c["equal"] and c["guards"] for c in case), case
+
+
 def _mixed_cases(rank: int, size: int, store: dist.Store, lag: int) -> list[str]:
     comm = _comm(rank, size, store, lag)
     gen = random.Random(lag)
@@ -411,6 +469,7 @@ def _mixed_cases(rank: int, size: int, store: dist.Store, lag: int) -> list[str]
                 "all_reduce",
                 "all_gather",
                 "reduce_scatter",
+                "wide",
                 "broadcast",
                 "barrier",
             ]
@@ -422,13 +481,13 @@ def _mixed_cases(rank: int, size: int, store: dist.Store, lag: int) -> list[str]
         if kind == "barrier":
             comm.barrier()
             continue
-        dtype = torch.float32
-        if kind == "reduce_scatter":
+        dtype = torch.bfloat16 if kind == "wide" else torch.float32
+        if kind in ("reduce_scatter", "wide"):
             inputs = [_input(r + i, size * n, dtype, ReduceOp.SUM) for r in range(size)]
             out = torch.zeros(n, device=comm.device)
             comm.reduce_scatter(out, inputs[rank].to(comm.device))
             parts = [x.view(size, n)[rank] for x in inputs]
-            want = T.contract(parts)
+            want = T.contract(parts, ReduceOp.SUM, None, torch.float32)
         elif kind == "all_gather":
             inputs = [_input(r + i, n, dtype, ReduceOp.SUM) for r in range(size)]
             out = torch.zeros(size * n, device=comm.device)

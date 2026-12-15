@@ -67,6 +67,16 @@ def _reductions_worker(rank: int, size: int) -> None:
             want = T.contract(xs, op) if rank == root else xs[rank]
             _same(x, want, f"reduce {op.name} {dtype}")
 
+    n = 1000
+    for dtype in (torch.bfloat16, torch.float16):
+        for torch_op in (dist.ReduceOp.SUM, dist.ReduceOp.AVG):
+            big = _inputs(size, n * size, dtype, seed=9)
+            out = torch.empty(n, dtype=torch.float32, device=dev)
+            dist.reduce_scatter_tensor(out, big[rank].to(dev), op=torch_op)
+            parts = [b[rank * n : (rank + 1) * n] for b in big]
+            want = T.contract(parts, _OPS[torch_op], None, torch.float32)
+            _same(out, want, f"reduce_scatter_tensor {dtype} to float32")
+
     xs = _inputs(size, 513, torch.bfloat16, seed=3)
     x = xs[rank].to(dev)
     dist.all_reduce(x, op=dist._make_nccl_premul_sum(_FACTOR))

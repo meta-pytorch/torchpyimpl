@@ -57,6 +57,7 @@ def _pyccl_reduce_scatter_kernel(
     dtype: cutlass.Constexpr,
     vec: cutlass.Constexpr[int],
     op: cutlass.Constexpr[int],
+    out_dtype: cutlass.Constexpr,
     bounded: cutlass.Constexpr[bool],
     debug: cutlass.Constexpr[bool],
 ) -> None:
@@ -93,8 +94,8 @@ def _pyccl_reduce_scatter_kernel(
                     acc_t,
                     op,
                 )
-                out = finish(acc, scale, acc_t, dtype, op, world_size)
-                vec_tensor(dst, i, dtype, vec).store(out)
+                out = finish(acc, scale, acc_t, out_dtype, op, world_size)
+                vec_tensor(dst, i, out_dtype, vec).store(out)
 
         block_barrier(flag_table, rank, 1, deadline, world_size, bounded)
 
@@ -119,6 +120,7 @@ def _launch(
     dtype: cutlass.Constexpr,
     vec: cutlass.Constexpr[int],
     op: cutlass.Constexpr[int],
+    out_dtype: cutlass.Constexpr,
     bounded: cutlass.Constexpr[bool],
     debug: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
@@ -141,6 +143,7 @@ def _launch(
         dtype,
         vec,
         op,
+        out_dtype,
         bounded,
         debug,
     ).launch(grid=[blocks, 1, 1], block=[THREADS, 1, 1], smem=0, stream=stream)
@@ -156,6 +159,7 @@ def kernel(
     dtype: torch.dtype,
     vec: int,
     op: int,
+    out_dtype: torch.dtype,
     bounded: bool,
     debug: bool,
     device: int,
@@ -182,6 +186,7 @@ def kernel(
                 CUTE_DTYPES[dtype],
                 vec,
                 op,
+                CUTE_DTYPES[out_dtype],
                 bounded,
                 debug,
                 compile_stream(),
