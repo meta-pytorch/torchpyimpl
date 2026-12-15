@@ -34,6 +34,7 @@ _BITS_VIEW: dict[torch.dtype, torch.dtype] = {
     torch.uint8: torch.uint8,
     torch.int32: torch.int32,
     torch.int64: torch.int64,
+    torch.bool: torch.uint8,
 }
 
 

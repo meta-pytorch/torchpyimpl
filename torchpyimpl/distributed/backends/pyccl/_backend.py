@@ -1,0 +1,527 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+from __future__ import annotations
+
+import dataclasses
+from typing import TYPE_CHECKING
+
+import torch
+import torch.distributed as dist
+
+from torchpyimpl.distributed.backends._compat import BackendBase
+from torchpyimpl.distributed.backends.pyccl._types import check_tensor, flat, reduction
+from torchpyimpl.distributed.backends.pyccl._work import PycclWork
+from torchpyimpl.distributed.comms.pyccl import Communicator
+from torchpyimpl.distributed.comms.pyccl._communicator import DEFAULT_SCRATCH_BYTES
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from datetime import timedelta
+
+    from torch._C._distributed_c10d import (
+        _DistributedBackendOptions,
+        AllgatherOptions,
+        AllreduceCoalescedOptions,
+        AllreduceOptions,
+        AllToAllOptions,
+        BarrierOptions,
+        BroadcastOptions,
+        GatherOptions,
+        ReduceOptions,
+        ReduceScatterOptions,
+        ScatterOptions,
+    )
+
+
+BACKEND_NAME: str = "pyccl"
+
+
+@dataclasses.dataclass
+class _Window:
+    sends: list[tuple[torch.Tensor, int]] = dataclasses.field(default_factory=list)
+    recvs: list[tuple[torch.Tensor, int]] = dataclasses.field(default_factory=list)
+    tensors: list[torch.Tensor] = dataclasses.field(default_factory=list)
+    works: list[PycclWork] = dataclasses.field(default_factory=list)
+
+
+class PycclBackend(BackendBase):
+    def __init__(
+        self,
+        store: dist.Store,
+        rank: int,
+        size: int,
+        device: torch.device,
+        *,
+        timeout: timedelta,
+        name: str = BACKEND_NAME,
+        scratch_bytes: int = DEFAULT_SCRATCH_BYTES,
+    ) -> None:
+        super().__init__(rank, size)
+        self._device = device
+        self._comm = Communicator(
+            store,
+            rank,
+            size,
+            device,
+            name=name,
+            scratch_bytes=scratch_bytes,
+            timeout=timeout,
+        )
+        self._stream = torch.cuda.Stream(device=device)
+        self._window: _Window | None = None
+
+    def __repr__(self) -> str:
+        return f"PycclBackend(rank={self.rank()}, size={self.size()}, device={self._device})"
+
+    def getBackendName(self) -> str:
+        return BACKEND_NAME
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @property
+    def communicator(self) -> Communicator:
+        return self._comm
+
+    @property
+    def supports_coalescing(self) -> bool:
+        return True
+
+    def allreduce(
+        self, tensors: Sequence[torch.Tensor], opts: AllreduceOptions
+    ) -> PycclWork:
+        tensor = self._single(tensors, "allreduce")
+        view, op, factor = reduction(opts.reduceOp, tensor)
+        return self._launch(
+            opts.asyncOp,
+            lambda: self._comm.all_reduce(view, op, factor=factor),
+            [tensor],
+        )
+
+    def allreduce_coalesced(
+        self, tensors: Sequence[torch.Tensor], opts: AllreduceCoalescedOptions
+    ) -> PycclWork:
+        for t in tensors:
+            check_tensor(t, self._device, "allreduce_coalesced")
+        plans = [reduction(opts.reduceOp, t) for t in tensors]
+
+        def run() -> None:
+            for view, op, factor in plans:
+                self._comm.all_reduce(view, op, factor=factor)
+
+        return self._launch(opts.asyncOp, run, list(tensors))
+
+    def broadcast(
+        self, tensors: Sequence[torch.Tensor], opts: BroadcastOptions
+    ) -> PycclWork:
+        tensor = self._single(tensors, "broadcast")
+        return self._launch(
+            opts.asyncOp,
+            lambda: self._comm.broadcast(flat(tensor), opts.rootRank),
+            [tensor],
+        )
+
+    def reduce(self, tensors: Sequence[torch.Tensor], opts: ReduceOptions) -> PycclWork:
+        tensor = self._single(tensors, "reduce")
+        view, op, factor = reduction(opts.reduceOp, tensor)
+        return self._launch(
+            opts.asyncOp,
+            lambda: self._comm.reduce(view, opts.rootRank, op, factor=factor),
+            [tensor],
+        )
+
+    def all_gather_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: AllgatherOptions
+    ) -> PycclWork:
+        self._check(output, input, op="all_gather_single")
+        return self._launch(
+            opts.asyncOp,
+            lambda: self._comm.all_gather(flat(output), flat(input)),
+            [output],
+            keep=[input],
+        )
+
+    def all_gather_single_coalesced(
+        self,
+        outputs: Sequence[torch.Tensor],
+        inputs: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> PycclWork:
+        self._check(*outputs, *inputs, op="all_gather_single_coalesced")
+
+        def run() -> None:
+            for out, inp in zip(outputs, inputs):
+                self._comm.all_gather(flat(out), flat(inp))
+
+        return self._launch(opts.asyncOp, run, list(outputs), keep=list(inputs))
+
+    def allgather(
+        self,
+        output_tensors: Sequence[Sequence[torch.Tensor]],
+        input_tensors: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> PycclWork:
+        inp = self._single(input_tensors, "allgather")
+        outs = self._per_rank(self._single_list(output_tensors, "allgather"), inp)
+        if all(o.numel() == inp.numel() for o in outs):
+
+            def run() -> None:
+                buf = torch.empty(
+                    (self.size(), *inp.shape), dtype=inp.dtype, device=self._device
+                )
+                self._comm.all_gather(flat(buf), flat(inp))
+                for out, part in zip(outs, buf):
+                    out.copy_(part)
+
+        else:
+
+            def run() -> None:
+                peers = [p for p in range(self.size()) if p != self.rank()]
+                sends = [(flat(inp), p) for p in peers]
+                recvs = [(flat(outs[p]), p) for p in peers]
+                self._comm.batch_p2p(sends, recvs)
+                outs[self.rank()].copy_(inp)
+
+        return self._launch(opts.asyncOp, run, outs, keep=[inp])
+
+    def reduce_scatter_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: ReduceScatterOptions
+    ) -> PycclWork:
+        self._check(output, input, op="reduce_scatter_single")
+        view, op, factor = reduction(opts.reduceOp, output)
+        source, _, _ = reduction(opts.reduceOp, input)
+        return self._launch(
+            opts.asyncOp,
+            lambda: self._comm.reduce_scatter(view, source, op, factor=factor),
+            [output],
+            keep=[input],
+        )
+
+    def reduce_scatter_single_coalesced(
+        self,
+        outputs: Sequence[torch.Tensor],
+        inputs: Sequence[torch.Tensor],
+        opts: ReduceScatterOptions,
+    ) -> PycclWork:
+        self._check(*outputs, *inputs, op="reduce_scatter_single_coalesced")
+        plans = [
+            (reduction(opts.reduceOp, o), reduction(opts.reduceOp, i)[0])
+            for o, i in zip(outputs, inputs)
+        ]
+
+        def run() -> None:
+            for (view, op, factor), source in plans:
+                self._comm.reduce_scatter(view, source, op, factor=factor)
+
+        return self._launch(opts.asyncOp, run, list(outputs), keep=list(inputs))
+
+    def reduce_scatter(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[Sequence[torch.Tensor]],
+        opts: ReduceScatterOptions,
+    ) -> PycclWork:
+        out = self._single(output_tensors, "reduce_scatter")
+        ins = self._per_rank(self._single_list(input_tensors, "reduce_scatter"), out)
+        view, op, factor = reduction(opts.reduceOp, out)
+
+        def run() -> None:
+            source = torch.cat([i.reshape(-1) for i in ins])
+            self._comm.reduce_scatter(
+                view, reduction(opts.reduceOp, source)[0], op, factor=factor
+            )
+
+        return self._launch(opts.asyncOp, run, [out], keep=ins)
+
+    def all_to_all_single(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: list[int],
+        input_split_sizes: list[int],
+        opts: AllToAllOptions,
+    ) -> PycclWork:
+        self._check(output, input, op="all_to_all_single")
+        if not output_split_sizes and not input_split_sizes:
+            return self._launch(
+                opts.asyncOp,
+                lambda: self._comm.all_to_all(flat(output), flat(input)),
+                [output],
+                keep=[input],
+            )
+        outs = _split_rows(output, output_split_sizes, self.size())
+        ins = _split_rows(input, input_split_sizes, self.size())
+        return self._launch(
+            opts.asyncOp, lambda: self._exchange(outs, ins), [output], keep=[input]
+        )
+
+    def alltoall(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[torch.Tensor],
+        opts: AllToAllOptions,
+    ) -> PycclWork:
+        if len(output_tensors) != self.size() or len(input_tensors) != self.size():
+            raise ValueError(
+                f"pyccl all_to_all needs {self.size()} tensors on each side"
+            )
+        self._check(*output_tensors, *input_tensors, op="all_to_all")
+        outs, ins = list(output_tensors), list(input_tensors)
+        return self._launch(
+            opts.asyncOp, lambda: self._exchange(outs, ins), outs, keep=ins
+        )
+
+    def gather(
+        self,
+        output_tensors: Sequence[Sequence[torch.Tensor]],
+        input_tensors: Sequence[torch.Tensor],
+        opts: GatherOptions,
+    ) -> PycclWork:
+        inp = self._single(input_tensors, "gather")
+        root = opts.rootRank
+        if self.rank() != root:
+            return self._launch(
+                opts.asyncOp,
+                lambda: self._comm.gather(None, flat(inp), root),
+                [],
+                keep=[inp],
+            )
+        outs = self._per_rank(self._single_list(output_tensors, "gather"), inp)
+
+        def run() -> None:
+            buf = torch.empty(
+                (self.size(), *inp.shape), dtype=inp.dtype, device=self._device
+            )
+            self._comm.gather(flat(buf), flat(inp), root)
+            for out, part in zip(outs, buf):
+                out.copy_(part)
+
+        return self._launch(opts.asyncOp, run, outs, keep=[inp])
+
+    def gather_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: GatherOptions
+    ) -> PycclWork:
+        check_tensor(input, self._device, "gather_single")
+        root = opts.rootRank
+        if self.rank() != root:
+            return self._launch(
+                opts.asyncOp,
+                lambda: self._comm.gather(None, flat(input), root),
+                [],
+                keep=[input],
+            )
+        check_tensor(output, self._device, "gather_single")
+        return self._launch(
+            opts.asyncOp,
+            lambda: self._comm.gather(flat(output), flat(input), root),
+            [output],
+            keep=[input],
+        )
+
+    def scatter(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[Sequence[torch.Tensor]],
+        opts: ScatterOptions,
+    ) -> PycclWork:
+        out = self._single(output_tensors, "scatter")
+        root = opts.rootRank
+        if self.rank() != root:
+            return self._launch(
+                opts.asyncOp, lambda: self._comm.scatter(flat(out), None, root), [out]
+            )
+        ins = self._per_rank(self._single_list(input_tensors, "scatter"), out)
+
+        def run() -> None:
+            source = torch.cat([flat(i) for i in ins])
+            self._comm.scatter(flat(out), source, root)
+
+        return self._launch(opts.asyncOp, run, [out], keep=ins)
+
+    def barrier(self, opts: BarrierOptions) -> PycclWork:
+        return self._launch(opts.asyncOp, self._comm.barrier, [], sync_host=True)
+
+    def send(
+        self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int
+    ) -> PycclWork:
+        tensor = self._single(tensors, "send")
+        return self._p2p(sends=[(flat(tensor), dstRank)], tensor=tensor)
+
+    def recv(
+        self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int
+    ) -> PycclWork:
+        tensor = self._single(tensors, "recv")
+        return self._p2p(recvs=[(flat(tensor), srcRank)], tensor=tensor)
+
+    def recvAnysource(self, tensors: Sequence[torch.Tensor], tag: int) -> PycclWork:
+        raise NotImplementedError("pyccl does not support a receive from any source")
+
+    def start_coalescing(self) -> None:
+        if self._window is not None:
+            raise RuntimeError("pyccl: start_coalescing called two times")
+        self._window = _Window()
+
+    def end_coalescing(self) -> PycclWork:
+        window = self._window
+        if window is None:
+            raise RuntimeError("pyccl: end_coalescing with no start_coalescing")
+        self._window = None
+        work = self._launch(
+            True,
+            lambda: self._comm.batch_p2p(window.sends, window.recvs),
+            window.tensors,
+        )
+        for pending in window.works:
+            pending.launched(work._recorded(), self._stream)
+        return work
+
+    def _p2p(
+        self,
+        *,
+        tensor: torch.Tensor,
+        sends: list[tuple[torch.Tensor, int]] | None = None,
+        recvs: list[tuple[torch.Tensor, int]] | None = None,
+    ) -> PycclWork:
+        sends, recvs = sends or [], recvs or []
+        window = self._window
+        if window is None:
+            return self._launch(
+                True, lambda: self._comm.batch_p2p(sends, recvs), [tensor]
+            )
+        window.sends += sends
+        window.recvs += recvs
+        window.tensors.append(tensor)
+        work = PycclWork(self._device, self._stream, None, [tensor])
+        window.works.append(work)
+        return work
+
+    def _exchange(self, outs: list[torch.Tensor], ins: list[torch.Tensor]) -> None:
+        peers = [p for p in range(self.size()) if p != self.rank()]
+        self._comm.batch_p2p(
+            [(flat(ins[p]), p) for p in peers if ins[p].numel()],
+            [(flat(outs[p]), p) for p in peers if outs[p].numel()],
+        )
+        outs[self.rank()].copy_(ins[self.rank()])
+
+    _allgather_base = all_gather_single
+    allgather_into_tensor_coalesced = all_gather_single_coalesced
+    _reduce_scatter_base = reduce_scatter_single
+    reduce_scatter_tensor_coalesced = reduce_scatter_single_coalesced
+    alltoall_base = all_to_all_single
+
+    def _launch(
+        self,
+        async_op: bool,
+        run: Callable[[], None],
+        result: list[torch.Tensor],
+        *,
+        keep: Sequence[torch.Tensor] = (),
+        sync_host: bool = False,
+    ) -> PycclWork:
+        current = torch.cuda.current_stream(self._device.index)
+        stream = current
+        if async_op:
+            self._stream.wait_stream(current)
+            stream = self._stream
+        with torch.cuda.device(self._device), torch.cuda.stream(stream):
+            run()
+        if stream is not current:
+            for t in (*result, *keep):
+                t.record_stream(stream)
+        event = torch.cuda.Event()
+        event.record(stream)
+        return PycclWork(self._device, stream, event, result, sync_host=sync_host)
+
+    def _single(self, tensors: Sequence[torch.Tensor], op: str) -> torch.Tensor:
+        if len(tensors) != 1:
+            raise ValueError(
+                f"pyccl {op} needs one tensor for each process, got {len(tensors)}"
+            )
+        check_tensor(tensors[0], self._device, op)
+        return tensors[0]
+
+    def _single_list(
+        self, lists: Sequence[Sequence[torch.Tensor]], op: str
+    ) -> list[torch.Tensor]:
+        if len(lists) != 1:
+            raise ValueError(
+                f"pyccl {op} needs one tensor list for each process, got {len(lists)}"
+            )
+        return list(lists[0])
+
+    def _per_rank(
+        self, tensors: list[torch.Tensor], like: torch.Tensor
+    ) -> list[torch.Tensor]:
+        if len(tensors) != self.size():
+            raise ValueError(
+                f"pyccl needs {self.size()} tensors, one for each rank, got {len(tensors)}"
+            )
+        for t in tensors:
+            check_tensor(t, self._device, "collective")
+            if t.dtype != like.dtype:
+                raise TypeError(f"pyccl: dtype {t.dtype} is not {like.dtype}")
+        return tensors
+
+    def _check(self, *tensors: torch.Tensor, op: str) -> None:
+        for t in tensors:
+            check_tensor(t, self._device, op)
+
+
+def _split_rows(
+    tensor: torch.Tensor, sizes: list[int], world_size: int
+) -> list[torch.Tensor]:
+    if not sizes:
+        return list(tensor.chunk(world_size))
+    if len(sizes) != world_size or sum(sizes) != tensor.shape[0]:
+        raise ValueError(
+            f"pyccl all_to_all_single: split sizes {sizes} do not match "
+            f"{tensor.shape[0]} rows and {world_size} ranks"
+        )
+    return list(tensor.split(sizes))
+
+
+def resolve_device(opts: _DistributedBackendOptions) -> torch.device:
+    pg = opts.process_group
+    if pg is not None and pg.bound_device_id is not None:
+        return pg.bound_device_id
+    count = torch.cuda.device_count()
+    if count == 0:
+        raise RuntimeError("pyccl needs a CUDA device")
+    ranks = opts.global_ranks_in_group
+    global_rank = ranks[opts.group_rank] if ranks else opts.group_rank
+    local_rank = dist.get_node_local_rank(fallback_rank=global_rank)
+    device = torch.device("cuda", local_rank % count)
+    if pg is not None:
+        pg.bound_device_id = device
+    return device
+
+
+def _create_backend(
+    dist_opts: _DistributedBackendOptions, pg_options: object
+) -> PycclBackend:
+    if pg_options is not None:
+        raise TypeError("pyccl does not take pg_options")
+    if dist_opts.split_from is not None:
+        raise NotImplementedError("pyccl does not split a group")
+    return PycclBackend(
+        dist_opts.store,
+        dist_opts.group_rank,
+        dist_opts.group_size,
+        resolve_device(dist_opts),
+        timeout=dist_opts.timeout,
+        name=f"pyccl/{dist_opts.group_id}",
+    )
+
+
+def register() -> None:
+    if BACKEND_NAME in dist.Backend.backend_list:
+        return
+    dist.Backend.register_backend(
+        BACKEND_NAME, _create_backend, extended_api=True, devices=["cuda"]
+    )

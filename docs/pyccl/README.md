@@ -2,7 +2,7 @@
 
 pyccl is a collective communication library in Python. It uses torchpyimpl
 symmetric memory, cuda-python and CuTe DSL. It does not use NCCL. A c10d backend
-on pyccl will be in `torchpyimpl/distributed/backends/pyccl`.
+on pyccl is in `torchpyimpl/distributed/backends/pyccl`.
 
 This page is for maintainers. It gives the design and the reasons for it.
 [verification.md](verification.md) tells how we show that pyccl is correct.
@@ -246,9 +246,50 @@ A call costs about 5 us of host time. These decisions keep it low:
   when the stream changes, on the previous stream. A capture has its own state.
 - The launch uses pointers, not tensor views.
 
+## The c10d backend
+
+`torchpyimpl/distributed/backends/pyccl` is a c10d backend with the name
+`pyccl`. The package registers it with the entry point
+`torch.distributed.backends`, so you do not import it:
+
+```python
+torch.cuda.set_device(local_rank)
+dist.init_process_group("pyccl", device_id=torch.device("cuda", local_rank))
+```
+
+Each process group gets its own `Communicator`. The backend maps the c10d
+calls to the communicator:
+
+| c10d call | pyccl |
+|---|---|
+| `all_reduce`, `reduce`, `broadcast` | the same collective |
+| `all_gather_single`, `reduce_scatter_single`, `gather_single` | the same collective |
+| `all_gather`, `gather`, `reduce_scatter`, `scatter` with lists | the collective on a flat buffer, and a copy to or from the list |
+| `all_gather` with parts of different sizes | `batch_p2p` |
+| `all_to_all_single` with equal parts | `all_to_all` |
+| `all_to_all_single` with split sizes, `all_to_all` with lists | `batch_p2p` and a local copy |
+| `send`, `recv`, `batch_isend_irecv` | `batch_p2p`. In a coalescing window, the backend keeps the transfers and starts them at `end_coalescing` |
+| `barrier` | `barrier`, and the host waits for it |
+
+- A bool reduction uses `MAX` (for `SUM` and `MAX`) or `MIN` (for `PRODUCT`
+  and `MIN`) on the bytes. A complex reduction uses the real view.
+- `PREMUL_SUM` takes a Python float or a tensor. A tensor factor needs a read
+  from the device, so it cannot occur in a CUDA graph capture.
+- An op with `async_op=True` runs on an internal stream that waits for the
+  current stream. `Work.wait()` makes the current stream wait for the op.
+- The backend has the method names of the torch 2.17 nightly
+  (`all_gather_single`, `reduce_scatter_single`, `all_to_all_single`) and also
+  the older names.
+
+The tests compare each c10d call with the numerics contract, and train a small
+model with DDP and with FSDP2 on pyccl and on NCCL. After eight AdamW steps, the
+parameters are equal bit for bit.
+
 ## Not yet in pyccl
 
 - All-to-all with parts of different sizes.
 - RDMA between nodes.
 - A pipelined two-shot for large messages.
-- The c10d backend.
+- Backend: options (`pg_options`), `split_group`, a receive from any source,
+  and an abort of a communicator. A kernel that passes its deadline stops with
+  a trap, and the process must restart.
