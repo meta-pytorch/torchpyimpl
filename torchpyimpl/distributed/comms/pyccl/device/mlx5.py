@@ -262,7 +262,15 @@ def poll(
         op_own = (tail >> Int64(56)) & Int64(0xFF)
         spins = spins + Int32(1)
         if S.check(
-            status, spins, deadline, S.CQ_TIMEOUT, cq, ci, tail, bounded
+            status,
+            spins,
+            deadline,
+            S.CQ_TIMEOUT,
+            cq,
+            ci,
+            tail,
+            bounded,
+            S.POLL_CHECK_EVERY,
         ) != Int64(0):
             tail = Int64(S.STOPPED)
             op_own = owner

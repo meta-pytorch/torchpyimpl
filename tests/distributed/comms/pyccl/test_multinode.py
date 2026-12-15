@@ -15,6 +15,7 @@ from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
 import cutlass.cute as cute
 import pytest
@@ -32,8 +33,10 @@ from torchpyimpl.distributed.comms.pyccl._multinode import (
     DEFAULT_P2P_CHUNK_BYTES,
     discover,
     MultiNodeCommunicator,
+    net_rounds,
 )
 from torchpyimpl.distributed.comms.pyccl._ops import LEVEL_ONE_OPS, ReduceOp
+from torchpyimpl.distributed.comms.pyccl.algorithms import net_p2p
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import compile_stream
 from torchpyimpl.distributed.comms.pyccl.device import mlx5 as M
 from torchpyimpl.distributed.comms.pyccl.net._nic import load_config
@@ -737,13 +740,17 @@ def _p2p_graph(rank: int, size: int, store: dist.Store) -> list[bool]:
     for n in (1000, 1 << 20):
         src = torch.zeros(n, dtype=torch.bfloat16, device=comm.device)
         out = torch.zeros_like(src)
+        whole = torch.zeros(size * n, dtype=torch.bfloat16, device=comm.device)
+        spread = torch.zeros_like(whole)
         comm.batch_p2p([(src, peer)], [(out, peer)])
+        comm.all_to_all(spread, whole)
         torch.cuda.synchronize()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             comm.batch_p2p([(src, peer)], [(out, peer)])
+            comm.all_to_all(spread, whole)
             comm.batch_p2p([(src, peer)], [(out, peer)])
         torch.cuda.synchronize()
         for step in range(3):
@@ -751,10 +758,17 @@ def _p2p_graph(rank: int, size: int, store: dist.Store) -> list[bool]:
                 _input(r + 10 * step, n, torch.bfloat16, ReduceOp.SUM)
                 for r in range(size)
             ]
+            wholes = [
+                _input(r + 10 * step + 5, size * n, torch.bfloat16, ReduceOp.SUM)
+                for r in range(size)
+            ]
             src.copy_(data[rank])
+            whole.copy_(wholes[rank])
             graph.replay()
             torch.cuda.synchronize()
             results.append(torch.equal(out.cpu(), data[peer]))
+            expect = torch.cat([x.view(size, n)[rank] for x in wholes])
+            results.append(torch.equal(spread.cpu(), expect))
     comm.close()
     return results
 
@@ -785,31 +799,152 @@ def test_net_all_to_all(tmp_path: pathlib.Path) -> None:
     assert all(all(r) for r in ranks), ranks
 
 
-def _simulate_rounds(rounds: dict[int, list[tuple[Any, Any]]]) -> bool:
+SHARED_WORLD: int = 4
+LATE_CYCLES: int = 400_000_000
+
+
+def _shared_comm(
+    rank: int, size: int, store: dist.Store, node: str
+) -> MultiNodeCommunicator:
+    return MultiNodeCommunicator(
+        store,
+        rank,
+        size,
+        rank % torch.cuda.device_count(),
+        node=node,
+        net_chunk_bytes=CHUNK_BYTES,
+        p2p_chunk_bytes=64 << 10,
+        timeout=timedelta(seconds=60),
+    )
+
+
+def _many_peers(rank: int, size: int, store: dist.Store) -> list[str]:
+    comm = _shared_comm(rank, size, store, f"node{rank}")
+    n = 1 << 17
+    ring = [_input(r, n, torch.int64, ReduceOp.SUM) for r in range(size)]
+    outs = [torch.zeros(n, dtype=torch.int64, device=comm.device) for _ in range(2)]
+    comm.batch_p2p(
+        [(ring[rank].to(comm.device), (rank + d) % size) for d in (1, 2)],
+        [(outs[i], (rank - d) % size) for i, d in enumerate((2, 1))],
+    )
+    torch.cuda.synchronize()
+    bad = [
+        f"ring from {(rank - d) % size}"
+        for out, d in zip(outs, (2, 1))
+        if not torch.equal(out.cpu(), ring[(rank - d) % size])
+    ]
+    for step, n in enumerate((1, 4099, 300_001)):
+        gen = random.Random(step)
+        pairs = [tuple(gen.sample(range(size), 2)) for _ in range(4 * size)]
+        sends, recvs, outs, want = [], [], [], []
+        for i, (a, b) in enumerate(pairs):
+            data = _input(a + 100 * i, n * (i % 3 + 1), torch.int64, ReduceOp.SUM)
+            if rank == a:
+                sends.append((data.to(comm.device), b))
+            if rank == b:
+                outs.append(torch.zeros_like(data, device=comm.device))
+                recvs.append((outs[-1], a))
+                want.append(data)
+        comm.batch_p2p(sends, recvs)
+        torch.cuda.synchronize()
+        bad += [
+            f"batch {n} part {i}"
+            for i, (out, data) in enumerate(zip(outs, want))
+            if not torch.equal(out.cpu(), data)
+        ]
+        inputs = [
+            _input(r, size * n, torch.bfloat16, ReduceOp.SUM) for r in range(size)
+        ]
+        out = torch.zeros(size * n, dtype=torch.bfloat16, device=comm.device)
+        comm.all_to_all(out, inputs[rank].to(comm.device))
+        torch.cuda.synchronize()
+        expect = torch.cat([x.view(size, n)[rank] for x in inputs])
+        if not torch.equal(out.cpu(), expect):
+            bad.append(f"all_to_all {n}")
+    _world_close(comm, store, rank, size)
+    return bad
+
+
+def _world_close(
+    comm: MultiNodeCommunicator, store: dist.Store, rank: int, size: int
+) -> None:
+    comm.close()
+    store.set(f"exit/{rank}", "1")
+    if rank == 0:
+        store.wait([f"exit/{r}" for r in range(size)])
+
+
+@needs_net
+def test_net_p2p_with_many_network_peers(tmp_path: pathlib.Path) -> None:
+    ranks = _world.run(_many_peers, SHARED_WORLD, tmp_path)
+    assert ranks == [[]] * SHARED_WORLD, ranks
+
+
+def _overlap_orders(rank: int, size: int, store: dist.Store) -> list[str]:
+    comm = _p2p_comm(rank, size, store, 64 << 10)
+    n = 1 << 16
+    bad = []
+    for step in range(4):
+        data = [
+            _input(100 * step + r, size * n, torch.float32, ReduceOp.SUM)
+            for r in range(size)
+        ]
+        fresh = data[rank].to(comm.device)
+        x = torch.zeros_like(fresh)
+        out = torch.zeros_like(fresh)
+        torch.cuda.synchronize()
+        if step % 2:
+            torch.cuda._sleep(LATE_CYCLES)
+            x.copy_(fresh)
+        else:
+            x.copy_(fresh)
+            torch.cuda.synchronize()
+            if rank == 0:
+                torch.cuda._sleep(LATE_CYCLES)
+        comm.all_to_all(out, x)
+        seen = out.clone()
+        torch.cuda.synchronize()
+        expect = torch.cat([d.view(size, n)[rank] for d in data])
+        if not torch.equal(seen.cpu(), expect):
+            bad.append(f"step {step}")
+    comm.close()
+    return bad
+
+
+@needs_net
+def test_net_p2p_overlap_orders_the_streams(tmp_path: pathlib.Path) -> None:
+    ranks = _world.run(_overlap_orders, 2, tmp_path)
+    assert ranks == [[], []], ranks
+
+
+def _simulate_rounds(rounds: dict[int, list[tuple[list[Any], list[Any]]]]) -> bool:
     position = dict.fromkeys(rounds, 0)
     done: set[int] = set()
 
-    def current(rank: int) -> tuple[Any, Any] | None:
+    def current(rank: int) -> tuple[list[Any], list[Any]] | None:
         steps = rounds[rank]
         return steps[position[rank]] if position[rank] < len(steps) else None
 
-    def meet(rank: int, side: int) -> bool:
-        transfer = current(rank)[side]
-        if transfer is None or id(transfer.tensor) in done:
+    def meet(rank: int, side: int, transfer: Any) -> bool:
+        if id(transfer.tensor) in done:
             return True
         other = current(transfer.peer)
-        match = other is not None and other[1 - side] is not None
-        if match and other[1 - side].tensor is transfer.tensor:
+        if other is not None and any(
+            t.tensor is transfer.tensor for t in other[1 - side]
+        ):
             done.add(id(transfer.tensor))
             return True
         return False
 
     while any(current(r) is not None for r in rounds):
-        moved = [
-            r
-            for r in rounds
-            if current(r) is not None and all([meet(r, 0), meet(r, 1)])
-        ]
+        moved = []
+        for r in rounds:
+            step = current(r)
+            if step is None:
+                continue
+            met = [meet(r, side, t) for side in (0, 1) for t in step[side]]
+            if all(met):
+                moved.append(r)
         if not moved:
             return False
         for r in moved:
@@ -817,14 +952,10 @@ def _simulate_rounds(rounds: dict[int, list[tuple[Any, Any]]]) -> bool:
     return True
 
 
-@pytest.mark.parametrize(("nodes", "local"), [(2, 2), (3, 4), (4, 1), (2, 3)])
-def test_p2p_rounds_pair_every_transfer(nodes: int, local: int) -> None:
+def _random_transfers(
+    nodes: int, local: int
+) -> tuple[dict[int, list[tuple[Any, int]]], dict[int, list[tuple[Any, int]]]]:
     world = nodes * local
-
-    def distance(src: int, dst: int) -> int:
-        (a, i), (b, j) = divmod(src, local), divmod(dst, local)
-        return (b - a) % nodes * local + (j - i) % local
-
     gen = random.Random(97 * nodes + local)
     sends: dict[int, list[tuple[Any, int]]] = {r: [] for r in range(world)}
     recvs: dict[int, list[tuple[Any, int]]] = {r: [] for r in range(world)}
@@ -839,8 +970,45 @@ def test_p2p_rounds_pair_every_transfer(nodes: int, local: int) -> None:
                 tag = torch.empty(0)
                 sends[a].append((tag, b))
                 recvs[b].append((tag, a))
-    for measure in (distance, None):
+    return sends, recvs
+
+
+def _distance(nodes: int, local: int) -> Callable[[int, int], int]:
+    def distance(src: int, dst: int) -> int:
+        (a, i), (b, j) = divmod(src, local), divmod(dst, local)
+        return (b - a) % nodes * local + (j - i) % local
+
+    return distance
+
+
+@pytest.mark.parametrize(("nodes", "local"), [(2, 2), (3, 4), (4, 1), (2, 3)])
+def test_p2p_rounds_pair_every_transfer(nodes: int, local: int) -> None:
+    world = nodes * local
+    sends, recvs = _random_transfers(nodes, local)
+    for measure in (_distance(nodes, local), None):
         rounds = {
-            r: p2p_rounds(r, world, sends[r], recvs[r], measure) for r in range(world)
+            r: [
+                ([] if s is None else [s], [] if t is None else [t])
+                for s, t in p2p_rounds(r, world, sends[r], recvs[r], measure)
+            ]
+            for r in range(world)
         }
         assert _simulate_rounds(rounds)
+
+
+@pytest.mark.parametrize(("nodes", "local"), [(2, 2), (3, 4), (4, 1), (2, 3), (5, 2)])
+@pytest.mark.parametrize("width", [1, 2, 3, net_p2p.SIDES])
+def test_net_rounds_pair_every_transfer(nodes: int, local: int, width: int) -> None:
+    world = nodes * local
+    sends, recvs = _random_transfers(nodes, local)
+    distance = _distance(nodes, local)
+    rounds = {
+        r: net_rounds(r, world, sends[r], recvs[r], distance, width)
+        for r in range(world)
+    }
+    for steps in rounds.values():
+        for step_sends, step_recvs in steps:
+            assert len(step_sends) <= width and len(step_recvs) <= width
+            assert len({t.peer for t in step_sends}) == len(step_sends)
+            assert len({t.peer for t in step_recvs}) == len(step_recvs)
+    assert _simulate_rounds(rounds)

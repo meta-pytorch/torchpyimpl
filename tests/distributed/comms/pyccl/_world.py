@@ -50,7 +50,7 @@ def _entry(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
 ) -> None:
-    torch.cuda.set_device(rank)
+    torch.cuda.set_device(rank % torch.cuda.device_count())
     result = fn(rank, size, make_store(rank, size, port), *args)
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
         json.dump(result, f)

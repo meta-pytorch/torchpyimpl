@@ -1158,10 +1158,10 @@ for very many peers. The rail transport is not in the budget, because it
 already has at most 32 queue pairs.
 
 A smaller plan makes a large transfer to one peer slower, because each queue
-pair is one CTA (lane) and each window moves less data. `batch_p2p` does one
-network transfer in each direction at a time, so the bandwidth of one transfer
-sets the bandwidth of an `all_to_all`. The measured effect is in "Tests
-between nodes".
+pair is one CTA (lane) and each window moves less data. `batch_p2p` runs at
+most four network sends and four receives at the same time, so with few peers
+the bandwidth of each link sets the bandwidth of an `all_to_all`. The
+measured effect is in "Tests between nodes".
 
 #### One link for each peer
 
@@ -1208,7 +1208,9 @@ address of the control block: the local kernels at `flag_table[world_size]`,
 the network kernels as an argument.
 
 A spin reads the `ABORT` word, the `DEAD` word and the clock after each 16
-failed polls. Thus a call that does not wait reads no host memory. A spin
+failed polls. A spin on a network completion queue does this after each 64
+failed polls, because each poll reads host memory (see "Cost of the status
+checks"). Thus a call that does not wait reads no host memory. A spin
 stops when `ABORT` or `DEAD` is not zero, or when the deadline of the kernel
 is past. Then it sets `DEAD`. A kernel does not trap, so the CUDA context
 stays usable after a failure.
@@ -1290,6 +1292,49 @@ is not correct. A CUDA graph replay after a failure stops at once. Use
 
 The LL wait compares the low 32 bits of the call number. Before, it compared
 a sign-extended value, and after 2^31 LL calls the wait could never end.
+
+### Cost of the status checks
+
+With the status checks, the 1x1 network `all_gather` of 256 MiB took about
+4% more time (1531 us before, 1595 us after). Each CTA of the network kernels
+moves the data of one queue pair. Thread 0 of the CTA posts the writes and
+polls the completion queues of each window, so the time of this path is a part
+of the time of each window.
+
+The table gives the time in one process, with each form of the kernel compiled
+and run in turns (1x1, CUDA graphs, three runs of each form in each of two
+processes):
+
+| Form of the all-gather kernel | Time (us) |
+|---|---|
+| Before the status checks | 1587-1597 |
+| Status check after each 16 failed polls (as in the first version) | 1595-1601 |
+| Status check after each 64 failed polls (now) | 1588-1594 |
+| Status check after each 256 failed polls | 1590-1592 |
+| No status check in the poll and no `DEAD` check before a post | 1586-1591 |
+| The `DEAD` load after the drain, in place of before it | 1596-1600 |
+
+A check reads the address of the record, then the `ABORT` word in host memory,
+then the `DEAD` word and the clock. A check after each 64 polls gives the time
+of the kernel before the status checks, and keeps all failure rules. A poll
+reads host memory, so 64 failed polls take about 64 us, and a network spin
+stops at most about 0.1 ms after an abort.
+
+The rest of the difference does not come from the kernels. One process gives
+the same time to 3 us, but different processes with the same code can give
+different times. The code before the status checks took 1564-1578 us in 12
+processes and 1650-1810 us in 6 processes. The first version with the checks
+took 1589-1604 us in 14 processes, and more in 2 processes when the fabric was
+busy. The code before the checks, with one small device allocation before the
+transport (as the status record does), took 1587-1593 us in 4 processes. A
+pinned host allocation in the same place had no effect. The address alignment
+of the transport buffer and the memory of the input and output tensors
+(caching allocator or VMM) also had no effect, and no NIC counter showed drops
+or retransmits. Thus the order of the device allocations can change the time
+of a process, and pyccl does not control the cause. In the last measurement,
+with processes in turns, the code before this change took 1591 us in 2
+processes, and the code with the check after each 64 polls took 1637 us and
+1671 us.
 
 ## Performance
 
@@ -1575,15 +1620,15 @@ The results are the same on all ranks.
   parts, where the local step of one part ran at the same time as the network
   step of another part, was slower on 2x2. Each network step has a fixed cost
   of about 110 us, and each part pays it again.
-- `batch_p2p` sends the transfers between ranks on the same node with the
-  `Communicator` first. Then it sends the transfers to other nodes on links
-  (see the next section).
-- `all_to_all` is a `batch_p2p` with each peer and a local copy.
+- `batch_p2p` sends the transfers to other nodes on links (see the next
+  section). The transfers between ranks on the same node use the
+  `Communicator` at the same time.
+- `all_to_all` is a `batch_p2p` with each peer and a copy of the own part.
 - `all_to_allv` and `all_to_allv_list` send the parts for the ranks of the
   same node, and the own part, with one `all_to_allv_list` of the local
-  `Communicator`. Then they send the other parts on links, as `batch_p2p`
-  does. Parts of 0 elements are not sent. With one rank on each node, the own
-  part is a local copy.
+  `Communicator`. At the same time, they send the other parts on links, as
+  `batch_p2p` does. Parts of 0 elements are not sent. With one rank on each
+  node, the own part is a local copy.
 
 The pipelined reduce-scatter and all-gather have the same windows, lag and
 slots as the all-reduce, but no second phase. Thus they send a credit (a
@@ -1614,8 +1659,10 @@ of one type. The link buffer has a send area and a receive area. Each area has
 These are the defaults for up to 12 network peers. With more peers, the link
 plan makes them smaller (see "Cost of the links").
 
-The kernel `algorithms/net_p2p.py` does one send and one receive. Each queue
-pair is a lane with its own CTA:
+The kernel `algorithms/net_p2p.py` does up to 4 sends and up to 4 receives
+(`SIDES`) in one launch. Each queue pair is a lane. The kernel has one CTA for
+each lane of the sends and one CTA for each lane of the receives. Thus a CTA
+moves its lane of all the sends, or of all the receives, of the launch:
 
 1. The sender waits until fewer than 4 windows are not yet freed. Then it
    copies its part of the window into a free slot of the send area.
@@ -1627,12 +1674,59 @@ pair is a lane with its own CTA:
    queue pair. This credit tells the sender that the slot is free in both
    areas.
 
+A CTA does the windows in order. In window `w`, it does the transfers in the
+order of the launch. The send of window `w` waits only for the credit of
+window `w - 4` of the same transfer. The receive of window `w` waits only for
+the data of window `w`. Thus when all ranks completed all windows before `w`,
+all sends of window `w` can complete, and then all receives of window `w`. By
+induction, the launch completes. A CTA that does all windows of one transfer
+before the next transfer can deadlock: in a ring where each rank sends to the
+next two ranks, each sender waits for a credit that its receiver cannot send.
+
+The copy unit of each transfer (16, 8, 4, 2 or 1 bytes, from its size) is an
+argument of the kernel. Thus one kernel does all transfers, and a new size
+never needs a new kernel in a CUDA graph capture.
+
 The window counts stay in the link state between calls. Thus a send ends when
 its last window is in the network, and the next call can start at once.
-`batch_p2p` puts the transfers to other nodes in rounds, as on one node. The
-round of a transfer uses a distance in node and local rank. Thus in an
-all-to-all, each rank sends to one rank and receives from one rank in each
-round.
+
+`batch_p2p` puts the transfers to other nodes in rounds. The key of a transfer
+is `(j, d // 4)`. `j` counts the earlier transfers of the batch with the same
+peer in the same direction. `d` is the distance from the sender to the
+receiver in node and local rank. Both ranks of a transfer find the same key. A
+round has at most 4 sends and 4 receives, each with a different peer, and the
+ranks run the rounds in the order of the keys. A round can wait only for
+rounds with smaller keys, thus the batch cannot deadlock. In an all-to-all on
+2 nodes of 2 GPUs, each rank has 2 network peers, so all network transfers are
+in one round.
+
+When a batch also has transfers in the node, the network kernels run on the
+network stream, and the `Communicator` transfers run on the current stream at
+the same time. `all_to_all` also copies the own part on the current stream
+while the network kernels run. The network stream first waits for the current
+stream, and at the end the current stream waits for the network stream. CUDA
+events join the streams, so this also works in a CUDA graph.
+
+pyccl does no zero-copy transfer between nodes. A send from a window could
+post the RDMA writes directly from the window, with no stage copy. But then the
+source can change only after the network acknowledges the writes, so the send
+must wait for its send completions. A staged send ends when its last window is
+in the network. A receive into a window needs the address of the receive
+tensor at the sender, thus one more message before the data, which costs one
+network latency (about 30 us). A probe kernel measured the limits on 1x1
+(CUDA graphs, time for each call in us). "No copies" skips both stage copies
+and sends wrong data, so it is the best case of any zero-copy protocol.
+"Window send" skips the send copy and waits for the send completions.
+
+| Bytes | Exchange staged | Exchange no copies | Exchange window send | Send stream staged | Send stream no copies | Send stream window send |
+|---|---|---|---|---|---|---|
+| 1 MiB | 79 | 74 | 94 | 23 | 22 | 94 |
+| 16 MiB | 244 | 235 | 253 | 172 | 170 | 251 |
+| 256 MiB | 2832 | 2818 | 2840 | 2757 | 2752 | 2834 |
+
+The stage copies overlap with the network, so they cost at most 9 us. The wait
+for the send completions costs more. In a stream of sends, the staged sends
+overlap, and the window sends do not.
 
 `close` (and the backend `shutdown`) waits until the network acknowledges all
 writes and credits, then waits for all ranks, then destroys the queue pairs.
@@ -1673,6 +1767,10 @@ pyccl reads the NCCL names from the environment and then from
   `all_to_allv` and a send and receive (`--op`) with NCCL.
 - A unit test simulates the rounds of random transfer sets and checks that no
   rank waits forever.
+- `test_net_p2p_with_many_network_peers` runs four ranks on two GPUs, each rank
+  a node, so that a round has more than one send and more than one receive.
+  Two ranks on one GPU share it in time slices, so this test is slow but it
+  finds deadlocks and wrong slots.
 
 Measured between 2 hosts with GB200 (bf16, CUDA graphs, time in us):
 
@@ -1714,10 +1812,23 @@ the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
 
 | Bytes | 1x1 send/recv pyccl | NCCL | 1x1 all_to_all pyccl | NCCL | 2x2 all_to_all pyccl | NCCL |
 |---|---|---|---|---|---|---|
-| 4 KiB | 49 | 107 | 46 | 98 | 111 | 124 |
-| 1 MiB | 82 | 133 | 67 | 121 | 145 | 152 |
-| 16 MiB | 265 | 431 | 162 | 262 | 271 | 263 |
-| 256 MiB | 2846 | 5957 | 1508 | 3055 | 1731 | 1802 |
+| 4 KiB | 51 | 107 | 50 | 99 | 62 | 129 |
+| 1 MiB | 79 | 131 | 67 | 121 | 78 | 155 |
+| 16 MiB | 244 | 429 | 158 | 263 | 177 | 265 |
+| 64 MiB | 764 | 1553 | 422 | 828 | 455 | 602 |
+| 256 MiB | 2832 | 5998 | 1470 | 3071 | 1546 | 1755 |
+
+`batch_p2p` with random transfers (`bench_multinode.py --op batch_p2p`: 2 x W
+transfers of `bytes / W`, each between a random pair of ranks; NCCL with
+`batch_isend_irecv`; bf16, CUDA graphs, time in us):
+
+| Bytes | 1x1 pyccl | NCCL | 2x2 pyccl | NCCL |
+|---|---|---|---|---|
+| 4 KiB | 99 | 191 | 102 | 137 |
+| 1 MiB | 135 | 236 | 134 | 216 |
+| 16 MiB | 409 | 743 | 182 | 440 |
+| 64 MiB | 844 | 1635 | 694 | 981 |
+| 256 MiB | 2901 | 6089 | 2183 | 2118 |
 
 A send and receive of 256 MiB moves 94 GB/s in each direction on the two NICs.
 
@@ -1731,15 +1842,17 @@ Time in us:
 
 | Bytes | 1x1 send/recv default | minimum | 1x1 all_to_all default | minimum | 2x2 send/recv default | minimum | 2x2 all_to_all default | minimum |
 |---|---|---|---|---|---|---|---|---|
-| 4 KiB | 50 | 47 | 47 | 46 | 48 | 47 | 111 | 106 |
-| 1 MiB | 78 | 86 | 66 | 77 | 76 | 87 | 147 | 157 |
-| 16 MiB | 248 | 825 | 157 | 417 | 241 | 830 | 261 | 465 |
-| 256 MiB | 2843 | 13212 | 1493 | 6673 | 2827 | 13238 | 1756 | 7010 |
+| 4 KiB | 51 | 48 | 49 | 46 | 51 | 48 | 61 | 57 |
+| 1 MiB | 76 | 88 | 68 | 77 | 77 | 89 | 77 | 85 |
+| 16 MiB | 242 | 829 | 157 | 418 | 245 | 828 | 175 | 290 |
+| 256 MiB | 2834 | 13180 | 1463 | 6677 | 2835 | 13280 | 1517 | 3752 |
 
 With the default plan, the times are the same as in the table above. The
 minimum plan has 2 lanes in each direction in place of 16, so one large
 transfer moves about 20 GB/s in place of 94 GB/s. Small transfers cost the
-same.
+same. In a 2x2 `all_to_all`, the transfers to the two ranks of the other host
+move at the same time, so the minimum plan adds less time there (256 MiB:
+3752 us with the minimum plan, 1517 us with the default plan).
 
 `all_to_allv` on 2x2 hosts, with 13/16 of the input of each rank to rank 0
 and 1/16 to each other rank (bf16, CUDA graphs, time in us; the bytes are the
@@ -1747,15 +1860,15 @@ input of each rank):
 
 | Bytes | pyccl | NCCL |
 |---|---|---|
-| 1 MiB | 153 | 162 |
-| 4 MiB | 218 | 201 |
-| 16 MiB | 440 | 399 |
-| 64 MiB | 1319 | 1284 |
-| 256 MiB | 4969 | 4782 |
+| 1 MiB | 79 | 162 |
+| 4 MiB | 118 | 201 |
+| 16 MiB | 287 | 398 |
+| 64 MiB | 1126 | 1287 |
+| 256 MiB | 4482 | 4813 |
 
-The network parts take most of the time. They use the links of `batch_p2p`,
-which do one network transfer in each direction at a time, so rank 0
-receives from the two ranks of the other host one after the other.
+The network parts take most of the time. They use the links of `batch_p2p`:
+rank 0 receives from the two ranks of the other host at the same time, and
+the parts on the node move at the same time as the network parts.
 
 ## The c10d backend
 
@@ -2198,14 +2311,9 @@ all-reduce) has two entry barriers.
 - `all_to_allv` on the copy engine. Large parts use the SM kernel. A pull
   is possible: a sender stages part `q` in region `q` of its own scratch, and
   rank `q` pulls it, with `READY` and `DONE` for each pair.
-- Between nodes, the NVLink part and the network part of `all_to_allv` run
-  one after the other on one stream. They do not wait for each other, so they
-  can overlap on two streams.
 - A check that the two ranks of a pair give the same part size to
   `all_to_allv`. As with `send` and `recv`, different sizes can give a
   timeout or wrong data.
-- Between nodes: `batch_p2p` does the local transfers before the network
-  transfers, and does one network transfer in each direction at a time.
 - Links for many peers: the link plan limits the queue pairs and the memory,
   but each link still opens one device context and protection domain for each
   NIC. One context for each NIC and rank needs one registry of host mappings
@@ -2218,6 +2326,8 @@ all-reduce) has two entry barriers.
 - More than one CTA (lane) for each queue pair of a point-to-point link. A small
   link plan then keeps the bandwidth of one large transfer.
 - Zero-copy between nodes. Only `Communicator` reads a window directly.
+  Between nodes, a zero-copy send or receive is slower than the stage copies
+  (see "Send and receive between nodes").
 - A receive from any source between nodes, and in a CUDA graph capture. A
   network receive with no source needs links to all peers before the
   first send.
