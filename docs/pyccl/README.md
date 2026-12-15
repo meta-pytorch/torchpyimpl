@@ -56,7 +56,7 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 
 | Part | Size | Use |
 |---|---|---|
-| flags | `4 * 512 * world_size` int32, rounded up to 128 bytes | barriers and point-to-point flags |
+| flags | `6 * 512 * world_size` int32 and one 8-byte tag slot for each rank, rounded up to 128 bytes | barriers, point-to-point flags, zero-copy flags and tags |
 | scratch | `scratch_bytes` (default 256 MiB) | data of the algorithms |
 
 | Method | Semantics |
@@ -336,6 +336,67 @@ engine is faster for all five collectives. The copy engine has a larger fixed
 cost (about 10 us more at 16 MiB), but it moves the data faster over NVLink.
 The threshold comes from two GPUs. It is not measured with more GPUs.
 
+### Zero-copy exchange from a window
+
+The input of `all_gather`, `all_to_all` or `gather` can be in an open window
+of the communicator (see "Windows and one-sided transfers"). If the larger
+tensor is also 48 MiB or more (`WINDOW_MIN_BYTES`), the copy engine reads the
+input directly from the windows of the peers. There is no stage copy to the
+scratch, and no chunks:
+
+1. A ready kernel on the current stream writes a tag to each peer. The tag is
+   the window index and the byte offset of the input in the window. Then the
+   kernel does a barrier on flag phase 4 (`WINDOW_READY`), and compares the
+   tag of each peer with its own tag.
+2. On the side stream, `cuMemcpyDtoDAsync` copies the part of each peer from
+   the window of the peer to the output. At the same time, a copy kernel with
+   128 blocks copies the own part. For `gather`, only the root copies.
+3. On a third stream, a done kernel does a barrier on flag phase 5
+   (`WINDOW_DONE`). It starts after the copies of the rank. The current stream
+   waits for the side stream and for the done kernel.
+
+A peer reads the input only after the ready barrier. Thus the peer sees all
+writes to the input that come before the call on the stream. The call ends on
+the stream only after the done barrier, thus after all peers read the input.
+You can then write the input again on the same stream. CUDA graphs work, and
+the graph keeps the tag of the capture.
+
+These rules apply:
+
+- All ranks must give the input at the same place: the same window and the
+  same byte offset. If not, all ranks get a `PycclError`, for example "rank 1
+  gave a tensor in window 0 at byte offset 64, and this rank gave window 0 at
+  byte offset 0".
+- All ranks must give an input in a window, or no rank. A rank with an input
+  out of a window does the staged exchange, with barriers on other flag
+  phases. The ranks do not see the flags of the other path. Thus all ranks
+  stop at the deadline. The error names flag phase 4 or 5 and "a zero-copy
+  call". The output is never wrong with no error.
+- Do not deregister a window while a CUDA graph that reads it can replay.
+  The graph keeps the addresses of the windows of the peers.
+- Only `Communicator` reads windows directly. `MultiNodeCommunicator` does
+  the staged exchange.
+
+Two GB200 GPUs, CUDA graphs, time in us. The bytes are the larger tensor.
+"Staged" is the path with a stage copy: the SM kernel below 192 MiB, and the
+copy engine from 192 MiB. NCCL is 2.32.3, with tensors that are not
+registered.
+
+| Bytes   | all_gather window | all_gather staged | all_gather NCCL | all_to_all window | all_to_all staged | all_to_all NCCL |
+|---------|-----|-----|-----|-----|-----|-----|
+| 16 MiB  | 39  | 32  | 39  | 39  | 34  | 47  |
+| 32 MiB  | 48  | 47  | 55  | 50  | 50  | 68  |
+| 48 MiB  | 63  | 67  | 76  | 63  | 81  | 100 |
+| 64 MiB  | 87  | 90  | 95  | 73  | 95  | 124 |
+| 128 MiB | 121 | 151 | 171 | 121 | 165 | 221 |
+| 256 MiB | 212 | 261 | 319 | 211 | 289 | 412 |
+| 512 MiB | 394 | 470 | 607 | 395 | 647 | 790 |
+
+At 32 MiB, the two paths take the same time. Below 32 MiB, the staged SM
+kernel is faster, because the copy engine has a larger fixed cost. From
+48 MiB, the window path is faster than the staged path and than NCCL. The
+two barriers cost less than the stage copy and the barrier of each chunk.
+
 ### Send and receive
 
 One kernel does at most one send and one receive. Each block of the sender
@@ -354,7 +415,10 @@ before it, so the batch does not deadlock if the sends and receives match.
 
 The flag of block `b`, phase `p`, from rank `s` is at index
 `(p * 512 + b) * world_size + s` in the flag area. Phases 0 and 1 are the
-barriers. Phases 2 and 3 are `READY` and `DONE` of point-to-point. A rank sets a flag of a peer
+barriers. Phases 2 and 3 are `READY` and `DONE` of point-to-point. Phases 4
+and 5 are the ready and done barriers of a zero-copy exchange. After the
+flags, the flag area has one 8-byte slot for each source rank. The ready
+kernel of a zero-copy exchange writes its tag there. A rank sets a flag of a peer
 from 0 to 1 (CAS with release, system scope). The peer sets it back to 0 (CAS
 with acquire). Each flag has one writer for each value. A rank cannot set a flag
 again before the peer resets it, so no signal is lost.
@@ -422,7 +486,8 @@ A window of a closed communicator is not open, and a call with it raises
 A `Window` keeps the address of the window of each rank on the same node, the
 size of the window, and for each network peer a device table with
 the remote address, the remote key and the local key for each queue pair. It
-keeps no state of a call, so later zero-copy collectives can use it.
+keeps no state of a call. The zero-copy exchange reads the windows of the
+peers through these addresses (see "Zero-copy exchange from a window").
 
 ### Signal counters
 
@@ -1063,8 +1128,10 @@ failure of rank 0 stops the store too.
   `all_to_all` on many nodes needs a smaller `p2p_chunk_bytes`.
 - A two-shot with warp specialization, so that the push, the reduce and the copy
   overlap.
-- A copy engine exchange with no stage copy, for tensors in symmetric memory.
-  The peers could then read the input directly.
+- Zero-copy for `broadcast`, `scatter` and the reductions, and between nodes.
+  Only `all_gather`, `all_to_all` and `gather` on one node read a window
+  directly. A zero-copy all-reduce needs a two-shot that reads the windows of
+  the peers.
 - Backend: options (`pg_options`) and a receive from any source.
 - Split with shared resources (`splitShare=1`), to use less memory for many
   groups.

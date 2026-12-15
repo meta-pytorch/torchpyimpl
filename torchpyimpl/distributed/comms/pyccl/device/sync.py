@@ -17,9 +17,11 @@ from torchpyimpl.distributed.comms.pyccl.device import status as S
 
 GMEM = cute.AddressSpace.gmem
 FLAG_BLOCKS: int = 512
-PHASES: int = 4
+PHASES: int = 6
 P2P_READY: int = 2
 P2P_DONE: int = 3
+WINDOW_READY: int = 4
+WINDOW_DONE: int = 5
 
 
 @cute.jit
@@ -198,3 +200,8 @@ def spin_ns(ns: Int64) -> None:
 
 def flag_slots(world_size: int) -> int:
     return PHASES * FLAG_BLOCKS * world_size
+
+
+@cute.jit
+def args_addr(base: Int64, src: Any, world_size: cutlass.Constexpr[int]) -> Int64:
+    return base + Int64(4 * PHASES * FLAG_BLOCKS * world_size) + Int64(8) * Int64(src)
