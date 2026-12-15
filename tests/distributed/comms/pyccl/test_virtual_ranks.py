@@ -132,6 +132,7 @@ def _stress_worker(
         for comm in comms:
             comm._debug_delay = (rng.choice([0, 1, 2]), rng.randrange(0, 200_000))
             comm._algorithm = (*ALGORITHMS, None)[i % (len(ALGORITHMS) + 1)]
+            comm._exchange_blocks, comm._exchange_steps = ((None, None), (1, 3))[i % 2]
         _run_all(comms, streams, case, bufs)
     torch.cuda.synchronize()
     return [

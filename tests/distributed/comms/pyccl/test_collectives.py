@@ -112,6 +112,31 @@ def test_mixed_collectives_back_to_back_with_injected_delays(
         assert not bad, (rank, bad[:3])
 
 
+def _steps_worker(rank: int, size: int, store: dist.Store) -> list[Any]:
+    comm = _comm(rank, size, store)
+    comm._exchange_blocks = 1
+    comm._exchange_steps = 3
+    dtypes = (torch.bfloat16, torch.int32)
+    plan = []
+    for case in _cases.cases("exchange", size, dtypes, (4096, 70_001)):
+        xs = _cases.inputs(case, size)
+        plan.append((case, xs, _cases.prepare(case, rank, size, xs, comm.device)))
+    torch.cuda.synchronize()
+    for i, (case, _, b) in enumerate(plan):
+        late = (rank == case.root) == (i % 2 == 0)
+        comm._debug_delay = (0, 50_000) if late else (2, 0)
+        _cases.run(comm, case, b)
+    torch.cuda.synchronize()
+    return [_cases.check(case, rank, size, xs, b)["mismatch"] for case, xs, b in plan]
+
+
+def test_exchange_steps_with_injected_delays(tmp_path: pathlib.Path) -> None:
+    per_rank = _world.run(_steps_worker, _world.world_size(), tmp_path)
+    for rank, mismatches in enumerate(per_rank):
+        bad = [(i, m) for i, m in enumerate(mismatches) if m is not None]
+        assert not bad, (rank, bad[:3])
+
+
 def _graph_worker(
     rank: int, size: int, store: dist.Store, replays: int, copy_engine: bool
 ) -> list[Any]:
