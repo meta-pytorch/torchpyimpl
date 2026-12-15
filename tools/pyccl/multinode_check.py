@@ -156,10 +156,19 @@ def graphs(c: Checker) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sizes", type=int, nargs="*", default=list(SIZES))
+    parser.add_argument(
+        "--interleave",
+        action="store_true",
+        help="give rank r of node m the label r * nodes + m",
+    )
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     local_rank = int(os.environ["LOCAL_RANK"])
+    if args.interleave:
+        local_size = int(os.environ["LOCAL_WORLD_SIZE"])
+        nodes = world_size // local_size
+        rank = local_rank * nodes + rank // local_size
     torch.cuda.set_device(local_rank)
     store = dist.TCPStore(
         os.environ["MASTER_ADDR"],
@@ -216,6 +225,18 @@ def main() -> int:
                 x = inputs[rank].cuda()
                 comm.broadcast(x, root)
                 c.check(f"broadcast/{dtype}/{n}/{root}", x, inputs[root])
+                out = torch.zeros(w * n, dtype=dtype, device=comm.device)
+                comm.gather(out if rank == root else None, inputs[rank].cuda(), root)
+                expect = torch.cat(inputs) if rank == root else torch.zeros_like(out)
+                c.check(f"gather/{dtype}/{n}/{root}", out, expect)
+                whole = torch.cat(inputs[root:] + inputs[:root])
+                part = torch.zeros(n, dtype=dtype, device=comm.device)
+                comm.scatter(part, whole.cuda() if rank == root else None, root)
+                c.check(
+                    f"scatter/{dtype}/{n}/{root}",
+                    part,
+                    whole[rank * n : (rank + 1) * n],
+                )
     for dtype in (torch.bfloat16, torch.float32):
         n = (64 << 20) // dtype.itemsize // w
         inputs = [make(r, w * n, dtype, ReduceOp.SUM) for r in range(w)]

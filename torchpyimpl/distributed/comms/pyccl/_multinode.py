@@ -208,12 +208,12 @@ class MultiNodeCommunicator:
         self._place = {
             r: (m, ranks.index(r)) for m, ranks in enumerate(topo.nodes) for r in ranks
         }
-        self._order_index = torch.tensor(
-            [
-                topo.nodes[m][l]
-                for l in range(self.local_size)
-                for m in range(self.nodes)
-            ],
+        order = [
+            topo.nodes[m][l] for l in range(self.local_size) for m in range(self.nodes)
+        ]
+        self._order_index = torch.tensor(order, dtype=torch.int64, device=self.device)
+        self._rail_position = torch.tensor(
+            [order.index(r) for r in range(world_size)],
             dtype=torch.int64,
             device=self.device,
         )
@@ -370,15 +370,17 @@ class MultiNodeCommunicator:
             self._local().gather(output, input, root)
             return
         self._check_root("gather", root)
-        if self.rank != root:
+        if self.rank == root:
+            if output is None:
+                raise ValueError("gather: the root needs an output tensor")
+            self._check("gather", output, input)
+            self._check_sizes("gather", output, input)
+        else:
+            self._check("gather", input)
             output = None
-        elif output is None:
-            raise ValueError("gather: the root needs an output tensor")
-        if output is None:
-            output = torch.empty(
-                self.world_size * input.numel(), dtype=input.dtype, device=self.device
-            )
-        self.all_gather(output, input)
+        if input.numel():
+            with torch.cuda.device(self._index):
+                self._lean_gather(output, input.view(-1), root)
 
     def scatter(
         self, output: torch.Tensor, input: torch.Tensor | None, root: int
@@ -387,21 +389,17 @@ class MultiNodeCommunicator:
             self._local().scatter(output, input, root)
             return
         self._check_root("scatter", root)
-        n = output.numel()
-        if self.rank != root:
-            input = None
-        elif input is None:
-            raise ValueError("scatter: the root needs an input tensor")
-        if input is None:
-            input = torch.empty(
-                self.world_size * n, dtype=output.dtype, device=self.device
-            )
-        else:
-            self._check("scatter", input)
+        if self.rank == root:
+            if input is None:
+                raise ValueError("scatter: the root needs an input tensor")
+            self._check("scatter", output, input)
             self._check_sizes("scatter", input, output)
-            input = input.clone()
-        self.broadcast(input, root)
-        output.view(-1).copy_(input.view(-1)[self.rank * n : (self.rank + 1) * n])
+        else:
+            self._check("scatter", output)
+            input = None
+        if output.numel():
+            with torch.cuda.device(self._index):
+                self._lean_scatter(output.view(-1), input, root)
 
     def all_to_all(self, output: torch.Tensor, input: torch.Tensor) -> None:
         if self.nodes == 1:
@@ -568,6 +566,64 @@ class MultiNodeCommunicator:
             0, self._order_index, gathered.view(-1, n)
         )
 
+    def _lean_gather(
+        self, output: torch.Tensor | None, input: torch.Tensor, root: int
+    ) -> None:
+        topo = self.topology
+        root_node, root_local = self._place[root]
+        n = input.numel()
+        if topo.node != root_node:
+            self.batch_p2p([(input, topo.nodes[root_node][topo.local_rank])], [])
+            return
+        if self.local is None and output is not None:
+            parts = output.view(-1)
+        else:
+            parts = torch.empty(self.nodes * n, dtype=input.dtype, device=self.device)
+        recvs = [
+            (parts[m * n : (m + 1) * n], topo.nodes[m][topo.local_rank])
+            for m in range(self.nodes)
+            if m != root_node
+        ]
+        self.batch_p2p([], recvs)
+        parts[root_node * n : (root_node + 1) * n].copy_(input)
+        if self.local is None:
+            return
+        gathered = None
+        if output is not None:
+            gathered = torch.empty(
+                self.world_size * n, dtype=input.dtype, device=self.device
+            )
+        self.local.gather(gathered, parts, root_local)
+        if output is not None and gathered is not None:
+            output.view(self.world_size, n).index_copy_(
+                0, self._order_index, gathered.view(-1, n)
+            )
+
+    def _lean_scatter(
+        self, output: torch.Tensor, input: torch.Tensor | None, root: int
+    ) -> None:
+        topo = self.topology
+        root_node, root_local = self._place[root]
+        n = output.numel()
+        if topo.node != root_node:
+            self.batch_p2p([], [(output, topo.nodes[root_node][topo.local_rank])])
+            return
+        if self.local is None and input is not None:
+            parts = input.view(-1)
+        else:
+            parts = torch.empty(self.nodes * n, dtype=output.dtype, device=self.device)
+            ordered = None
+            if input is not None:
+                ordered = self._rail_order(input.view(-1), n)
+            self._local().scatter(parts, ordered, root_local)
+        sends = [
+            (parts[m * n : (m + 1) * n], topo.nodes[m][topo.local_rank])
+            for m in range(self.nodes)
+            if m != root_node
+        ]
+        self.batch_p2p(sends, [])
+        output.copy_(parts[root_node * n : (root_node + 1) * n])
+
     def _reduce_scatter(
         self, output: torch.Tensor, input: torch.Tensor, op: ReduceOp, scale: float
     ) -> None:
@@ -584,9 +640,16 @@ class MultiNodeCommunicator:
                     rail[m * n : (m + 1) * n], blocks[m], level_one
                 )
         else:
-            ordered = input.view(self.world_size, n).index_select(0, self._order_index)
+            ordered = self._rail_order(input, n)
             self.local.reduce_scatter(rail, ordered.view(-1), level_one)
         self._net_reduce_scatter(output, rail, op, scale)
+
+    def _rail_order(self, flat: torch.Tensor, n: int) -> torch.Tensor:
+        ordered = torch.empty_like(flat)
+        ordered.view(self.world_size, n).index_copy_(
+            0, self._rail_position, flat.view(self.world_size, n)
+        )
+        return ordered
 
     def _net_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
         shard = input.numel()
