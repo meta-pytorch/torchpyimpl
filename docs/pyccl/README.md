@@ -24,6 +24,7 @@ torchpyimpl/distributed/comms/pyccl/
     two_shot.py        two-shot all-reduce kernel
     reduce_scatter.py  reduce-scatter and reduce kernel
     exchange.py        all-gather, all-to-all, broadcast, gather, scatter
+    all_to_allv.py     all-to-all with parts of different sizes
     copy_engine.py     stage and barrier kernels for the copy engine exchanges
     p2p.py             send and receive kernel
     net_p2p.py         send and receive kernel between nodes
@@ -66,6 +67,8 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 | `reduce_scatter(output, input, op, factor=None)` | `input` has `W * output.numel()` elements. `output` can be fp32 for a bf16, fp16 or fp8 `input` |
 | `all_gather(output, input)` | `output` has `W * input.numel()` elements |
 | `all_to_all(output, input)` | equal parts of `numel / W` elements |
+| `all_to_allv(output, input, output_splits, input_splits)` | parts of different sizes. Part `q` of `input` (`input_splits[q]` elements) goes to rank `q`. Part `p` of `output` (`output_splits[p]` elements) comes from rank `p`. A part can have 0 elements |
+| `all_to_allv_list(outputs, inputs)` | the same with one tensor for each rank: `inputs[q]` goes to rank `q`, and `outputs[p]` comes from rank `p` |
 | `broadcast(tensor, root)` | in place |
 | `gather(output, input, root)` | `output` only on the root, `None` on the other ranks |
 | `scatter(output, input, root)` | `input` only on the root, `None` on the other ranks |
@@ -189,13 +192,15 @@ regions of the same size. Region `s` of each half is written only by rank `s`:
   own region).
 - Two-shot writes its results to region `rank` of the OUT half of its peers,
   after barrier 0. It reads the OUT half after barrier 1.
-- A send writes region `rank` of the IN half of the receiver.
+- A send writes region `rank` of the IN half of the receiver. An
+  `all_to_allv` does the same for each receiver.
 
 A rank writes a region only after the owner has read the previous data in it:
 
 - A collective ends on a rank only after barrier 1, and each peer gives barrier
   1 after it reads its IN half.
-- A send ends only when the receiver gives `DONE`, after its copy.
+- A send ends only when the receiver gives `DONE`, after its copy. A step of
+  `all_to_allv` ends only when all its receivers give `DONE`.
 - The OUT half is written only after barrier 0 of the next two-shot call. The
   owner gives that barrier after it has read its OUT half in the previous call.
 
@@ -213,7 +218,8 @@ kernel with one element in each vector.
 All decisions (algorithm, vector width, chunks, grid) come from the sizes only,
 never from a pointer. Thus all ranks launch the same kernels with the same
 grids. A tensor that is not aligned for the selected vector width goes through
-an aligned staging buffer.
+an aligned staging buffer. `all_to_allv` is different, because each rank knows
+only its own sizes (see "All-to-all with parts of different sizes").
 
 Each block of a grid works on the vectors `v` where `v mod (blocks * threads)`
 is in the range of that block. All ranks use the same grid for the same size.
@@ -410,6 +416,108 @@ rank `rank + k` and the `j`-th receive from rank `rank - k` (modulo
 `world_size`). All ranks run the rounds in the same order, and the two sides of
 a transfer are in the same round. A round waits only for rounds that come
 before it, so the batch does not deadlock if the sends and receives match.
+
+### All-to-all with parts of different sizes
+
+`all_to_allv` and `all_to_allv_list` use one kernel launch for each chunk step,
+for all peers. Each rank knows only its own sizes. The size of the part from
+rank `s` to rank `d` is `input_splits[d]` on `s` and `output_splits[s]` on `d`.
+These two numbers must be equal, so the two ranks of a pair agree on all
+decisions that come from the size of the pair. They do not know the sizes of
+the other pairs. Thus the kernel cannot use the barriers of the other
+collectives, and the ranks can launch different grids.
+
+The kernel uses the point-to-point flags `READY` and `DONE` for each pair:
+
+1. Chunk `k` of a part is bytes `[k * slot, (k + 1) * slot)` of the part. A rank
+   launches step `k` for each `k` below its largest chunk count. A pair has its
+   chunk `k` in step `k` on both ranks.
+2. A chunk of `n` bytes gets `blocks(n)` blocks: one for each 8 KiB, at most
+   128 (`MAX_PAIR_BLOCKS`). Block `j` of the pair copies the 16-byte lines `l`
+   with `l // 512 mod blocks(n) = j`. The first blocks of the grid do the
+   pairs with peers: their count is the largest block count of these pairs in
+   the step on this rank. More blocks after them copy the own part from the
+   input to the output, with no scratch and no flags.
+3. Each block `j` writes its lines of each chunk to IN region `rank` of the
+   receiver, and sets `READY` (block `j`, source `rank`) on the receiver.
+4. For each sender `p`, block `j` waits for `READY` from `p`, copies its lines
+   from IN region `p` to the output, and sets `DONE` (block `j`, source `rank`)
+   on `p`.
+5. For each receiver, block `j` waits for `DONE`. Then the block ends.
+
+Grid block `j` does block `j` of each pair that has more than `j` blocks. Both
+ranks of a pair compute `blocks(n)` from the same `n`, so block `j` of the
+sender and block `j` of the receiver copy the same lines. A rank sends to
+`rank + 1`, `rank + 2`, ... and receives from `rank - 1`, `rank - 2`, ... in
+that order, so that the ranks do not all write to the same peer at the same
+time.
+
+The kernel cannot deadlock. Step 3 does not wait: a sender sets `READY` of a
+block only after it got `DONE` for the previous chunk with that block, and the
+receiver resets `READY` before it gives `DONE`. Step 4 waits only for step 3
+of the same chunk step on the sender, and step 5 waits only for step 4 on the
+receiver. A rank starts step `k + 1` only after step `k` ends. Thus, by
+induction on `k`, each rank that has step `k` completes it. A grid has at
+most 128 blocks for the peers and 128 blocks for the own part. The kernel
+uses 62 registers, so 2 blocks of 512 threads fit on an SM, and all blocks
+of a grid fit on a GB200 (152 SMs) at one time. `batch_p2p` uses
+the same flags. A sender resets each `DONE` of a call before the call ends,
+and a receiver sets `DONE` only after a `READY` of the same call. Thus a flag
+of a previous call never stops a new call.
+
+The scratch rules are the rules of a send. A sender writes only IN region
+`rank` of its receivers. A step ends on the sender only after `DONE` from
+each receiver, so the next step or the next call writes the region only after
+the receiver copied it.
+
+The copy unit is a local decision of each side. A side uses 16 bytes when its
+addresses and the chunk size are multiples of 16, else 8, 4, 2 or 1 bytes. The scratch regions are 16-byte aligned. The lines of a block do not
+depend on the unit, so the two sides of a pair can use different units, and a
+part that is not aligned needs no staging buffer. With 16-byte units, a
+thread loads 8 of its lines and then stores them (`UNROLL`). A unit of less
+than 16 bytes loads all units of a line and then stores them.
+
+The outputs must not overlap the inputs: block `j` can write an output part
+while another block still sends an input part from the same bytes.
+`all_to_allv` and `all_to_allv_list` give `ValueError` when an output overlaps
+an input. The check sorts the `2 * W` address ranges, so it costs
+`O(W log W)` for large nodes too. `input_splits[rank]` must be equal to
+`output_splits[rank]`. The own part has its own blocks, because in the blocks
+of the peers its copy was on the path between the flags.
+
+Two GB200 GPUs, bf16 rows of 4 KiB, CUDA graphs, time in us, median of 5
+rounds (`benchmarks/comms/pyccl/bench_all_to_allv.py --graph --step 2`). The
+bytes are the input of each rank. "Uniform" sends equal parts. "Skewed" sends
+75% of the rows of each rank to rank 0, as in a mixture of experts with one
+busy expert. "Old route" is the route of the backend before `all_to_allv`:
+`batch_p2p` with the peers and a local copy. NCCL is `all_to_all_single`
+with split sizes, NCCL 2.32.6.
+
+| Bytes | uniform pyccl | old route | NCCL | skewed pyccl | old route | NCCL |
+|---|---|---|---|---|---|---|
+| 1 MiB | 20.9 | 21.5 | 20.1 | 21.4 | 21.8 | 20.2 |
+| 4 MiB | 22.2 | 24.6 | 25.8 | 23.5 | 24.2 | 25.7 |
+| 16 MiB | 32.4 | 35.2 | 52.0 | 36.9 | 40.3 | 45.9 |
+| 64 MiB | 76.5 | 94.3 | 127.4 | 99.0 | 122.6 | 124.6 |
+| 256 MiB | 266 | 368 | 417 | 389 | 525 | 455 |
+
+From 4 MiB, `all_to_allv` is faster than NCCL and than the old route. At 1
+and 2 MiB, it takes up to 1.6 us more than NCCL or the old route. Uniform `all_to_allv` is also
+faster than the equal-part `all_to_all` of the exchange kernel (94 us at
+64 MiB), because its copy loop has 8 loads in flight for each thread.
+
+These changes made the kernel faster:
+
+- A copy loop with 8 loads before 8 stores. With 1 load in flight for each
+  thread, the best block count gave 104 us at 64 MiB, and the old route took
+  95 us. With 4 loads the kernel took 92 us, and with 8 loads 87 us.
+- At most 128 blocks for each pair. With 4 loads in flight, 512 blocks were
+  slower at all sizes. 256 blocks were slower up to 64 MiB (31 us in place
+  of 25 us at 4 MiB) and 3% faster from 128 MiB. 64 blocks were slower from
+  8 MiB.
+- Separate blocks for the own part. In the blocks of the peers, a 2 MiB
+  skewed call took 23.4 us, and NCCL took 21.3 us. A 256 MiB uniform call
+  took 305 us, and with separate blocks it takes 266 us.
 
 ### Barriers
 
@@ -880,6 +988,11 @@ The results are the same on all ranks.
   `Communicator` first. Then it sends the transfers to other nodes on links
   (see the next section).
 - `all_to_all` is a `batch_p2p` with each peer and a local copy.
+- `all_to_allv` and `all_to_allv_list` send the parts for the ranks of the
+  same node, and the own part, with one `all_to_allv_list` of the local
+  `Communicator`. Then they send the other parts on links, as `batch_p2p`
+  does. Parts of 0 elements are not sent. With one rank on each node, the own
+  part is a local copy.
 
 The pipelined reduce-scatter and all-gather have the same windows, lag and
 slots as the all-reduce, but no second phase. Thus they send a credit (a
@@ -955,14 +1068,14 @@ pyccl reads the NCCL names from the environment and then from
 - `tools/pyccl/multinode_check.py` runs with torchrun on more than one host.
   It compares each collective with `testing.contract_levels` and checks that
   all ranks have the same result. It also checks `gather` and `scatter` with
-  each root, `all_to_all`, random `batch_p2p` sets and an `all_to_all` in a
-  CUDA graph. With `--interleave`, rank `r` of node `m` gets the label
+  each root, `all_to_all`, random `batch_p2p` sets, `all_to_allv` with random
+  split sizes, and an `all_to_all` and an `all_to_allv` in a CUDA graph. With `--interleave`, rank `r` of node `m` gets the label
   `r * nodes + m`, so that no node has a contiguous range of ranks.
 - `tools/pyccl/multinode_training.py` trains a model with DDP and with FSDP2 on
   pyccl and on NCCL, with torchrun on more than one host.
 - `benchmarks/comms/pyccl/bench_multinode.py` compares the time of
-  `all_reduce`, `reduce_scatter`, `all_gather`, `all_to_all` and a send and
-  receive (`--op`) with NCCL.
+  `all_reduce`, `reduce_scatter`, `all_gather`, `all_to_all`, a skewed
+  `all_to_allv` and a send and receive (`--op`) with NCCL.
 - A unit test simulates the rounds of random transfer sets and checks that no
   rank waits forever.
 
@@ -1013,6 +1126,22 @@ the given bytes), and `all_to_all` (bf16, CUDA graphs, time in us):
 
 A send and receive of 256 MiB moves 94 GB/s in each direction on the two NICs.
 
+`all_to_allv` on 2x2 hosts, with 13/16 of the input of each rank to rank 0
+and 1/16 to each other rank (bf16, CUDA graphs, time in us; the bytes are the
+input of each rank):
+
+| Bytes | pyccl | NCCL |
+|---|---|---|
+| 1 MiB | 153 | 162 |
+| 4 MiB | 218 | 201 |
+| 16 MiB | 440 | 399 |
+| 64 MiB | 1319 | 1284 |
+| 256 MiB | 4969 | 4782 |
+
+The network parts take most of the time. They use the links of `batch_p2p`,
+which do one network transfer in each direction at a time, so rank 0
+receives from the two ranks of the other host one after the other.
+
 ## The c10d backend
 
 `torchpyimpl/distributed/backends/pyccl` is a c10d backend with the name
@@ -1034,7 +1163,8 @@ Each process group gets its own `MultiNodeCommunicator`. On one node, it is a
 | `all_gather`, `gather`, `reduce_scatter`, `scatter` with lists | the collective on a flat buffer, and a copy to or from the list |
 | `all_gather` with parts of different sizes | `batch_p2p` |
 | `all_to_all_single` with equal parts | `all_to_all` |
-| `all_to_all_single` with split sizes, `all_to_all` with lists | `batch_p2p` and a local copy |
+| `all_to_all_single` with split sizes | `all_to_allv`. The split sizes count rows, so the backend multiplies them by the elements of a row |
+| `all_to_all` with lists | `all_to_allv_list` on byte views of the tensors, so the tensors can have different dtypes |
 | `send`, `recv`, `batch_isend_irecv` | `batch_p2p`. In a coalescing window, the backend keeps the transfers and starts them at `end_coalescing` |
 | `barrier` | `barrier`, and the host waits for it |
 
@@ -1121,7 +1251,15 @@ failure of rank 0 stops the store too.
 
 ## Not yet in pyccl
 
-- All-to-all with parts of different sizes.
+- `all_to_allv` on the copy engine. Large parts use the SM kernel. A pull
+  is possible: a sender stages part `q` in region `q` of its own scratch, and
+  rank `q` pulls it, with `READY` and `DONE` for each pair.
+- Between nodes, the NVLink part and the network part of `all_to_allv` run
+  one after the other on one stream. They do not wait for each other, so they
+  can overlap on two streams.
+- A check that the two ranks of a pair give the same part size to
+  `all_to_allv`. As with `send` and `recv`, different sizes can give a
+  timeout or wrong data.
 - Between nodes: `batch_p2p` does the local transfers before the network
   transfers, and does one network transfer in each direction at a time.
 - Links for many peers: each peer uses 32 MiB and 32 queue pairs. A large

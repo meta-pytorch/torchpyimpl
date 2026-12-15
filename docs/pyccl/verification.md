@@ -262,6 +262,53 @@ call used the path.
   different offset. Both ranks must get an error. The error names the zero-copy
   call, or the two byte offsets.
 
+## All-to-all with parts of different sizes
+
+`test_all_to_allv.py` checks `all_to_allv` and `all_to_allv_list`. The
+contract is the copy of each part, bit for bit. The inputs are random bytes,
+so every bit pattern of each dtype occurs, also NaN patterns.
+
+- Six split patterns: equal parts, skewed parts (random weights to the third
+  power), random parts with zeros (rank 0 sends nothing and rank `W - 1`
+  receives nothing), only the own part, all parts empty, and parts up to two
+  scratch regions, so that the pairs need 0 to 3 chunk steps and the ranks
+  launch different numbers of steps. The scratch is 256 KiB.
+- Five dtypes (bf16, uint8, fp32, int64, fp8), and tensors at element offsets
+  0 to 3 that are different on each rank. The list form puts each part in its
+  own tensor at its own offset. Thus the two sides of a pair often use
+  different copy units.
+- Guard bands around each tensor.
+- Three ways: `Communicator`, `MultiNodeCommunicator` on one node, and one
+  node for each GPU (the network parts and the own copy).
+- Virtual ranks with W = 3, 5 and 8.
+- A slow sender and a slow receiver: one rank waits 2 ms before its writes
+  (debug phase 0), or after `READY` and before each copy (debug phase 1),
+  in six calls of four steps with no host synchronization. On 2 GPUs and on
+  3 virtual ranks. A receiver that copies before `READY` copies the
+  previous chunk. A receiver that gives `DONE` before its copy lets the
+  sender write the next chunk over the chunk that it did not copy yet. A
+  rank that does not wait for a flag at all does not reset it, so the next
+  signal of the peer stops at the deadline.
+- 60 random calls on 3 and 4 virtual ranks, with random delays at the three
+  debug phases. One call in three is a `batch_p2p` ring, which uses the same
+  flags.
+- A CUDA graph with four `all_to_allv` calls (one in the list form, one with
+  several steps) and an `all_reduce`, replayed four times with new inputs,
+  with eager calls between the replays. In the three ways.
+- The block count of a pair, and the errors for bad split sizes, a different
+  own part, different dtypes and an output that overlaps the input. For the
+  list form: the same tensor in both lists, and an input at one peer index
+  that overlaps the output at another index (3 virtual ranks). A CPU test
+  checks the sort of the address ranges with W = 72: adjacent ranges and
+  empty tensors do not overlap, and outputs that overlap only each other are
+  not an error.
+
+The backend tests check `all_to_all_single` with split sizes (rows of 4
+elements, and 1-D tensors with parts of 0 elements) and `all_to_all` with
+lists of tensors of different sizes. `tools/pyccl/multinode_check.py` checks
+`all_to_allv` between two hosts, where the parts on the same host use the
+new kernel. `--uneven-only` runs only these checks.
+
 ## Failures
 
 Each spin has a deadline. `test_failures.py` leaves out one rank and checks
@@ -371,6 +418,19 @@ python tools/pyccl/mutation_check.py -k p2p
 | Zero-copy: the done barrier does not wait for the pulls | `test_window_barriers_order_the_pulls` |
 | Zero-copy: no check of the window and the offset | `test_ranks_that_disagree_get_an_error[offset]` |
 | Zero-copy: `all_to_all` pulls the piece of rank 0 | `test_window_inputs_match_the_contract` |
+| All-to-allv: the receiver does not wait for `READY` | `test_all_to_allv_flags_order_the_copies*[sender]` (deadline) |
+| All-to-allv: the sender does not wait for `DONE` | `test_all_to_allv_flags_order_the_copies*[receiver]` (deadline) |
+| All-to-allv: the receiver copies before it waits for `READY` | `test_all_to_allv_flags_order_the_copies*[sender]` |
+| All-to-allv: the receiver gives `DONE` before its copy | `test_all_to_allv_flags_order_the_copies*[receiver]` |
+| All-to-allv: the receiver reads the region of rank 0 | `test_all_to_allv_on_virtual_ranks` |
+| All-to-allv: the sender writes region 0 | `test_all_to_allv_on_virtual_ranks` |
+| All-to-allv: the own part is not copied | `test_all_to_allv_matches_the_inputs[local]` |
+| All-to-allv: the copy unit ignores the size | `test_all_to_allv_matches_the_inputs[local]` |
+| All-to-allv: the last line writes one unit too many | `test_all_to_allv_matches_the_inputs[local]` (guard bands) |
+| All-to-allv: each step sends the first chunk | `test_all_to_allv_matches_the_inputs[local]` |
+| All-to-allv: the receive blocks come from the slot size | `test_all_to_allv_matches_the_inputs[local]` (deadline) |
+| All-to-allv: one rank on each node does not copy the own part | `test_all_to_allv_matches_the_inputs[network]` |
+| All-to-allv: the backend counts split sizes in elements, not rows | `test_data_movement_matches_the_inputs` |
 
 Run the mutation check when you change a kernel, the communicator or the oracle.
 Add a change to the list when you add a kernel.

@@ -25,10 +25,14 @@ from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.comms.pyccl import _ops
 from torchpyimpl.distributed.comms.pyccl._communicator import (
     _device_index,
+    check_own_part,
+    check_part_lists,
     Communicator,
     DEFAULT_SCRATCH_BYTES,
     DEFAULT_TIMEOUT,
+    overlaps,
     p2p_rounds,
+    part_bytes,
 )
 from torchpyimpl.distributed.comms.pyccl._groups import (
     shrink_tag,
@@ -516,6 +520,63 @@ class MultiNodeCommunicator:
         peers = [p for p in range(self.world_size) if p != self.rank]
         self.batch_p2p([(ins[p], p) for p in peers], [(outs[p], p) for p in peers])
         outs[self.rank].copy_(ins[self.rank])
+
+    def all_to_allv(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_splits: Sequence[int],
+        input_splits: Sequence[int],
+    ) -> None:
+        if self.nodes == 1:
+            self._local().all_to_allv(output, input, output_splits, input_splits)
+            return
+        self._check("all_to_allv", output, input)
+        if output.dtype != input.dtype:
+            raise TypeError("all_to_allv: the tensors must have the same dtype")
+        w, rank = self.world_size, self.rank
+        part_bytes("all_to_allv", "output", output, output_splits, w)
+        part_bytes("all_to_allv", "input", input, input_splits, w)
+        check_own_part("all_to_allv", rank, input_splits[rank], output_splits[rank])
+        if overlaps([output], [input]):
+            raise ValueError("all_to_allv: the output must not overlap the input")
+        outs = list(output.view(-1).split(list(output_splits)))
+        ins = list(input.view(-1).split(list(input_splits)))
+        self._all_to_allv(outs, ins)
+
+    def all_to_allv_list(
+        self, outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor]
+    ) -> None:
+        if self.nodes == 1:
+            self._local().all_to_allv_list(outputs, inputs)
+            return
+        check_part_lists("all_to_allv_list", outputs, inputs, self.world_size)
+        self._check("all_to_allv_list", *outputs, *inputs)
+        rank = self.rank
+        check_own_part(
+            "all_to_allv_list", rank, inputs[rank].numel(), outputs[rank].numel()
+        )
+        if overlaps(outputs, inputs):
+            raise ValueError(
+                "all_to_allv_list: the outputs must not overlap the inputs"
+            )
+        self._all_to_allv([t.view(-1) for t in outputs], [t.view(-1) for t in inputs])
+
+    def _all_to_allv(self, outs: list[torch.Tensor], ins: list[torch.Tensor]) -> None:
+        rank = self.rank
+        mine = self.topology.nodes[self.topology.node]
+        with torch.cuda.device(self._index):
+            if self.local is not None:
+                self.local.all_to_allv_list(
+                    [outs[r] for r in mine], [ins[r] for r in mine]
+                )
+            elif outs[rank].numel():
+                outs[rank].copy_(ins[rank])
+            others = [p for p in range(self.world_size) if p not in mine]
+            sends = [(ins[p], p) for p in others if ins[p].numel()]
+            recvs = [(outs[p], p) for p in others if outs[p].numel()]
+            if sends or recvs:
+                self._net_p2p(sends, recvs)
 
     def send(self, tensor: torch.Tensor, peer: int) -> None:
         self.batch_p2p([(tensor, peer)], [])

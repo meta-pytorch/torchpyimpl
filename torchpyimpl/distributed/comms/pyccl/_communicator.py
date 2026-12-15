@@ -39,6 +39,7 @@ from torchpyimpl.distributed.comms.pyccl._status import (
 )
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
 from torchpyimpl.distributed.comms.pyccl.algorithms import (
+    all_to_allv as uneven,
     copy_engine,
     exchange,
     one_shot,
@@ -320,6 +321,51 @@ class Communicator:
             )
         nbytes = _nbytes(input) // self.world_size
         self._run(self._exchange, Pattern.ALL_TO_ALL, 0, input, output, nbytes, 1, 1)
+
+    def all_to_allv(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_splits: Sequence[int],
+        input_splits: Sequence[int],
+    ) -> None:
+        self._check("all_to_allv", output, input)
+        if output.dtype != input.dtype:
+            raise TypeError("all_to_allv: the tensors must have the same dtype")
+        w, rank = self.world_size, self.rank
+        recv = part_bytes("all_to_allv", "output", output, output_splits, w)
+        send = part_bytes("all_to_allv", "input", input, input_splits, w)
+        check_own_part("all_to_allv", rank, input_splits[rank], output_splits[rank])
+        if overlaps([output], [input]):
+            raise ValueError("all_to_allv: the output must not overlap the input")
+        self._run(
+            self._all_to_allv,
+            starts(input.data_ptr(), send),
+            send,
+            starts(output.data_ptr(), recv),
+            recv,
+        )
+
+    def all_to_allv_list(
+        self, outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor]
+    ) -> None:
+        check_part_lists("all_to_allv_list", outputs, inputs, self.world_size)
+        self._check("all_to_allv_list", *outputs, *inputs)
+        rank = self.rank
+        check_own_part(
+            "all_to_allv_list", rank, inputs[rank].numel(), outputs[rank].numel()
+        )
+        if overlaps(outputs, inputs):
+            raise ValueError(
+                "all_to_allv_list: the outputs must not overlap the inputs"
+            )
+        self._run(
+            self._all_to_allv,
+            [t.data_ptr() for t in inputs],
+            [_nbytes(t) for t in inputs],
+            [t.data_ptr() for t in outputs],
+            [_nbytes(t) for t in outputs],
+        )
 
     def broadcast(self, tensor: torch.Tensor, root: int) -> None:
         self._check("broadcast", tensor)
@@ -997,6 +1043,43 @@ class Communicator:
             stream,
         )
 
+    def _all_to_allv(
+        self, src: list[int], send: list[int], dst: list[int], recv: list[int]
+    ) -> None:
+        kernel = self._kernel(uneven)
+        rank, slot = self.rank, self._slot_bytes
+        steps = -(-max(*send, *recv) // slot)
+        if not steps:
+            return
+        stream = self._stream()
+        for k in range(steps):
+            start = k * slot
+            send_now = [min(slot, max(0, n - start)) for n in send]
+            recv_now = [min(slot, max(0, n - start)) for n in recv]
+            send_blocks = [uneven.blocks(n) for n in send_now]
+            recv_blocks = [uneven.blocks(n) for n in recv_now]
+            own = send_blocks[rank]
+            send_blocks[rank] = recv_blocks[rank] = 0
+            own_first = max(*send_blocks, *recv_blocks)
+            send_blocks[rank] = recv_blocks[rank] = own
+            kernel(
+                tuple(p + start for p in src),
+                tuple(send_now),
+                tuple(send_blocks),
+                tuple(p + start for p in dst),
+                tuple(recv_now),
+                tuple(recv_blocks),
+                self._scratch_ptr,
+                self._flag_ptr,
+                rank,
+                slot,
+                own_first,
+                self._timeout_ns,
+                *self._debug_delay,
+                max(1, own_first + own),
+                stream,
+            )
+
     def _barrier(self) -> None:
         stream = self._stream()
         kernel = self._kernel(exchange, VEC_BYTES, Pattern.ALL_GATHER)
@@ -1120,6 +1203,68 @@ def _load(module: ModuleType, args: tuple[Any, ...]) -> Callable[..., None]:
 
 def _nbytes(t: torch.Tensor) -> int:
     return t.numel() * t.element_size()
+
+
+def part_bytes(
+    name: str, which: str, tensor: torch.Tensor, splits: Sequence[int], world_size: int
+) -> list[int]:
+    if len(splits) != world_size or any(n < 0 for n in splits):
+        raise ValueError(
+            f"{name}: {which}_splits must have {world_size} sizes of 0 or more "
+            f"elements, got {list(splits)}"
+        )
+    if sum(splits) != tensor.numel():
+        raise ValueError(
+            f"{name}: {which}_splits add up to {sum(splits)} elements, but the "
+            f"{which} has {tensor.numel()}"
+        )
+    return [int(n) * tensor.element_size() for n in splits]
+
+
+def starts(base: int, sizes: list[int]) -> list[int]:
+    out = []
+    for n in sizes:
+        out.append(base)
+        base += n
+    return out
+
+
+def check_own_part(name: str, rank: int, sent: int, received: int) -> None:
+    if sent != received:
+        raise ValueError(
+            f"{name}: rank {rank} sends {sent} elements to itself, but expects "
+            f"{received} elements from itself"
+        )
+
+
+def check_part_lists(
+    name: str,
+    outputs: Sequence[torch.Tensor],
+    inputs: Sequence[torch.Tensor],
+    world_size: int,
+) -> None:
+    if len(outputs) != world_size or len(inputs) != world_size:
+        raise ValueError(
+            f"{name}: give {world_size} outputs and {world_size} inputs, got "
+            f"{len(outputs)} and {len(inputs)}"
+        )
+    if len({t.dtype for t in (*outputs, *inputs)}) > 1:
+        raise TypeError(f"{name}: the tensors must have the same dtype")
+
+
+def overlaps(outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor]) -> bool:
+    spans = sorted(
+        (t.data_ptr(), t.data_ptr() + _nbytes(t), side)
+        for side, tensors in enumerate((outputs, inputs))
+        for t in tensors
+        if t.numel()
+    )
+    reach = [0, 0]
+    for start, end, side in spans:
+        if start < reach[1 - side]:
+            return True
+        reach[side] = max(reach[side], end)
+    return False
 
 
 def _unit(transfer: _Transfer | None) -> int:

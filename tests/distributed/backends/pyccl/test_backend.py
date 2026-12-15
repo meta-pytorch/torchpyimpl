@@ -155,6 +155,23 @@ def _point_to_point(
     dist.all_to_all(outs, list(x.chunk(size)))
     _same(torch.cat(outs), want, "all_to_all")
 
+    def part(s: int, d: int) -> int:
+        return 0 if (s + 2 * d) % 3 == 0 else n + 7 * s + d
+
+    sends = [xs[rank][: part(rank, q)] for q in range(size)]
+    out = torch.empty(sum(part(p, rank) for p in range(size)), dtype=dtype, device=dev)
+    dist.all_to_all_single(
+        out,
+        torch.cat(sends).to(dev),
+        [part(p, rank) for p in range(size)],
+        [part(rank, q) for q in range(size)],
+    )
+    want_parts = [xs[p][: part(p, rank)] for p in range(size)]
+    _same(out, torch.cat(want_parts), "all_to_all_single with empty parts")
+    outs = [torch.empty(part(p, rank), dtype=dtype, device=dev) for p in range(size)]
+    dist.all_to_all(outs, [s.to(dev) for s in sends])
+    _same(torch.cat(outs), torch.cat(want_parts), "all_to_all with uneven lists")
+
     out = torch.empty(n, dtype=dtype, device=dev)
     works = dist.batch_isend_irecv(
         [

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import pathlib
+import signal
 import subprocess
 import sys
 
@@ -23,6 +25,7 @@ TWO = f"{ALGO}/two_shot.py"
 RS = f"{ALGO}/reduce_scatter.py"
 EXCH = f"{ALGO}/exchange.py"
 P2P = f"{ALGO}/p2p.py"
+A2AV = f"{ALGO}/all_to_allv.py"
 COMMON = f"{ALGO}/_common.py"
 SYNC = f"{PKG}/device/sync.py"
 COMM = f"{PKG}/_communicator.py"
@@ -43,6 +46,9 @@ BARRIER_1 = (
     "        block_barrier(flag_table, rank, 1, deadline, world_size, bounded)\n"
 )
 DELAYS = "injected_delays"
+A2AV_SLOW_SENDER = "flags_order_the_copies and sender"
+A2AV_SLOW_RECEIVER = "flags_order_the_copies and receiver"
+A2AV_LOCAL = "all_to_allv_matches and local"
 FAILURES = "virtual_rank_reports or stops_a_waiting_virtual"
 VIRTUAL = "virtual_ranks_match"
 NET_RS = "net_reduce_scatter or net_mixed"
@@ -229,6 +235,124 @@ MUTANTS: tuple[Mutant, ...] = (
         "measure(rank, peer) if side == 0 else measure(peer, rank)",
         "measure(rank, peer) if side == 0 else measure(rank, peer)",
         f"{VIRTUAL} and p2p",
+    ),
+    Mutant(
+        "all-to-allv: the receiver does not wait for READY",
+        A2AV,
+        "                    block_wait(\n"
+        "                        flag_table, rank, P2P_READY, p, deadline, world_size, bounded\n"
+        "                    )\n",
+        "",
+        A2AV_SLOW_SENDER,
+    ),
+    Mutant(
+        "all-to-allv: the sender does not wait for DONE",
+        A2AV,
+        "                if bidx < sb[q]:\n"
+        "                    block_wait(\n"
+        "                        flag_table, rank, P2P_DONE,",
+        "                if False:\n"
+        "                    block_wait(\n"
+        "                        flag_table, rank, P2P_DONE,",
+        A2AV_SLOW_RECEIVER,
+    ),
+    Mutant(
+        "all-to-allv: the receiver copies before it waits for READY",
+        A2AV,
+        "                    block_wait(\n"
+        "                        flag_table, rank, P2P_READY, p, deadline, world_size, bounded\n"
+        "                    )\n"
+        "                    source = mine + Int64(p) * Int64(slot)\n"
+        "                    debug_delay(1, delay_phase, delay_ns, debug)\n"
+        "                    _copy(rp[p], source, rn[p], first, rb[p] * THREADS)\n",
+        "                    source = mine + Int64(p) * Int64(slot)\n"
+        "                    debug_delay(1, delay_phase, delay_ns, debug)\n"
+        "                    _copy(rp[p], source, rn[p], first, rb[p] * THREADS)\n"
+        "                    block_wait(\n"
+        "                        flag_table, rank, P2P_READY, p, deadline, world_size, bounded\n"
+        "                    )\n",
+        A2AV_SLOW_SENDER,
+    ),
+    Mutant(
+        "all-to-allv: the receiver gives DONE before its copy",
+        A2AV,
+        "                    source = mine + Int64(p) * Int64(slot)\n"
+        "                    debug_delay(1, delay_phase, delay_ns, debug)\n"
+        "                    _copy(rp[p], source, rn[p], first, rb[p] * THREADS)\n"
+        "                    block_notify(\n"
+        "                        flag_table, p, P2P_DONE, rank, deadline, world_size, bounded\n"
+        "                    )\n",
+        "                    block_notify(\n"
+        "                        flag_table, p, P2P_DONE, rank, deadline, world_size, bounded\n"
+        "                    )\n"
+        "                    source = mine + Int64(p) * Int64(slot)\n"
+        "                    debug_delay(1, delay_phase, delay_ns, debug)\n"
+        "                    _copy(rp[p], source, rn[p], first, rb[p] * THREADS)\n",
+        A2AV_SLOW_RECEIVER,
+    ),
+    Mutant(
+        "all-to-allv: the receiver reads the region of rank 0",
+        A2AV,
+        "                source = mine + Int64(p) * Int64(slot)\n",
+        "                source = mine\n",
+        "all_to_allv_on_virtual_ranks",
+    ),
+    Mutant(
+        "all-to-allv: the sender writes region 0",
+        A2AV,
+        "        here = Int64(rank) * Int64(slot)\n",
+        "        here = Int64(0)\n",
+        "all_to_allv_on_virtual_ranks",
+    ),
+    Mutant(
+        "all-to-allv: the own part is not copied",
+        A2AV,
+        "            _copy(rp[rank], sp[rank], sn[rank], first, sb[rank] * THREADS)\n",
+        "            pass\n",
+        A2AV_LOCAL,
+    ),
+    Mutant(
+        "all-to-allv: the copy unit ignores the size",
+        A2AV,
+        "    low = (dst | src | Int64(nbytes)) & Int64(VEC_BYTES - 1)\n",
+        "    low = (dst | src) & Int64(VEC_BYTES - 1)\n",
+        A2AV_LOCAL,
+    ),
+    Mutant(
+        "all-to-allv: the last line writes one unit too many",
+        A2AV,
+        "                    if k * unit < nbytes:\n",
+        "                    if k * unit <= nbytes:\n",
+        A2AV_LOCAL,
+    ),
+    Mutant(
+        "all-to-allv: each step sends the first chunk",
+        COMM,
+        "                tuple(p + start for p in src),\n",
+        "                tuple(src),\n",
+        A2AV_LOCAL,
+    ),
+    Mutant(
+        "all-to-allv: the receive blocks come from the slot size",
+        COMM,
+        "            recv_blocks = [uneven.blocks(n) for n in recv_now]\n",
+        "            recv_blocks = [uneven.blocks(slot) if n else 0 for n in recv_now]\n",
+        A2AV_LOCAL,
+    ),
+    Mutant(
+        "all-to-allv: one rank on each node does not copy the own part",
+        MULTI,
+        "            elif outs[rank].numel():\n                outs[rank].copy_(ins[rank])\n",
+        "",
+        "all_to_allv_matches and network",
+    ),
+    Mutant(
+        "all-to-allv: the backend counts split sizes in elements, not rows",
+        BACKEND,
+        "    per_row = flat(tensor).numel() // rows if rows else 0\n",
+        "    per_row = 1\n",
+        "data_movement",
+        where=BACKEND_TESTS,
     ),
     Mutant(
         "max: no tie rule for signed zeros",
@@ -655,33 +779,39 @@ def _run(mutant: Mutant, timeout: int) -> tuple[bool, str]:
             return False, "mutation text not found exactly once"
         text = text.replace(old, new)
     path.write_text(text)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-x",
+            "-p",
+            "no:cacheprovider",
+            mutant.where,
+            "-k",
+            mutant.tests,
+        ],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-q",
-                "-x",
-                "-p",
-                "no:cacheprovider",
-                mutant.where,
-                "-k",
-                mutant.tests,
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        summary = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+        out, _ = proc.communicate(timeout=timeout)
+        summary = out.strip().splitlines()[-1] if out.strip() else ""
         if proc.returncode not in (0, 1):
             return False, f"pytest exit code {proc.returncode}: {summary}"
         caught = proc.returncode == 1
     except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
         caught, summary = True, "timed out (a hang counts as caught)"
     finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
         path.write_text(original)
     return caught, summary
 
