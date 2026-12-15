@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 
 from torchpyimpl.distributed.comms.pyccl import Communicator, testing as T
+from torchpyimpl.distributed.comms.pyccl._communicator import ALGORITHMS
 
 
 pytestmark = [pytest.mark.gpu]
@@ -72,7 +73,7 @@ def _patterns_worker(
     return results
 
 
-@pytest.mark.parametrize("algorithm", ["auto", "one_shot", "two_shot"])
+@pytest.mark.parametrize("algorithm", ["auto", *ALGORITHMS])
 @pytest.mark.parametrize("dtype_name", list(_DTYPES))
 def test_matches_the_numerics_contract_bit_for_bit(
     dtype_name: str, algorithm: str, tmp_path: pathlib.Path
@@ -116,7 +117,7 @@ def _stress_worker(rank: int, size: int, store: dist.Store, iters: int) -> list[
         numel = sizes[i % len(sizes)]
         inputs = T.make_inputs(patterns[i % 2], size, numel, torch.bfloat16, seed=i)
         _buf, x = _on_device(inputs[rank], rank)
-        comm._algorithm = ("one_shot", "two_shot", None)[i % 3]
+        comm._algorithm = (*ALGORITHMS, None)[i % (len(ALGORITHMS) + 1)]
         comm._debug_delay = (rng.choice([-1, 0, 1, 2]), rng.randrange(0, 300_000))
         comm.all_reduce(x)
         cases.append(inputs)
@@ -137,8 +138,49 @@ def test_back_to_back_calls_with_injected_delays(tmp_path: pathlib.Path) -> None
         assert not bad, (rank, bad[:3])
 
 
-def _graph_worker(rank: int, size: int, store: dist.Store, replays: int) -> list[Any]:
+def _run_ahead_worker(
+    rank: int, size: int, store: dist.Store, phase: int, follow: str
+) -> list[Any]:
     comm = _comm(rank, size, store)
+    comm._debug_delay = (phase, 2_000_000 if rank == 0 else 0)
+    order = ["two_shot_ws", follow, "two_shot_ws", follow, "two_shot_ws"]
+    cases = [
+        T.make_inputs(T.Pattern.EXACT, size, 140_000, torch.bfloat16, seed=i)
+        for i in range(len(order))
+    ]
+    xs = [_on_device(inputs[rank], rank)[1] for inputs in cases]
+    for algorithm in ("two_shot_ws", follow):
+        comm._algorithm = algorithm
+        comm.all_reduce(_on_device(cases[0][rank], rank)[1])
+    torch.cuda.synchronize()
+    for x, algorithm in zip(xs, order):
+        comm._algorithm = algorithm
+        comm.all_reduce(x)
+    torch.cuda.synchronize()
+    return [
+        _world.compare(x, T.contract(inputs))["mismatch"]
+        for x, inputs in zip(xs, cases)
+    ]
+
+
+@pytest.mark.parametrize("follow", ALGORITHMS)
+@pytest.mark.parametrize("phase", [3, 4])
+def test_two_shot_ws_resets_the_counts_before_a_peer_runs_ahead(
+    tmp_path: pathlib.Path, phase: int, follow: str
+) -> None:
+    per_rank = _world.run(
+        _run_ahead_worker, _world.world_size(), tmp_path, phase, follow
+    )
+    for rank, mismatches in enumerate(per_rank):
+        bad = [(i, m) for i, m in enumerate(mismatches) if m is not None]
+        assert not bad, (rank, bad[:3])
+
+
+def _graph_worker(
+    rank: int, size: int, store: dist.Store, replays: int, algorithm: str | None
+) -> list[Any]:
+    comm = _comm(rank, size, store)
+    comm._algorithm = algorithm
     shapes = [(4096, torch.bfloat16), (65_539, torch.float32), (17, torch.float16)]
     static = [torch.zeros(n, dtype=d, device=f"cuda:{rank}") for n, d in shapes]
     eager = torch.zeros(9000, dtype=torch.bfloat16, device=f"cuda:{rank}")
@@ -171,8 +213,11 @@ def _graph_worker(rank: int, size: int, store: dist.Store, replays: int) -> list
     return results
 
 
-def test_cuda_graph_capture_and_replay(tmp_path: pathlib.Path) -> None:
-    per_rank = _world.run(_graph_worker, _world.world_size(), tmp_path, 20)
+@pytest.mark.parametrize("algorithm", [None, "two_shot_ws"])
+def test_cuda_graph_capture_and_replay(
+    tmp_path: pathlib.Path, algorithm: str | None
+) -> None:
+    per_rank = _world.run(_graph_worker, _world.world_size(), tmp_path, 20, algorithm)
     for rank, mismatches in enumerate(per_rank):
         bad = [(i, m) for i, m in enumerate(mismatches) if m is not None]
         assert not bad, (rank, bad[:3])

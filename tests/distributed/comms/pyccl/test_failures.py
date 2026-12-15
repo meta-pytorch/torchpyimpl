@@ -44,6 +44,9 @@ def _fault(comm: Any, kind: str, n: int) -> None:
     x = torch.ones(n, device=comm.device)
     if kind == "all_reduce":
         comm.all_reduce(x)
+    elif kind == "all_reduce_ws":
+        comm._algorithm = "two_shot_ws"
+        comm.all_reduce(x)
     elif kind == "reduce_scatter":
         comm.reduce_scatter(torch.empty(n // 2, device=comm.device), x)
     elif kind == "all_gather_copy_engine":
@@ -69,8 +72,10 @@ def _report(comm: Any, n: int) -> dict[str, Any]:
     }
 
 
-def test_virtual_rank_reports_a_missing_peer() -> None:
+@pytest.mark.parametrize("algorithm", [None, "two_shot_ws"])
+def test_virtual_rank_reports_a_missing_peer(algorithm: str | None) -> None:
     comms = virtual_world(2, scratch_bytes=SCRATCH, timeout=timedelta(seconds=1))
+    comms[0]._algorithm = algorithm
     comms[0].all_reduce(torch.ones(1024, device="cuda"))
     result = _report(comms[0], 1024)
     assert result["code"] == S.FLAG_TIMEOUT
@@ -81,8 +86,10 @@ def test_virtual_rank_reports_a_missing_peer() -> None:
     assert comms[1].error() is None
 
 
-def test_abort_stops_a_waiting_virtual_rank() -> None:
+@pytest.mark.parametrize("algorithm", [None, "two_shot_ws"])
+def test_abort_stops_a_waiting_virtual_rank(algorithm: str | None) -> None:
     comms = virtual_world(2, scratch_bytes=SCRATCH, timeout=LONG)
+    comms[0]._algorithm = algorithm
     timer = threading.Timer(ABORT_AFTER_S, comms[0].abort)
     start = time.monotonic()
     timer.start()
@@ -126,6 +133,7 @@ def _missing_peer_worker(
     [
         ("all_reduce", 1024),
         ("all_reduce", 1 << 21),
+        ("all_reduce_ws", 1 << 16),
         ("reduce_scatter", 1 << 16),
         ("all_gather_copy_engine", 1 << 19),
         ("recv", 4096),
@@ -144,7 +152,7 @@ def test_a_missing_peer_stops_the_kernel(
     assert first["again"] == second["again"] == 3.0
 
 
-def _abort_worker(rank: int, size: int, store: dist.Store) -> dict[str, Any]:
+def _abort_worker(rank: int, size: int, store: dist.Store, kind: str) -> dict[str, Any]:
     signals = dist.PrefixStore("abort", store)
     comm = Communicator(
         store, rank, size, rank, name="abort", scratch_bytes=SCRATCH, timeout=LONG
@@ -155,7 +163,7 @@ def _abort_worker(rank: int, size: int, store: dist.Store) -> dict[str, Any]:
     timer = threading.Timer(ABORT_AFTER_S, comm.abort)
     start = time.monotonic()
     timer.start()
-    _fault(comm, "all_reduce", 1 << 21)
+    _fault(comm, kind, 1 << 21)
     result = _report(comm, 1024)
     timer.join()
     result["seconds"] = time.monotonic() - start
@@ -164,8 +172,9 @@ def _abort_worker(rank: int, size: int, store: dist.Store) -> dict[str, Any]:
 
 
 @pytest.mark.multi_gpu
-def test_abort_stops_a_waiting_kernel(tmp_path: pathlib.Path) -> None:
-    first, _ = _world.run(_abort_worker, 2, tmp_path)
+@pytest.mark.parametrize("kind", ["all_reduce", "all_reduce_ws"])
+def test_abort_stops_a_waiting_kernel(tmp_path: pathlib.Path, kind: str) -> None:
+    first, _ = _world.run(_abort_worker, 2, tmp_path, kind)
     assert first["code"] == 0
     assert "the communicator was aborted" in first["error"]
     assert first["seconds"] < LONG.total_seconds() / 2
@@ -253,7 +262,8 @@ def test_abort_stops_a_waiting_network_kernel(tmp_path: pathlib.Path) -> None:
 
 
 def _collective(comm: Communicator, x: torch.Tensor, kind: str) -> torch.Tensor:
-    if kind == "all_reduce":
+    if kind in ("all_reduce", "all_reduce_ws"):
+        comm._algorithm = "two_shot_ws" if kind == "all_reduce_ws" else None
         comm.all_reduce(x)
         return x
     comm._copy_engine_bytes = 0
@@ -300,6 +310,9 @@ def _late_peer_worker(
     [
         ("all_reduce", 0),
         ("all_reduce", 1),
+        ("all_reduce_ws", 0),
+        ("all_reduce_ws", 1),
+        ("all_reduce_ws", 2),
         ("all_gather_copy_engine", 0),
         ("all_gather_copy_engine", 1),
         ("all_gather_copy_engine", 2),
@@ -309,7 +322,7 @@ def test_a_healthy_peer_never_gets_wrong_data_after_an_abort(
     tmp_path: pathlib.Path, n: int, delay: int, kind: str
 ) -> None:
     first, second = _world.run(_late_peer_worker, 2, tmp_path, n, delay, kind)
-    want = [3.0] * n if kind == "all_reduce" else [1.0] * n + [2.0] * n
+    want = [3.0] * n if kind.startswith("all_reduce") else [1.0] * n + [2.0] * n
     assert first["failed"]
     if delay and n < MANY_LAUNCHES:
         assert second["error"] == "", second["error"]

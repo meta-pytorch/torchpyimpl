@@ -22,6 +22,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from torchpyimpl.distributed.comms.pyccl._communicator import ALGORITHMS
 from torchpyimpl.distributed.comms.pyccl.testing.virtual import virtual_world
 
 
@@ -101,9 +102,9 @@ def test_virtual_ranks_match_the_contract(
     _assert_all_match(results)
 
 
-@pytest.mark.parametrize("algorithm", ["one_shot", "two_shot"])
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize("world_size", [2, 4, 5])
-def test_both_all_reduce_algorithms_on_virtual_ranks(
+def test_each_all_reduce_algorithm_on_virtual_ranks(
     world_size: int, algorithm: str, tmp_path: pathlib.Path
 ) -> None:
     names = ["bfloat16", "float16", "float32"]
@@ -130,7 +131,7 @@ def _stress_worker(
     for i, (case, _, bufs) in enumerate(plan):
         for comm in comms:
             comm._debug_delay = (rng.choice([0, 1, 2]), rng.randrange(0, 200_000))
-            comm._algorithm = ("one_shot", "two_shot", None)[i % 3]
+            comm._algorithm = (*ALGORITHMS, None)[i % (len(ALGORITHMS) + 1)]
         _run_all(comms, streams, case, bufs)
     torch.cuda.synchronize()
     return [

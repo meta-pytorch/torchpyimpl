@@ -23,6 +23,7 @@ torchpyimpl/distributed/comms/pyccl/
     _common.py         dtypes, vector access, reduce ops, debug delays
     one_shot.py        one-shot all-reduce kernel
     two_shot.py        two-shot all-reduce kernel
+    two_shot_ws.py     two-shot all-reduce kernel with warp specialization
     reduce_scatter.py  reduce-scatter and reduce kernel
     exchange.py        all-gather, all-to-all, broadcast, gather, scatter
     all_to_allv.py     all-to-all with parts of different sizes
@@ -196,7 +197,9 @@ regions of the same size. Region `s` of each half is written only by rank `s`:
   half of its peers (or its own; the exchange collectives do not use their
   own region).
 - Two-shot writes its results to region `rank` of the OUT half of its peers,
-  after barrier 0. It reads the OUT half after barrier 1.
+  after barrier 0. It reads the OUT half after barrier 1. The two-shot with
+  warp specialization uses counts for each chunk in place of the barriers,
+  with the same rules (see "Two-shot with warp specialization").
 - A send writes region `rank` of the IN half of the receiver. An
   `all_to_allv` does the same for each receiver.
 
@@ -216,9 +219,11 @@ region of data for each rank. A larger tensor goes in chunks.
 ## Algorithms
 
 For all-reduce, the communicator selects an algorithm from the size in bytes.
-At `ONE_SHOT_MAX_BYTES` (64 KiB) or less it uses one-shot, and above it uses
-two-shot. The elements after the last full 16-byte vector use the one-shot
-kernel with one element in each vector.
+At `ONE_SHOT_MAX_BYTES` (64 KiB) or less it uses one-shot. Above it, it uses
+two-shot, or the two-shot with warp specialization when a launch moves
+`TWO_SHOT_WS_MIN_BYTES` (16 MiB) or more. A launch moves at most
+`scratch_bytes / 2` bytes. The elements after the last full 16-byte vector use
+the one-shot kernel with one element in each vector.
 
 All decisions (algorithm, vector width, chunks, grid) come from the sizes only,
 never from a pointer. Thus all ranks launch the same kernels with the same
@@ -256,6 +261,144 @@ Each rank owns one segment of `ceil(n / world_size)` vectors.
 All remote access is a write. A write to a peer does not wait for the
 interconnect, so two-shot does not need the latency hiding that remote reads
 need.
+
+### Two-shot with warp specialization
+
+`algorithms/two_shot_ws.py` does the steps of two-shot, but different warps of
+a block do different steps at the same time, on different chunks. Each block
+has 1024 threads:
+
+| Warps | Role | Work for chunk `c` |
+|---|---|---|
+| 8 | push | Write chunk `c` of segment `q` to IN region `rank` of each peer `q` |
+| 15 | reduce | Wait for chunk `c` from each peer. Reduce in rank order. Write the result to the output and to OUT region `rank` of each peer |
+| 8 | copy | Wait for the results of chunk `c` from each peer. Copy them to the output |
+| 1 | signal | Send to the peers the number of chunks that the push warps and the reduce warps completed |
+
+The segment of each rank has chunks of at most 4096 vectors (64 KiB). Block `b`
+of `G` blocks does the chunks `b`, `b + G`, `b + 2G` and so on. Thus the push of a
+chunk, the reduce of an earlier chunk and the copy of a still earlier chunk
+occur at the same time. NVLink then has the writes of two roles, and the copy
+to the output occurs while NVLink moves data.
+
+`layout()` selects the grid and the chunk from the sizes only. The grid has at
+most 148 blocks, one for each SM of a GB200, and each block has 2 chunks or
+more. A chunk has at least 1024 vectors, so that each warp of a role has work
+in each chunk. A small launch thus gets fewer blocks, and the tests with small
+tensors also have 2 chunks in a block. The reduce reads the segment of its own
+rank directly from the input, so the push writes only to the peers.
+
+The push and copy loops load 4 vectors before they store, and the reduce loop
+loads 2 vectors of each rank. With 4 copy warps and one load in flight, the
+copy did not keep up, and a 128 MiB launch took 258 us to 270 us.
+
+Two GB200 GPUs, bf16, CUDA graphs, time for each call in us. The kernels ran
+in turns, 5 times each, in one command, and the table gives the medians
+(`bench_all_reduce.py --ab two_shot,two_shot_ws,auto --rounds 5 --iters 20`).
+
+| Size | Two-shot | With warp specialization | Selection |
+|---|---|---|---|
+| 8 MiB | 31.6 | 34.3 | 31.3 |
+| 12 MiB | 38.0 | 39.6 | 37.8 |
+| 16 MiB | 45.2 | 44.4 | 44.3 |
+| 24 MiB | 59.6 | 58.1 | 57.6 |
+| 32 MiB | 75.7 | 68.7 | 68.4 |
+| 48 MiB | 114.2 | 94.5 | 93.7 |
+| 64 MiB | 137.2 | 116.7 | 116.6 |
+| 96 MiB | 195.5 | 165.6 | 165.1 |
+| 128 MiB | 254.3 | 214.6 | 214.8 |
+| 192 MiB | 391.8 | 331.4 | 331.6 |
+| 256 MiB | 507.1 | 428.2 | 428.6 |
+
+Below 16 MiB, the kernel was slower than two-shot. Thus the selection starts at
+16 MiB. The selection uses the size of a launch, so a small scratch buffer
+keeps two-shot also for large tensors.
+
+#### Counts in place of barriers
+
+The kernel uses the flags of phases 0 and 1 of its block as counts. Flag
+`(0, b, s)` of rank `q` is the number of chunks that block `b` of rank `s`
+pushed to rank `q`. Flag `(1, b, s)` is the number of chunks that block `b` of
+rank `s` reduced and wrote to rank `q`.
+
+1. After a chunk, the push warps (or the reduce warps) meet at a named barrier.
+   Then thread 0 adds 1 to a count in shared memory with `red.release.cta`.
+2. The signal warp reads the two counts in shared memory with
+   `ld.acquire.cta`. When a count increases, the signal warp runs
+   `fence.acq_rel.sys` and writes the new value to the flag of each peer.
+3. Before chunk `c`, one thread of the reduce warps (or the copy warps) for
+   each peer waits until the flag of that peer is `c + 1` or more
+   (`ld.acquire.sys`). Then all threads of the role meet at a named barrier.
+4. After the wait for the last chunk of the block, the waiting thread sets the
+   flag back to 0.
+
+A system-scope fence waits until the earlier NVLink writes of the SM are
+complete. With push traffic on NVLink, one fence took 5.3 us. With no traffic
+it took 1 us. The signal warp runs one fence for all chunks that completed
+since its previous fence, and no data warp waits for it.
+
+#### Why the counts are safe
+
+The flags reset themselves, and a capture records no count. Thus CUDA graphs
+work as with the other kernels. These rules keep the flag protocol of the
+other kernels correct:
+
+- A rank writes a push count to a peer only after its previous call ended. In
+  each call that uses phase 0, the peer took its phase 0 flags before it
+  signaled phase 1 to this rank, and the call ended only after that signal.
+  This is barrier 1 for the kernels with two barriers, and the barrier of the
+  pulled chunk for the copy engine exchanges.
+- A rank writes a reduce count to peer `q` only after it read the push count of
+  `q` in this call. Rank `q` writes that count only after its previous kernel
+  ended, thus after it took its phase 1 flags.
+- The reset of the push count of peer `q` comes before the last reduce count to
+  `q`. The same thread does the reset, and the fence of the signal warp comes
+  after it. Rank `q` starts its next call only after that count, so the reset
+  comes before the next write to the flag.
+- The reset of the reduce count comes before the end of the kernel. The peer
+  writes that flag again only after it read the push count of this rank in the
+  next call.
+
+The scratch rules do not change. A rank writes IN region `rank` of a peer only
+after its previous call ended. That call ended only after the last reduce
+count of the peer, and the peer sends it after it read its IN data. A rank
+writes OUT region `rank` of peer `q` only after the push count of `q` in this
+call. Rank `q` sends it only after it copied its OUT data of the previous call.
+
+#### Failures
+
+The waits have the deadline and the `ABORT` and `DEAD` checks of all spins.
+After its waits, a role uses `bar.red.or` on its own named barrier. If a wait
+stopped, all threads of the role exit. The push warps and the reduce warps
+read `DEAD` before each chunk, and the signal warp reads it before each send.
+The signal warp also reads `ABORT` and `DEAD` while it has nothing to send. A
+count tells a peer only about a chunk that is complete with correct data.
+Thus a healthy peer gets correct data or an error.
+
+The debug delays apply before the last chunk of the block. Phase 0 delays the
+push warps, phase 1 the reduce warps and phase 2 the copy warps. The delay does
+not apply to warp 0 of the push and reduce warps. Thus a wait that is too
+early, and a count that thread 0 sends before the other warps complete, give
+wrong data in the tests. Phase 3 delays the reset of a push count, and phase 4
+the reset of a reduce count, after the last wait of the block. A reset that
+comes after the last count to the peer then deletes the first count of the
+next call of the peer, and the next call stops at the deadline.
+
+#### What limits the two-shot with warp specialization
+
+The NVLink writes of the SMs move about 690 GB/s in each direction on these
+GPUs. A probe got the same rate with normal stores and with TMA bulk stores,
+for grids from 74 to 512 blocks. Thus a launch of 128 MiB needs at least
+195 us, and the kernel takes about 215 us. A trace of one launch (148 blocks,
+chunks of 1024 vectors) showed these items:
+
+- In the middle of the launch, NVLink is full. The push warps and the reduce
+  warps each get about 345 GB/s.
+- The SMs do not get the same part of NVLink. The fastest block completed its
+  pushes at 86 us and the slowest block at 184 us. Each block has a fixed set of
+  chunks, so the slowest blocks set the end of the launch.
+- The last reduce count waits behind the NVLink writes in the queue. The copy
+  of the last chunk starts about 25 us after the last reduce.
 
 ### Reduce-scatter and reduce
 
@@ -653,7 +796,9 @@ again before the peer resets it, so no signal is lost.
 
 The flags reset themselves, and a capture records no sequence number. Thus a
 CUDA graph can replay any number of times, also between eager calls. All
-collectives use the same barrier flags. This is safe because all ranks make the
+collectives use the same barrier flags. The two-shot with warp specialization
+uses the flags of phases 0 and 1 as counts, and sets them back to 0 before it
+ends (see "Counts in place of barriers"). This is safe because all ranks make the
 same calls in the same order. Point-to-point uses two more flag phases, `READY`
 and `DONE`, for each block and each peer.
 
@@ -980,12 +1125,14 @@ the bus bandwidth.
 | 64 KiB | 18.3 | 68.7 | 16.7 | 19.2 | 3.9 | 3.4 |
 | 1 MiB | 24.4 | 64.7 | 20.9 | 22.0 | 50 | 48 |
 | 8 MiB | 34.1 | 65.3 | 31.4 | 44.4 | 268 | 189 |
-| 32 MiB | 76.9 | 79.8 | 73.4 | 87.0 | 457 | 421 |
-| 64 MiB | 139 | 154 | 135 | 150 | 497 | 448 |
-| 128 MiB | 256 | 276 | 252 | 282 | 532 | 487 |
-| 256 MiB | 511 | 514 | 504 | 521 | 532 | 522 |
+| 16 MiB | 48.2 | 72.8 | 43.4 | 61.4 | 387 | 273 |
+| 32 MiB | 73.0 | 79.7 | 68.2 | 87.4 | 492 | 421 |
+| 64 MiB | 121 | 148 | 117 | 154 | 575 | 452 |
+| 128 MiB | 219 | 278 | 216 | 282 | 623 | 483 |
+| 256 MiB | 437 | 515 | 429 | 521 | 625 | 521 |
 
-The selection uses one-shot up to 64 KiB, and two-shot above it.
+The selection uses one-shot up to 64 KiB, two-shot below 16 MiB, and the
+two-shot with warp specialization from 16 MiB.
 
 ### Two-shot block count
 
@@ -998,7 +1145,16 @@ The number of blocks of a two-shot launch depends on its size:
 
 A launch moves at most `scratch_bytes / 2` bytes. Thus the 512-block launches
 need a scratch buffer of 128 MiB or more. With a scratch buffer of 64 MiB, two-shot
-gives about 420 GB/s from 64 MiB, and NCCL is faster.
+gives about 420 GB/s from 64 MiB, and NCCL is faster. The selection uses the
+two-shot with warp specialization for a launch of `TWO_SHOT_WS_MIN_BYTES` or
+more, so a launch of 512 blocks occurs only when the algorithm is two-shot.
+
+The two-shot with warp specialization uses at most 148 blocks of 1024 threads,
+one block for each SM. A block uses 62 registers for each thread with 2 ranks,
+so only one block fits on an SM. With 8 ranks it uses 64 registers and puts 120
+bytes on the stack. Two blocks of 512 threads on each SM (296 blocks) made a
+128 MiB launch take 246 us in place of 230 us. The selection threshold comes
+from two GPUs. It is not measured with more GPUs.
 
 ### What did not work
 
@@ -1009,6 +1165,23 @@ reduce and the copy, so the steps of one block do not overlap. Each sub-chunk
 adds two barriers, and the system-scope fence in each barrier waits for all
 NVLink writes of the block. An overlap needs different warps (or the copy
 engines) for the different steps at the same time.
+
+These versions of the two-shot with warp specialization were slower (128 MiB,
+two GB200, each in one command with the same kernel without the change):
+
+- No signal warp (16 reduce warps): after each chunk, one thread of the push
+  warps and of the reduce warps ran the fence and wrote the flags, and the
+  other warps of the role waited for it at the next barrier. With chunks of 1024, 2048 and 4096
+  vectors, the launch took 404 us, 243 us and 224 us. With the signal warp it
+  took 225 us, 219 us and 215 us.
+- A push that waits until the copy warps of its block are at most `D` chunks
+  behind: 395 us for `D = 1`, 325 us for `D = 2`, 291 us for `D = 4` and 237 us
+  for `D = 8`, against 230 us with no wait. A count goes from the push of a
+  rank to the copy of the same rank through the reduce of the peer and two
+  fences. Under load this took about 40 us, so a small `D` stops the push for
+  most of the time.
+- 4 copy warps with one load in flight for each thread: 258 us to 270 us. The
+  copy warps did not keep up with the data from the peer.
 
 ## Host path
 
@@ -1663,10 +1836,10 @@ write changes the data of the child on rank 0. The test
 
 Thus a call of a shared communicator that writes to a peer before its first
 barrier starts with an entry barrier on flag phase 6. These calls are the
-two-shot all-reduce, `reduce`, `reduce_scatter` and the exchange kernel. In
-`batch_p2p` and `all_to_allv`, each receiver signals its senders, and each
-sender waits for the signals of its receivers. A rank thus writes to a peer
-only after the peer
+two-shot all-reduce (also with warp specialization), `reduce`,
+`reduce_scatter` and the exchange kernel. In `batch_p2p` and `all_to_allv`,
+each receiver signals its senders, and each sender waits for the signals of
+its receivers. A rank thus writes to a peer only after the peer
 started the same call. On each rank, the calls of the family run one after the
 other, so the peer completed all its earlier calls of the family. Two layouts
 thus never overlap in time, and the child can use the full scratch buffer with
@@ -1792,8 +1965,11 @@ all-reduce) has two entry barriers.
   but each link still opens one device context and protection domain for each
   NIC. One context for each NIC and rank needs one registry of host mappings
   for all transports (see "Cost of the links").
-- A two-shot with warp specialization, so that the push, the reduce and the copy
-  overlap.
+- A dynamic assignment of chunks to blocks in the two-shot with warp
+  specialization. The SMs do not get the same part of NVLink, so the blocks
+  with a fixed set of chunks end at different times (see "What limits the
+  two-shot with warp specialization"). A dynamic assignment needs a flag for
+  each chunk, not for each block.
 - More than one CTA (lane) for each queue pair of a point-to-point link. A small
   link plan then keeps the bandwidth of one large transfer.
 - Zero-copy between nodes. Only `Communicator` reads a window directly.

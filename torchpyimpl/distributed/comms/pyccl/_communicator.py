@@ -51,6 +51,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms import (
     p2p,
     reduce_scatter,
     two_shot,
+    two_shot_ws,
     window as zero_copy,
     window_reduce,
 )
@@ -90,7 +91,8 @@ WINDOW_MIN_BYTES: dict[str, int] = {
 }
 WINDOW_NUMEL_LIMIT: int = 1 << 31
 ANY_SOURCE_POLL_S: float = 1e-4
-ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot")
+TWO_SHOT_WS_MIN_BYTES: int = 16 << 20
+ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot", "two_shot_ws")
 PRELOADED: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16, torch.float32)
 _ALIGN: int = 128
 _ALL: int = -1
@@ -810,21 +812,26 @@ class Communicator:
             self._kernel(one_shot, dtype, vec, op),
             self._kernel(one_shot, dtype, 1, op),
             self._kernel(two_shot, dtype, vec, op),
+            self._kernel(two_shot_ws, dtype, vec, op),
         )
 
     def _all_reduce(self, tensor: torch.Tensor, op: ReduceOp, scale: float) -> None:
         work = _staged(tensor, VEC_BYTES)
         stream = self._stream()
-        vec_kernel, scalar_kernel, two_shot_kernel = self._all_reduce_kernels(
-            tensor.dtype, op
+        vec_kernel, scalar_kernel, two_shot_kernel, ws_kernel = (
+            self._all_reduce_kernels(tensor.dtype, op)
         )
         ptr = work.data_ptr()
         itemsize = tensor.element_size()
         n = tensor.numel()
         n_vec = n * itemsize // VEC_BYTES
         if n_vec:
-            if self._select(n_vec * VEC_BYTES) == "one_shot":
+            algorithm = self._select(n_vec * VEC_BYTES)
+            if algorithm == "one_shot":
                 self._one_shot(vec_kernel, ptr, n_vec, VEC_BYTES, scale, stream)
+            elif algorithm == "two_shot_ws":
+                self._enter(stream)
+                self._two_shot_ws(ws_kernel, ptr, n_vec, scale, stream)
             else:
                 self._enter(stream)
                 self._two_shot(two_shot_kernel, ptr, n_vec, scale, stream)
@@ -838,7 +845,10 @@ class Communicator:
     def _select(self, nbytes: int) -> str:
         if self._algorithm is not None:
             return self._algorithm
-        return "one_shot" if nbytes <= ONE_SHOT_MAX_BYTES else "two_shot"
+        if nbytes <= ONE_SHOT_MAX_BYTES:
+            return "one_shot"
+        launch = min(nbytes, self.world_size * self._slot_bytes)
+        return "two_shot_ws" if launch >= TWO_SHOT_WS_MIN_BYTES else "two_shot"
 
     def _one_shot(
         self,
@@ -894,6 +904,37 @@ class Communicator:
                 self._timeout_ns,
                 *self._debug_delay,
                 two_shot.blocks(n, w, self._two_shot_blocks),
+                stream,
+            )
+
+    def _two_shot_ws(
+        self,
+        kernel: Callable[..., None],
+        ptr: int,
+        n_vec: int,
+        scale: float,
+        stream: int,
+    ) -> None:
+        w = self.world_size
+        slot = self._slot_bytes // VEC_BYTES
+        for start in range(0, n_vec, w * slot):
+            n = min(w * slot, n_vec - start)
+            p = ptr + start * VEC_BYTES
+            blocks, chunk = two_shot_ws.layout(n, w)
+            kernel(
+                p,
+                p,
+                self._scratch_ptr,
+                self._flag_ptr,
+                self.rank,
+                n,
+                two_shot.segment(n, w),
+                slot,
+                chunk,
+                scale,
+                self._timeout_ns,
+                *self._debug_delay,
+                blocks,
                 stream,
             )
 
