@@ -62,9 +62,9 @@ def test_round_to_matches_brute_force(dtype: torch.dtype) -> None:
     assert bad.numel() == 0, (dtype, x[bad[:5, 0]].tolist())
 
 
-def test_torch_conversion_rounds_twice_and_round_to_does_not() -> None:
+def test_round_to_rounds_one_time() -> None:
     x = torch.tensor([1 + 2**-8 + 2**-30], dtype=torch.float64)
-    assert x.to(torch.bfloat16).item() == 1.0
+    assert x.to(torch.float32).to(torch.bfloat16).item() == 1.0
     assert T.round_to(x, torch.bfloat16).item() == 1 + 2**-7
 
 
