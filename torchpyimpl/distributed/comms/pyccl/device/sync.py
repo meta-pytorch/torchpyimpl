@@ -15,6 +15,8 @@ from cutlass._mlir.dialects import llvm
 
 
 GMEM = cute.AddressSpace.gmem
+FLAG_BLOCKS: int = 128
+PHASES: int = 2
 
 
 @cute.jit
@@ -61,10 +63,9 @@ def flag_ptr(
     block: Any,
     src: Any,
     world_size: cutlass.Constexpr[int],
-    max_blocks: cutlass.Constexpr[int],
 ) -> cute.Pointer:
     flags = cute.make_ptr(Int32, base, GMEM)
-    return flags + ((phase * max_blocks + block) * world_size + src)
+    return flags + ((phase * FLAG_BLOCKS + block) * world_size + src)
 
 
 @cute.jit
@@ -74,7 +75,6 @@ def block_barrier(
     phase: cutlass.Constexpr[int],
     deadline: Int64,
     world_size: cutlass.Constexpr[int],
-    max_blocks: cutlass.Constexpr[int],
     bounded: cutlass.Constexpr[bool],
 ) -> None:
     tidx, _, _ = cute.arch.thread_idx()
@@ -83,13 +83,9 @@ def block_barrier(
     if tidx < world_size and tidx != rank:
         cute.arch.fence_acq_rel_sys()
         peer = peer_base(flag_table, tidx)
-        signal(
-            flag_ptr(peer, phase, bidx, rank, world_size, max_blocks), deadline, bounded
-        )
+        signal(flag_ptr(peer, phase, bidx, rank, world_size), deadline, bounded)
         mine = peer_base(flag_table, rank)
-        wait(
-            flag_ptr(mine, phase, bidx, tidx, world_size, max_blocks), deadline, bounded
-        )
+        wait(flag_ptr(mine, phase, bidx, tidx, world_size), deadline, bounded)
     cute.arch.sync_threads()
 
 
@@ -100,5 +96,5 @@ def spin_ns(ns: Int64) -> None:
         pass
 
 
-def flag_slots(world_size: int, phases: int, max_blocks: int) -> int:
-    return phases * max_blocks * world_size
+def flag_slots(world_size: int) -> int:
+    return PHASES * FLAG_BLOCKS * world_size

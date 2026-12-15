@@ -16,6 +16,7 @@ dependencies = [
     "cuda-python>=13.3,<14",
     "nccl4py>=0.5",
     "nvidia-cutlass-dsl==4.6.1",
+    "apache-tvm-ffi==0.1.16",
 ]
 
 [dependency-groups]

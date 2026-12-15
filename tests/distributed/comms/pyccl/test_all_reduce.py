@@ -37,10 +37,8 @@ def _comm(rank: int, size: int, store: dist.Store, **kwargs: Any) -> Communicato
 def _on_device(
     x: torch.Tensor, rank: int, offset: int = 0
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    buf = torch.empty(x.numel() + offset, dtype=x.dtype, device=f"cuda:{rank}")
-    view = buf[offset:]
-    view.copy_(x)
-    return buf, view
+    view = _world.guarded(x, f"cuda:{rank}", offset)
+    return view, view
 
 
 def _check_case(
@@ -54,15 +52,17 @@ def _check_case(
         out, T.reference(inputs), T.sum_error_bound(inputs, torch.float32, dtype)
     )
     result = _world.compare(out, T.fp32_accumulated_sum(inputs))
+    result["equal"] = result["equal"] and _world.guards_intact(x)
     result["violations"] = stats.bound_violations
     result["nonfinite"] = stats.nonfinite_mismatches
     return result
 
 
 def _patterns_worker(
-    rank: int, size: int, store: dist.Store, dtype_name: str
+    rank: int, size: int, store: dist.Store, dtype_name: str, algorithm: str
 ) -> list[dict[str, Any]]:
     comm = _comm(rank, size, store)
+    comm._algorithm = None if algorithm == "auto" else algorithm
     dtype = _DTYPES[dtype_name]
     results = []
     for pattern in T.Pattern:
@@ -75,11 +75,14 @@ def _patterns_worker(
     return results
 
 
+@pytest.mark.parametrize("algorithm", ["auto", "one_shot", "two_shot"])
 @pytest.mark.parametrize("dtype_name", list(_DTYPES))
 def test_matches_the_numerics_contract_bit_for_bit(
-    dtype_name: str, tmp_path: pathlib.Path
+    dtype_name: str, algorithm: str, tmp_path: pathlib.Path
 ) -> None:
-    per_rank = _world.run(_patterns_worker, _world.world_size(), tmp_path, dtype_name)
+    per_rank = _world.run(
+        _patterns_worker, _world.world_size(), tmp_path, dtype_name, algorithm
+    )
     for cases in zip(*per_rank):
         name = cases[0]["case"]
         for rank, r in enumerate(cases):
@@ -116,13 +119,16 @@ def _stress_worker(rank: int, size: int, store: dist.Store, iters: int) -> list[
         numel = sizes[i % len(sizes)]
         inputs = T.make_inputs(patterns[i % 2], size, numel, torch.bfloat16, seed=i)
         _buf, x = _on_device(inputs[rank], rank)
-        comm._debug_delay = (rng.choice([-1, 0, 1]), rng.randrange(0, 300_000))
+        comm._algorithm = ("one_shot", "two_shot", None)[i % 3]
+        comm._debug_delay = (rng.choice([-1, 0, 1, 2]), rng.randrange(0, 300_000))
         comm.all_reduce(x)
         cases.append(inputs)
         outs.append(x)
     torch.cuda.synchronize()
     return [
         _world.compare(out, T.fp32_accumulated_sum(inputs))["mismatch"]
+        if _world.guards_intact(out)
+        else "guard band changed"
         for out, inputs in zip(outs, cases)
     ]
 
