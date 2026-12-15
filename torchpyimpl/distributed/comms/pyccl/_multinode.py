@@ -584,6 +584,14 @@ class MultiNodeCommunicator:
     def recv(self, tensor: torch.Tensor, peer: int) -> None:
         self.batch_p2p([], [(tensor, peer)])
 
+    def recv_any(self, tensor: torch.Tensor) -> int:
+        if self.nodes > 1:
+            raise NotImplementedError(
+                f"pyccl {self.name}: a receive from any source needs all ranks on "
+                f"one node. This communicator has {self.nodes} nodes"
+            )
+        return self._local().recv_any(tensor)
+
     def batch_p2p(
         self,
         sends: Sequence[tuple[torch.Tensor, int]],

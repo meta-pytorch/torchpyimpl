@@ -75,6 +75,7 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 | `barrier()` | a device barrier on the current stream |
 | `send(tensor, peer)`, `recv(tensor, peer)` | one transfer |
 | `batch_p2p(sends, recvs)` | lists of `(tensor, peer)`; transfers that must occur together |
+| `recv_any(tensor)` | a receive from any rank. Gives the source rank, see [Receive from any source](#receive-from-any-source) |
 | `abort()` | stops the waiting kernels; any thread can call it |
 | `split(color, key=0)` | a new communicator for each color, see [Groups](#groups) |
 | `shrink(exclude, abort=False)` | a new communicator with no excluded ranks, see [Groups](#groups) |
@@ -1059,7 +1060,8 @@ writes and credits, then waits for all ranks, then destroys the queue pairs.
 | `signals`, `rma_qps_per_nic` | Arguments of `MultiNodeCommunicator` for the one-sided calls: the signal indices (default 64) and the queue pairs for each NIC and network peer (default 4, 1 to 16). |
 
 pyccl reads the NCCL names from the environment and then from
-`/etc/nccl.conf`.
+`/etc/nccl.conf`. The c10d backend takes the arguments in
+`PycclBackend.Options` (see "Backend options").
 
 ### Tests between nodes
 
@@ -1166,6 +1168,7 @@ Each process group gets its own `MultiNodeCommunicator`. On one node, it is a
 | `all_to_all_single` with split sizes | `all_to_allv`. The split sizes count rows, so the backend multiplies them by the elements of a row |
 | `all_to_all` with lists | `all_to_allv_list` on byte views of the tensors, so the tensors can have different dtypes |
 | `send`, `recv`, `batch_isend_irecv` | `batch_p2p`. In a coalescing window, the backend keeps the transfers and starts them at `end_coalescing` |
+| `recv` and `irecv` with no source (`recv_anysource`) | `recv_any`, see "Receive from any source" |
 | `barrier` | `barrier`, and the host waits for it |
 
 - A bool reduction uses `MAX` (for `SUM` and `MAX`) or `MIN` (for `PRODUCT`
@@ -1190,7 +1193,180 @@ The tests compare each c10d call with the numerics contract, and train a small
 model with DDP and with FSDP2 on pyccl and on NCCL. They run on one node and on
 two nodes (each GPU as a node). After eight AdamW steps, the parameters are
 equal bit for bit. Between 2 hosts with 2 GPUs each, the order of the sums is
-different from NCCL, and the parameters differ by at most 5e-7.
+different from NCCL, and the parameters differ by at most 5.2e-7 (DDP) and
+4.3e-7 (FSDP2).
+
+### Backend options
+
+```python
+from torchpyimpl.distributed.backends.pyccl import PycclBackend
+
+options = PycclBackend.Options(scratch_bytes=64 << 20, net_lag=2)
+dist.init_process_group("pyccl", device_id=device, pg_options=options)
+```
+
+`PycclBackend.Options` (also `PycclOptions`) is a subclass of
+`Backend.Options`. It holds the settings of the communicator. The section
+"Settings" tells what each setting does.
+
+| Field | Default | Valid values |
+|---|---|---|
+| `scratch_bytes` | 256 MiB | 32 to 1 GiB. The communicator also needs `32 * world_size` or more |
+| `net_chunk_bytes` | 4 MiB | 1 or more |
+| `net_lag` | 4 | 1 or more |
+| `ll_bytes` | 256 KiB | a multiple of 16, 16 or more |
+| `p2p_chunk_bytes` | 4 MiB | 1 or more |
+| `p2p_qps_per_nic` | 8 | 1 or more |
+| `part_bytes` | 32 MiB | 1 or more |
+| `signals` | 64 | 1 or more |
+| `rma_qps_per_nic` | 4 | 1 to 16 |
+| `node` | `None` | a node name. `None` uses `PYCCL_NODE` or the host name |
+
+- A bad value raises `TypeError` or `ValueError` with the name of the field.
+  The constructor checks the values. The backend checks them again when a
+  group uses the options, because a field can change after the constructor.
+- All ranks of a group must give the same settings. Only `node` can be
+  different. Before the backend makes the communicator, the ranks compare
+  their settings through the store. If a value is different, all ranks raise
+  the same `ValueError`, for example "scratch_bytes by rank: [1048576,
+  2097152]". Without this check, two ranks with a different `net_lag` would
+  use different layouts of the network buffer.
+- The timeout comes from the `timeout` argument of `init_process_group`,
+  `new_group` and `split_group`, as for NCCL. The backend writes it to
+  `options._timeout`. The communicator uses it as the deadline of each spin.
+- `backend.options` gives the options of the group. It is a copy of the
+  given options, with `_timeout`, `group_name` and `global_ranks_in_group`.
+
+The options of a new group come from these sources:
+
+| Call | Options of the new group |
+|---|---|
+| `init_process_group(pg_options=o)` | `o` |
+| `split_group(parent, ..., pg_options=o)` | `o`. All fields come from `o`, not from the parent |
+| `split_group(parent, ...)` | the options of the parent. c10d gives the backend a copy of `parent.options` |
+| `new_group(ranks, pg_options=o)` | `o` |
+| `new_group(ranks)` after `init_process_group(device_id=...)` | the options of the default group, as for a split |
+| `new_group(ranks)` with no device | the defaults |
+| `merge_remote_group(store, size)` | the options of the group that calls it |
+| `shrink_group(..., pg_options=o)` | the options of the parent. `o` must have the same settings, else `ValueError` |
+
+A plain `Backend.Options` has no pyccl fields, so it counts as no options.
+Other types, for example `ProcessGroupNCCL.Options`, raise `TypeError`.
+`MultiNodeCommunicator.shrink` makes the new communicator with the settings
+of its parent. Thus a shrink cannot change the settings.
+
+### Receive from any source
+
+```python
+source = dist.recv(tensor)
+work = dist.irecv(tensor)
+work.wait()
+source = work._source_rank()
+```
+
+NCCL has no receive from any source. pyccl has one when all ranks of the
+group are on one node: `Communicator.recv_any(tensor)` and
+`MultiNodeCommunicator.recv_any(tensor)` give the source rank. The c10d call
+`recv_anysource` uses it. The sender uses a usual `send`.
+
+A send writes its first chunk into IN region `rank` of the receiver and sets
+`READY` for each block. It does this before the receiver does a step (see
+"Send and receive"). The receive from any source uses this:
+
+1. It waits on the host until the earlier calls of the communicator on this
+   rank are complete. The stream order makes the current stream wait for
+   the previous stream, so a synchronization of the current stream is
+   sufficient. After it, no earlier receive of this rank can take a `READY`
+   flag.
+2. It reads the `READY` flags of block 0 from all peers to the host, on the
+   side stream, each 100 us (`ANY_SOURCE_POLL_S`). A set flag shows a
+   pending send: a send that wrote its first chunk, and that no receive took.
+3. It selects one pending sender with the matching rule.
+4. It enqueues a usual `recv(tensor, source)` and gives the source rank.
+
+The matching rule: the receive takes the first pending sender after the
+source of the previous receive from any source, in cyclic rank order. The
+first receive starts after the rank itself. Thus if ranks 1, 2 and 3 always
+have a send pending, rank 0 gets 1, 2, 3, 1, 2, 3. A fast sender cannot
+block the other senders.
+
+These are the limits:
+
+- All ranks of the group must be on one node. With more nodes, `recv_any`
+  raises `NotImplementedError`. A network send writes into a link, and a
+  link starts only when both ranks make it. A receiver that does not know
+  the source cannot make the link.
+- The host waits, first for the earlier calls and then for a send. Thus
+  `irecv` with no source also blocks the host. The host step cannot occur in
+  a CUDA graph capture, and pyccl raises `RuntimeError` in a capture.
+- The receive takes any pending send to this rank. This includes a send that
+  the program sends for a later receive with a given source.
+- The tensor must have the same bytes as the send, as for `recv`. A send of
+  0 bytes starts no kernel, so a receive of 0 bytes raises `ValueError`.
+- c10d tags have no effect, as for the other point-to-point calls.
+- If an earlier call needs a later host step of the same process, the wait
+  for the earlier calls cannot end. The kernel deadline stops it.
+
+The poll has the deadline of the communicator (`timeout`). After the
+deadline, it raises `PycclError`, for example "rank 0: waited 2 s for a send
+from any rank". No kernel started, so the communicator can do more work. The
+poll also reads the status record. After `abort()` or a kernel failure, it
+raises the `PycclError` of the communicator. The poll writes nothing to a
+peer, so it cannot change the data of a sender.
+
+### Windows and symmetric memory in c10d
+
+c10d has a one-sided API: `dist._new_window(tensor, group)` gives a `Window`
+with `put`, `signal` and `wait_signal`. `Window` is a C++ class with no Python
+constructor and no Python trampoline. Thus `ProcessGroup.new_window` cannot
+give a window of a Python backend: pybind cannot convert the Python object
+to the C++ type. For pyccl, `dist._supports_window(group)` is `False`, and
+`dist._new_window` raises "Backend pyccl does not support new_window".
+`PycclBackend` has no `new_window` method. With one, c10d would call it,
+register the window on all ranks, and then fail.
+
+The backend package gives the same interface:
+
+```python
+from torchpyimpl.distributed.backends.pyccl import new_window
+
+backend = group._get_backend(device)
+buf = backend.allocate_tensor(numel, dtype=torch.bfloat16, device=device)
+win = new_window(buf, group)
+win.put(src, dst_rank, offset_nelems, async_op=False)
+win.wait_signal(peer_rank, async_op=False)
+```
+
+| c10d | pyccl |
+|---|---|
+| `Backend.supports_tensor_alloc(device)` | `True` for the device of the group |
+| `Backend.allocate_tensor(size, dtype=, device=)` | `symm_mem.empty`: a tensor in symmetric memory. It is not a window |
+| `new_window(tensor=None, group=None)` (pyccl) | a `PycclWindow`. With a tensor, it calls `tensor_register` |
+| `Window.tensor_register(tensor, owning=True)` | `register_window`. Collective. The window always keeps the tensor |
+| `Window.tensor_deregister()` | `deregister_window`. Collective |
+| `Window.put(tensor, dst_rank, target_offset_nelems, async_op, opts)` | `put_signal(tensor, dst_rank, window, target_offset_nelems * element_size, signal=0)` |
+| `Window.signal(peer_rank, async_op, opts)` | `signal(peer_rank, 0)` |
+| `Window.wait_signal(peer_rank, async_op, opts)` | `wait_signal([(peer_rank, 0, 1)])`: one put or signal of the peer |
+| `Window.map_remote_tensor(rank)` | the window of a rank on the same node, through NVLink. A rank on a different node raises `ValueError` |
+| `Window.get_attr(peer_rank)` | `WindowAccessType.UNIFIED` |
+
+- The calls use signal index 0. Puts and signals of all windows of the group
+  add to the same counter, as with NCCL. A program that also calls
+  `communicator.put_signal(..., signal=0)` shares this counter.
+- With `async_op=True`, the call runs on the internal stream of the backend,
+  as for the collectives. `Work.wait()` makes the current stream wait.
+- The tensor of `put` must have the dtype of the window. A put to a rank on a
+  different node needs a source in a window of the group (see "Links and
+  memory registration"). A put to the rank itself raises `ValueError`.
+- The options of a call (`PutOptions`, `SignalOptions`,
+  `WaitSignalOptions`) take no hints. Their timeout must be unset or equal
+  to the timeout of the group, because the kernel deadline comes from the
+  communicator. Else the call raises `ValueError`.
+- FSDP2 calls `allocate_tensor` after
+  `set_allocate_memory_from_process_group_for_comm(True)`. The buffers are
+  then in symmetric memory, but they are not windows, so the collectives use
+  the staged path. A tensor in a window can use the zero-copy exchange (see
+  "Zero-copy exchange from a window").
 
 ## Groups
 
@@ -1270,13 +1446,18 @@ failure of rank 0 stops the store too.
   Only `all_gather`, `all_to_all` and `gather` on one node read a window
   directly. A zero-copy all-reduce needs a two-shot that reads the windows of
   the peers.
-- Backend: options (`pg_options`) and a receive from any source.
+- A receive from any source between nodes, and in a CUDA graph capture. A
+  network receive with no source needs links to all peers before the
+  first send.
+- Backend: `shrink_group` with settings that are different from the parent.
 - Split with shared resources (`splitShare=1`), to use less memory for many
   groups.
 - One-sided calls between nodes: a small put takes one round trip more than
   `send`, because the signal is a fetch-add. A put needs a source tensor in a
   window. Each network peer gets its own link with 8 queue pairs, so the
   links grow with the number of nodes (see "Cost of the links").
-- One-sided calls in the c10d backend. c10d has no put and signal API.
+- `dist._new_window` for pyccl. c10d has no Python trampoline for `Window`, so
+  a Python backend cannot give a window to `ProcessGroup.new_window`. Use
+  `new_window` of the pyccl backend package.
 - A host-side timeout for the setup of a point-to-point link. The setup uses
   the store, and waits until the store timeout if the peer is not there.

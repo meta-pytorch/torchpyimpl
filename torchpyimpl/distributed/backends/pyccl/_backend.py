@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import os
@@ -17,10 +18,16 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.backends._compat import BackendBase
+from torchpyimpl.distributed.backends.pyccl._options import (
+    agree,
+    BACKEND_NAME,
+    PycclOptions,
+    SETTINGS,
+)
 from torchpyimpl.distributed.backends.pyccl._types import check_tensor, flat, reduction
 from torchpyimpl.distributed.backends.pyccl._work import PycclWork
-from torchpyimpl.distributed.comms.pyccl._communicator import DEFAULT_SCRATCH_BYTES
 from torchpyimpl.distributed.comms.pyccl._multinode import MultiNodeCommunicator
 
 
@@ -42,7 +49,6 @@ if TYPE_CHECKING:
     )
 
 
-BACKEND_NAME: str = "pyccl"
 SHRINK_DEFAULT: int = 0
 SHRINK_ABORT: int = 1
 ERROR_HANDLING_ENV: str = "PYCCL_ASYNC_ERROR_HANDLING"
@@ -91,6 +97,8 @@ class _Window:
 
 
 class PycclBackend(BackendBase):
+    Options = PycclOptions
+
     def __init__(
         self,
         store: dist.Store | None,
@@ -100,27 +108,27 @@ class PycclBackend(BackendBase):
         *,
         timeout: timedelta,
         name: str = BACKEND_NAME,
-        scratch_bytes: int = DEFAULT_SCRATCH_BYTES,
+        options: PycclOptions | None = None,
         teardown: bool = True,
         comm: MultiNodeCommunicator | None = None,
     ) -> None:
         super().__init__(rank, size)
+        own: PycclOptions = PycclOptions() if options is None else copy.copy(options)
+        settings = own.settings()
+        own._timeout = timeout
         self._device = device
         self._name = name
         self._timeout = timeout
-        self._scratch_bytes = scratch_bytes
+        self._options = own
         self._teardown = teardown
-        if comm is None and store is None:
-            raise ValueError("PycclBackend needs a store or a communicator")
-        self._comm = comm or MultiNodeCommunicator(
-            store,
-            rank,
-            size,
-            device,
-            name=name,
-            scratch_bytes=scratch_bytes,
-            timeout=timeout,
-        )
+        if comm is None:
+            if store is None:
+                raise ValueError("PycclBackend needs a store or a communicator")
+            agree(store, f"{name}/options", rank, size, own)
+            comm = MultiNodeCommunicator(
+                store, rank, size, device, name=name, timeout=timeout, **settings
+            )
+        self._comm = comm
         self._splits = 0
         self._stream = torch.cuda.Stream(device=device)
         self._window: _Window | None = None
@@ -153,8 +161,8 @@ class PycclBackend(BackendBase):
         return True
 
     @property
-    def options(self) -> None:
-        return None
+    def options(self) -> PycclOptions:
+        return self._options
 
     @property
     def supports_splitting(self) -> bool:
@@ -173,6 +181,7 @@ class PycclBackend(BackendBase):
     def split(
         self, store: dist.Store, ranks: Sequence[int], opts: object
     ) -> PycclBackend | None:
+        options = self._inherit(opts)
         split = self._splits
         self._splits += 1
         members = list(ranks)
@@ -185,13 +194,19 @@ class PycclBackend(BackendBase):
             len(members),
             f"{self._comm.name}/split{split}/{group}",
             _timeout(opts, self._timeout),
+            options,
         )
 
     def merge(
         self, store: dist.Store, opts: object, rank: int, size: int
     ) -> PycclBackend:
         return self._derived(
-            store, rank, size, "pyccl/merge", _timeout(opts, self._timeout)
+            store,
+            rank,
+            size,
+            "pyccl/merge",
+            _timeout(opts, self._timeout),
+            self._inherit(opts),
         )
 
     def shrink(
@@ -201,7 +216,7 @@ class PycclBackend(BackendBase):
         opts_override: object = None,
     ) -> PycclBackend:
         if opts_override is not None:
-            raise TypeError("pyccl does not take pg_options")
+            self._check_shrink_options(opts_override)
         if shrink_flags not in (SHRINK_DEFAULT, SHRINK_ABORT):
             raise ValueError(f"pyccl: unknown shrink flags {shrink_flags}")
         abort = shrink_flags == SHRINK_ABORT
@@ -215,13 +230,19 @@ class PycclBackend(BackendBase):
             self._device,
             timeout=self._timeout,
             name=comm.name,
-            scratch_bytes=self._scratch_bytes,
+            options=self._options,
             teardown=self._teardown,
             comm=comm,
         )
 
     def _derived(
-        self, store: dist.Store, rank: int, size: int, name: str, timeout: timedelta
+        self,
+        store: dist.Store,
+        rank: int,
+        size: int,
+        name: str,
+        timeout: timedelta,
+        options: PycclOptions,
     ) -> PycclBackend:
         return PycclBackend(
             store,
@@ -230,9 +251,49 @@ class PycclBackend(BackendBase):
             self._device,
             timeout=timeout,
             name=name,
-            scratch_bytes=self._scratch_bytes,
+            options=options,
             teardown=self._teardown,
         )
+
+    def _inherit(self, opts: object) -> PycclOptions:
+        if isinstance(opts, PycclOptions):
+            return opts
+        if opts is None or type(opts) is BackendBase.Options:
+            return self._options
+        raise TypeError(
+            f"pyccl takes PycclBackend.Options as pg_options, got {type(opts).__name__}"
+        )
+
+    def _check_shrink_options(self, opts: object) -> None:
+        theirs = self._inherit(opts).settings()
+        mine = self._options.settings()
+        differ = [
+            f"{name}={theirs[name]!r} (parent {mine[name]!r})"
+            for name in (*SETTINGS, "node")
+            if theirs[name] != mine[name]
+        ]
+        if differ:
+            raise ValueError(
+                "pyccl: shrink_group keeps the options of the parent group. These "
+                f"pg_options are different: {', '.join(differ)}"
+            )
+
+    def supports_tensor_alloc(self, device: torch.device | int) -> bool:
+        if isinstance(device, int):
+            return device == self._device.index
+        device = torch.device(device)
+        index = torch.cuda.current_device() if device.index is None else device.index
+        return device.type == "cuda" and index == self._device.index
+
+    def allocate_tensor(
+        self, size: int, *, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        if not self.supports_tensor_alloc(device):
+            raise ValueError(
+                f"pyccl allocate_tensor: the device is {device}, but the group uses "
+                f"{self._device}"
+            )
+        return symm_mem.empty(size, dtype=dtype, device=self._device)
 
     def allreduce(
         self, tensors: Sequence[torch.Tensor], opts: AllreduceOptions
@@ -510,8 +571,15 @@ class PycclBackend(BackendBase):
         tensor = self._single(tensors, "recv")
         return self._p2p(recvs=[(flat(tensor), srcRank)], tensor=tensor)
 
-    def recvAnysource(self, tensors: Sequence[torch.Tensor], tag: int) -> PycclWork:
-        raise NotImplementedError("pyccl does not support a receive from any source")
+    def recv_anysource(self, tensors: Sequence[torch.Tensor], tag: int) -> PycclWork:
+        tensor = self._single(tensors, "recv_anysource")
+        if self._window is not None:
+            raise RuntimeError(
+                "pyccl: a receive from any source cannot be in a coalescing window"
+            )
+        return self._launch(True, lambda: self._comm.recv_any(flat(tensor)), [tensor])
+
+    recvAnysource = recv_anysource
 
     def start_coalescing(self) -> None:
         if self._window is not None:
@@ -561,7 +629,7 @@ class PycclBackend(BackendBase):
     def _launch(
         self,
         async_op: bool,
-        run: Callable[[], None],
+        run: Callable[[], int | None],
         result: list[torch.Tensor],
         *,
         keep: Sequence[torch.Tensor] = (),
@@ -573,13 +641,15 @@ class PycclBackend(BackendBase):
             self._stream.wait_stream(current)
             stream = self._stream
         with torch.cuda.device(self._device), torch.cuda.stream(stream):
-            run()
+            source = run()
         if stream is not current:
             for t in (*result, *keep):
                 t.record_stream(stream)
         event = torch.cuda.Event()
         event.record(stream)
-        return PycclWork(self._device, stream, event, result, sync_host=sync_host)
+        return PycclWork(
+            self._device, stream, event, result, sync_host=sync_host, source=source
+        )
 
     def _single(self, tensors: Sequence[torch.Tensor], op: str) -> torch.Tensor:
         if len(tensors) != 1:
@@ -667,20 +737,38 @@ def _group_name(dist_opts: _DistributedBackendOptions) -> str:
     return f"{parent.name}/{dist_opts.group_id}"
 
 
+def _options_for(
+    dist_opts: _DistributedBackendOptions, pg_options: object
+) -> PycclOptions:
+    if isinstance(pg_options, PycclOptions):
+        return pg_options
+    if pg_options is not None and type(pg_options) is not BackendBase.Options:
+        raise TypeError(
+            f"pyccl takes PycclBackend.Options as pg_options, got "
+            f"{type(pg_options).__name__}"
+        )
+    parent = dist_opts.split_from
+    if isinstance(parent, PycclBackend):
+        return parent.options
+    return PycclOptions()
+
+
 def _create_backend(
     dist_opts: _DistributedBackendOptions, pg_options: object
 ) -> PycclBackend:
-    if pg_options is not None:
-        raise TypeError("pyccl does not take pg_options")
-    return PycclBackend(
+    backend = PycclBackend(
         dist_opts.store,
         dist_opts.group_rank,
         dist_opts.group_size,
         resolve_device(dist_opts),
         timeout=dist_opts.timeout,
         name=_group_name(dist_opts),
+        options=_options_for(dist_opts, pg_options),
         teardown=os.environ.get(ERROR_HANDLING_ENV, "1") != "0",
     )
+    backend.options.group_name = dist_opts.group_id
+    backend.options.global_ranks_in_group = dist_opts.global_ranks_in_group
+    return backend
 
 
 def register() -> None:

@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 from torchpyimpl.distributed.backends.pyccl._backend import PycclBackend, register
+from torchpyimpl.distributed.backends.pyccl._options import PycclOptions
+from torchpyimpl.distributed.backends.pyccl._window import new_window, PycclWindow
 
 
-__all__ = ["PycclBackend", "register"]
+__all__ = ["PycclBackend", "PycclOptions", "PycclWindow", "new_window", "register"]

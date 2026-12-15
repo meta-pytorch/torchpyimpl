@@ -38,6 +38,8 @@ STATUS = f"{PKG}/device/status.py"
 GROUPS = f"{PKG}/_groups.py"
 WINDOW_KERNEL = f"{ALGO}/window.py"
 BACKEND = "torchpyimpl/distributed/backends/pyccl/_backend.py"
+BACKEND_OPTIONS = "torchpyimpl/distributed/backends/pyccl/_options.py"
+BACKEND_WINDOW = "torchpyimpl/distributed/backends/pyccl/_window.py"
 MULTI = f"{PKG}/_multinode.py"
 BARRIER_0 = (
     "        block_barrier(flag_table, rank, 0, deadline, world_size, bounded)\n"
@@ -766,6 +768,86 @@ MUTANTS: tuple[Mutant, ...] = (
         "        piece = rank * nbytes if pattern == Pattern.ALL_TO_ALL else 0",
         "        piece = 0",
         "window_inputs_match",
+    ),
+    Mutant(
+        "any source: no wait for the earlier calls",
+        COMM,
+        "            torch.cuda.current_stream(self._index).synchronize()\n",
+        "",
+        "earlier_receives",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "any source: take the lowest pending rank",
+        COMM,
+        "        order = [(self._last_source + k) % w for k in range(1, w + 1)]\n",
+        "        order = list(range(w))\n",
+        "in_turn",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "any source: the poll ignores the abort word",
+        COMM,
+        "            self.check()\n            if self._bounded and time.monotonic() > deadline:",
+        "            if self._bounded and time.monotonic() > deadline:",
+        "abort_stops_a_waiting_recv_any",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "any source: the poll has no deadline",
+        COMM,
+        "            if self._bounded and time.monotonic() > deadline:",
+        "            if self._bounded and time.monotonic() < 0:",
+        "recv_any_stops_at_the_deadline",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "any source: the work keeps no source rank",
+        BACKEND,
+        "            source = run()\n",
+        "            source = run() and None\n",
+        "c10d_recv_from_any_source",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "options: new_group does not inherit the options of the parent",
+        BACKEND,
+        "        return parent.options\n",
+        "        return PycclOptions()\n",
+        "use_and_inherit",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "options: split_group ignores pg_options",
+        BACKEND,
+        "        if isinstance(opts, PycclOptions):\n            return opts\n",
+        "        if isinstance(opts, PycclOptions):\n            return self._options\n",
+        "use_and_inherit",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "options: the ranks do not compare the options",
+        BACKEND_OPTIONS,
+        "    values = [json.loads(v) for v in store.multi_get(keys)]\n",
+        "    values = [json.loads(store.get(keys[rank]))] * world_size\n",
+        "different_options",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "window: put ignores the element size",
+        BACKEND_WINDOW,
+        "        offset = target_offset_nelems * target.element_size()\n",
+        "        offset = target_offset_nelems\n",
+        "map_to_pyccl_windows",
+        where=BACKEND_TESTS,
+    ),
+    Mutant(
+        "window: wait_signal waits for no signal",
+        BACKEND_WINDOW,
+        "comm.wait_signal([(peer_rank, SIGNAL, 1)])",
+        "comm.wait_signal([(peer_rank, SIGNAL, 0)])",
+        "map_to_pyccl_windows",
+        where=BACKEND_TESTS,
     ),
 )
 

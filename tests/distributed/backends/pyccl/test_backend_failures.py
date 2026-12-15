@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import signal
 import threading
+import time
 from datetime import timedelta
 
 import pytest
@@ -18,7 +19,7 @@ import torch.multiprocessing as mp
 
 from tests.distributed.backends.pyccl import _backend_world as W
 
-from torchpyimpl.distributed.backends.pyccl import register
+from torchpyimpl.distributed.backends.pyccl import PycclOptions, register
 from torchpyimpl.distributed.backends.pyccl._backend import (
     ERROR_HANDLING_ENV,
     SHRINK_ABORT,
@@ -127,7 +128,12 @@ def _shrink_worker(rank: int, size: int, port: int, flags: int) -> None:
         return
     if flags == SHRINK_ABORT:
         dist.all_reduce(torch.ones(1 << 20, device=device))
-    group = dist.shrink_group([1], shrink_flags=flags)
+    with pytest.raises(ValueError, match="scratch_bytes=1048576 .parent 268435456"):
+        dist.shrink_group(
+            [1], shrink_flags=flags, pg_options=PycclOptions(scratch_bytes=1 << 20)
+        )
+    group = dist.shrink_group([1], shrink_flags=flags, pg_options=PycclOptions())
+    assert group._get_backend(device).options.settings() == PycclOptions().settings()
     assert group.size() == 1
     assert dist.get_world_size() == 1
     x = torch.arange(7.0, device=device)
@@ -142,3 +148,25 @@ def _shrink_worker(rank: int, size: int, port: int, flags: int) -> None:
 @pytest.mark.parametrize("flags", [SHRINK_DEFAULT, SHRINK_ABORT])
 def test_shrink_group_leaves_out_a_rank(flags: int) -> None:
     mp.spawn(_shrink_worker, args=(2, W._free_port(), flags), nprocs=2, join=True)
+
+
+def _any_source_deadline_worker(rank: int, size: int, port: int) -> None:
+    device = _init(rank, size, port, SHORT)
+    store = dist.distributed_c10d._get_default_store()
+    if rank == 0:
+        start = time.monotonic()
+        with pytest.raises(PycclError, match="rank 0: waited 2 s for a send from any"):
+            dist.recv(torch.empty(64, device=device))
+        assert time.monotonic() - start < 5 * SHORT.total_seconds()
+        store.set("timed_out", "1")
+    else:
+        store.wait(["timed_out"], LONG)
+    x = torch.full((64,), float(rank + 1), device=device)
+    dist.all_reduce(x)
+    assert torch.equal(x.cpu(), torch.full((64,), 3.0))
+    dist.destroy_process_group()
+
+
+@pytest.mark.multi_gpu
+def test_a_receive_from_any_source_stops_at_the_deadline() -> None:
+    mp.spawn(_any_source_deadline_worker, args=(2, W._free_port()), nprocs=2, join=True)

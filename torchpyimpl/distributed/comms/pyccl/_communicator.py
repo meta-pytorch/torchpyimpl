@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 from typing import Any, NamedTuple, TYPE_CHECKING
 
@@ -59,6 +60,7 @@ from torchpyimpl.distributed.comms.pyccl.device import status as S
 from torchpyimpl.distributed.comms.pyccl.device.sync import (
     FLAG_BLOCKS,
     flag_slots,
+    P2P_READY,
     WINDOW_DONE,
     WINDOW_READY,
 )
@@ -70,6 +72,7 @@ DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
 COPY_ENGINE_MIN_BYTES: int = 192 << 20
 WINDOW_MIN_BYTES: int = 48 << 20
+ANY_SOURCE_POLL_S: float = 1e-4
 ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot")
 PRELOADED: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16, torch.float32)
 _ALIGN: int = 128
@@ -240,6 +243,7 @@ class Communicator:
         self._group = None
         self._signal_count = DEFAULT_SIGNALS
         self._one_sided: OneSided | None = None
+        self._last_source = rank
         self.error_parts: Callable[[], Sequence[Part]] = lambda: [self]
         flag_bytes = flag_area_bytes(world_size)
         with torch.cuda.device(index):
@@ -411,6 +415,51 @@ class Communicator:
 
     def recv(self, tensor: torch.Tensor, peer: int) -> None:
         self.batch_p2p([], [(tensor, peer)])
+
+    def recv_any(self, tensor: torch.Tensor) -> int:
+        self._check("recv_any", tensor)
+        if not _nbytes(tensor):
+            raise ValueError("recv_any: the tensor must have one byte or more")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "recv_any: a receive from any source selects the source on the host. "
+                "Do not use it in a CUDA graph capture"
+            )
+        self.check()
+        with torch.cuda.device(self._index):
+            self._stream()
+            torch.cuda.current_stream(self._index).synchronize()
+            source = self._next_sender()
+            self._last_source = source
+            self.recv(tensor, source)
+        return source
+
+    def _next_sender(self) -> int:
+        w = self.world_size
+        order = [(self._last_source + k) % w for k in range(1, w + 1)]
+        order.remove(self.rank)
+        deadline = time.monotonic() + self.timeout_ms / 1000
+        while True:
+            pending = self._pending_senders()
+            for source in order:
+                if source in pending:
+                    return source
+            self.check()
+            if self._bounded and time.monotonic() > deadline:
+                raise PycclError(
+                    f"pyccl {self.name}: rank {self._rank_names[self.rank]}: waited "
+                    f"{self.timeout_ms / 1000:g} s for a send from any rank. No rank "
+                    f"sent a tensor to this rank. No kernel started, so the "
+                    f"communicator can do more work"
+                )
+            time.sleep(ANY_SOURCE_POLL_S)
+
+    def _pending_senders(self) -> set[int]:
+        own = self._buffer if self._buffer.dim() == 1 else self._buffer[self.rank]
+        start = 4 * P2P_READY * FLAG_BLOCKS * self.world_size
+        flags = own[start : start + 4 * self.world_size].view(torch.int32)
+        with torch.cuda.stream(self._side):
+            return {s for s, flag in enumerate(flags.tolist()) if flag}
 
     def batch_p2p(
         self,
