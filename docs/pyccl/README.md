@@ -39,7 +39,7 @@ buffer from torchpyimpl symmetric memory and does the rendezvous through a
 | Part | Size | Use |
 |---|---|---|
 | flags | `2 * 128 * world_size` int32, rounded up to 128 bytes | block barriers |
-| scratch | `scratch_bytes` (default 32 MiB) | data of the algorithms |
+| scratch | `scratch_bytes` (default 64 MiB) | data of the algorithms |
 
 `all_reduce(tensor)` is a sum in place, on the current stream. It accepts
 contiguous bf16, fp16 and fp32 tensors on the device of the communicator.
@@ -54,7 +54,8 @@ an algorithm never changes a result, and all ranks get the same bits. See
 ## Algorithms
 
 The communicator selects an algorithm from the size in bytes. At
-`ONE_SHOT_MAX_BYTES` or less it uses one-shot, and above it uses two-shot. A
+`ONE_SHOT_MAX_BYTES` (64 KiB) or less it uses one-shot, and above it uses
+two-shot. A
 tensor larger than the scratch buffer goes in chunks. The elements after the last
 full 16-byte vector, and tensors that are not 16-byte aligned, use the one-shot
 kernel with one element in each vector.
@@ -114,6 +115,25 @@ algorithm for the same call.
 
 Each spin has a deadline (`timeout`). After the deadline the kernel stops with a
 trap, and CUDA reports an error on the next synchronization.
+
+## Performance
+
+Two GB200 GPUs on NVLink, NCCL 2.32.6, bf16, time for each call in us
+(`bench_all_reduce.py --graph`). The bandwidth is the bus bandwidth.
+
+| Size | pyccl eager | NCCL eager | pyccl graph | NCCL graph | pyccl GB/s | NCCL GB/s |
+|---|---|---|---|---|---|---|
+| 4 KiB | 15.1 | 71.6 | 12.2 | 17.9 | 0.3 | 0.2 |
+| 64 KiB | 18.3 | 67.4 | 16.6 | 19.8 | 4.0 | 3.3 |
+| 1 MiB | 26.1 | 85.5 | 20.9 | 22.4 | 50 | 47 |
+| 8 MiB | 34.1 | 67.5 | 31.1 | 44.7 | 270 | 188 |
+| 32 MiB | 76.3 | 79.4 | 73.0 | 86.9 | 460 | 423 |
+| 256 MiB | 664 | 515 | 638 | 521 | 421 | 521 |
+
+The selection uses one-shot up to 64 KiB. Above it, two-shot is as fast or
+faster. From 64 MiB, NCCL is faster: the phases of two-shot do not overlap, and
+NCCL pipelines its steps. A larger scratch buffer does not close the gap
+(128 MiB gives 440 GB/s at 256 MiB).
 
 ## Host path
 
