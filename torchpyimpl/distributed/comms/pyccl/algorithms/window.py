@@ -50,6 +50,60 @@ def tag(index: int, offset: int) -> int:
     return (index << TAG_SHIFT) | offset
 
 
+@cute.jit
+def send_tag(
+    flag_table: Int64,
+    rank: Int32,
+    tag: Int64,
+    world_size: cutlass.Constexpr[int],
+) -> None:
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx < world_size and tidx != rank:
+        cute.arch.store(
+            cute.make_ptr(
+                Int64,
+                args_addr(peer_base(flag_table, tidx), rank, world_size),
+                GMEM,
+            ).llvm_ptr,
+            tag,
+            sem="relaxed",
+            scope="sys",
+        )
+
+
+@cute.jit
+def check_tag(
+    flag_table: Int64,
+    rank: Int32,
+    tag: Int64,
+    world_size: cutlass.Constexpr[int],
+) -> None:
+    tidx, _, _ = cute.arch.thread_idx()
+    bad = Int32(0)
+    if tidx < world_size and tidx != rank:
+        seen = cute.arch.load(
+            cute.make_ptr(
+                Int64,
+                args_addr(peer_base(flag_table, rank), tidx, world_size),
+                GMEM,
+            ).llvm_ptr,
+            Int64,
+            sem="relaxed",
+            scope="sys",
+        )
+        if seen != tag:
+            S.fail(
+                peer_base(flag_table, world_size),
+                S.WINDOW_MISMATCH,
+                Int64(tidx),
+                seen,
+                tag,
+            )
+            bad = Int32(1)
+    if S.block_any(bad) != Int32(0):
+        S.exit_block()
+
+
 @cute.kernel
 def _pyccl_window_kernel(
     flag_table: Int64,
@@ -64,43 +118,14 @@ def _pyccl_window_kernel(
     debug: cutlass.Constexpr[bool],
 ) -> None:
     if timeout_ns >= 0:
-        tidx, _, _ = cute.arch.thread_idx()
         deadline = cute.arch.globaltimer() + timeout_ns
         enter(flag_table, world_size)
         if cutlass.const_expr(phase == READY):
-            if tidx < world_size and tidx != rank:
-                cute.arch.store(
-                    cute.make_ptr(
-                        Int64,
-                        args_addr(peer_base(flag_table, tidx), rank, world_size),
-                        GMEM,
-                    ).llvm_ptr,
-                    tag,
-                    sem="relaxed",
-                    scope="sys",
-                )
+            send_tag(flag_table, rank, tag, world_size)
         debug_delay(phase, delay_phase, delay_ns, debug)
         block_barrier(flag_table, rank, phase, deadline, world_size, bounded)
         if cutlass.const_expr(phase == READY):
-            if tidx < world_size and tidx != rank:
-                seen = cute.arch.load(
-                    cute.make_ptr(
-                        Int64,
-                        args_addr(peer_base(flag_table, rank), tidx, world_size),
-                        GMEM,
-                    ).llvm_ptr,
-                    Int64,
-                    sem="relaxed",
-                    scope="sys",
-                )
-                if seen != tag:
-                    S.fail(
-                        peer_base(flag_table, world_size),
-                        S.WINDOW_MISMATCH,
-                        Int64(tidx),
-                        seen,
-                        tag,
-                    )
+            check_tag(flag_table, rank, tag, world_size)
 
 
 @cute.jit

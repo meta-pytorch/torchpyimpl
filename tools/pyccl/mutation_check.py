@@ -37,6 +37,7 @@ MLX5 = f"{PKG}/device/mlx5.py"
 STATUS = f"{PKG}/device/status.py"
 GROUPS = f"{PKG}/_groups.py"
 WINDOW_KERNEL = f"{ALGO}/window.py"
+WINDOW_REDUCE = f"{ALGO}/window_reduce.py"
 BACKEND = "torchpyimpl/distributed/backends/pyccl/_backend.py"
 BACKEND_OPTIONS = "torchpyimpl/distributed/backends/pyccl/_options.py"
 BACKEND_WINDOW = "torchpyimpl/distributed/backends/pyccl/_window.py"
@@ -744,8 +745,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "zero-copy: the pulls do not wait for the ready barrier",
         COMM,
-        "            side.wait_stream(main)\n            if output is not None:\n                for q in range(w):",
-        "            if output is not None:\n                for q in range(w):",
+        "            side.wait_stream(main)\n            if output is not None:\n                for q in sources:",
+        "            if output is not None:\n                for q in sources:",
         "barriers_order",
     ),
     Mutant(
@@ -758,14 +759,14 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "zero-copy: no check of the window and the offset",
         WINDOW_KERNEL,
-        "                if seen != tag:",
-        "                if seen != seen:",
+        "        if seen != tag:",
+        "        if seen != seen:",
         "disagree and offset",
     ),
     Mutant(
-        "zero-copy: all_to_all pulls the piece of rank 0",
+        "zero-copy: all_to_all and scatter pull the piece of rank 0",
         COMM,
-        "        piece = rank * nbytes if pattern == Pattern.ALL_TO_ALL else 0",
+        "        piece = rank * nbytes if pattern in _PIECES else 0",
         "        piece = 0",
         "window_inputs_match",
     ),
@@ -932,6 +933,98 @@ MUTANTS: tuple[Mutant, ...] = (
         "    share = link_qps // (peers * max(1, nics))\n",
         "    share = link_qps // max(1, nics)\n",
         "link_plan",
+    ),
+    Mutant(
+        "zero-copy: broadcast and scatter pull from rank 0",
+        COMM,
+        "            sources = [] if rank == root else [root]",
+        "            sources = [] if rank == root else [0]",
+        "window_inputs_match",
+    ),
+    Mutant(
+        "zero-copy: a block goes on after a tag mismatch",
+        WINDOW_KERNEL,
+        "    if S.block_any(bad) != Int32(0):\n        S.exit_block()\n",
+        "",
+        "disagree and offset and reduce",
+    ),
+    Mutant(
+        "zero-copy reduce: no ready barrier and no tag check",
+        WINDOW_REDUCE,
+        "        block_barrier(flag_table, rank, READY, deadline, world_size, bounded)\n",
+        "",
+        "barriers_order_the_reductions",
+        extra=(("        check_tag(flag_table, rank, tag, world_size)\n", ""),),
+    ),
+    Mutant(
+        "zero-copy reduce: no done barrier",
+        WINDOW_REDUCE,
+        "        block_barrier(flag_table, rank, DONE, deadline, world_size, bounded)\n",
+        "",
+        "barriers_order_the_reductions",
+    ),
+    Mutant(
+        "zero-copy reduce: no tag check",
+        WINDOW_REDUCE,
+        "        check_tag(flag_table, rank, tag, world_size)\n",
+        "",
+        "disagree and offset and reduce",
+    ),
+    Mutant(
+        "zero-copy reduce: all_reduce writes only its own window",
+        WINDOW_REDUCE,
+        "            targets = bases\n",
+        "            targets = [dst]\n",
+        "reductions_at_each_alignment",
+    ),
+    Mutant(
+        "zero-copy reduce: no scalar tail",
+        WINDOW_REDUCE,
+        "        if bidx == 0 and tidx < head + tail:",
+        "        if bidx == 0 and tidx < head:",
+        "reductions_at_each_alignment",
+    ),
+    Mutant(
+        "zero-copy reduce: no scalar head before the vectors",
+        COMM,
+        "        head = min(-start % VEC_BYTES // itemsize, hi - lo)\n",
+        "        head = 0\n",
+        "reductions_at_each_alignment",
+    ),
+    Mutant(
+        "zero-copy reduce: each rank reduces part 0 of reduce_scatter",
+        COMM,
+        "            lo, hi = rank * n, (rank + 1) * n\n",
+        "            lo, hi = 0, n\n",
+        "reductions_at_each_alignment",
+    ),
+    Mutant(
+        "zero-copy reduce: each rank writes the result of reduce",
+        COMM,
+        "            lo, hi = (0, n) if rank == root else (0, 0)\n",
+        "            lo, hi = 0, n\n",
+        "reductions_at_each_alignment",
+    ),
+    Mutant(
+        "zero-copy reduce: the output alignment ignores the head",
+        COMM,
+        "    if (t.data_ptr() + lead) % align == 0:\n",
+        "    if t.data_ptr() % align == 0:\n",
+        "reductions_at_each_alignment",
+    ),
+    Mutant(
+        "zero-copy reduce: no limit on the number of elements",
+        COMM,
+        "        if input.numel() >= WINDOW_NUMEL_LIMIT:\n            return False\n",
+        "",
+        "window_path_needs_fewer",
+    ),
+    Mutant(
+        "zero-copy reduce: the segments start after no head",
+        COMM,
+        "    cuts = [0, *(head + min(q * seg, body) * vec for q in range(1, w)), n]\n",
+        "    cuts = [0, *(min(q * seg, body) * vec for q in range(1, w)), n]\n",
+        "segments_cover",
     ),
 )
 
