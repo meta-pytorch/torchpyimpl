@@ -40,6 +40,9 @@ environments = [
     "sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 prerelease = "if-necessary-or-explicit"
+override-dependencies = [
+    "nvidia-nccl-cu13==2.32.6; sys_platform == 'linux'",
+]
 
 [[tool.uv.index]]
 name = "pytorch-nightly-cu132"
