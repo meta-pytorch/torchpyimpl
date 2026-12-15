@@ -21,6 +21,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from torchpyimpl.distributed.comms.pyccl import Communicator, testing as T
+from torchpyimpl.distributed.comms.pyccl._communicator import DEFAULT_SCRATCH_BYTES
 
 
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
@@ -98,6 +99,8 @@ def _worker(rank: int, size: int, port: int, args: argparse.Namespace) -> None:
         scratch_bytes=args.scratch_bytes,
     )
     comm._algorithm = None if args.algorithm == "auto" else args.algorithm
+    if args.two_shot_blocks:
+        comm._two_shot_blocks = args.two_shot_blocks
     dtype = _DTYPES[args.dtype]
     rows = []
     nbytes = args.min_bytes
@@ -149,10 +152,11 @@ def main() -> None:
     parser.add_argument("--dtype", choices=list(_DTYPES), default="bf16")
     parser.add_argument("--min-bytes", type=int, default=1 << 10)
     parser.add_argument("--max-bytes", type=int, default=64 << 20)
-    parser.add_argument("--scratch-bytes", type=int, default=64 << 20)
+    parser.add_argument("--scratch-bytes", type=int, default=DEFAULT_SCRATCH_BYTES)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--two-shot-blocks", type=int, default=0)
     parser.add_argument(
         "--algorithm", choices=["auto", "one_shot", "two_shot"], default="auto"
     )

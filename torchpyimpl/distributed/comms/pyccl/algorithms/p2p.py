@@ -32,14 +32,13 @@ from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
 from torchpyimpl.distributed.comms.pyccl.device.sync import (
     block_notify,
     block_wait,
-    FLAG_BLOCKS,
     P2P_DONE,
     P2P_READY,
     peer_base,
 )
 
 
-MAX_BLOCKS: int = FLAG_BLOCKS
+MAX_BLOCKS: int = 128
 NO_PEER: int = -1
 
 

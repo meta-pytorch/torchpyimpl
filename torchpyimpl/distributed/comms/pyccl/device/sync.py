@@ -15,7 +15,7 @@ from cutlass._mlir.dialects import llvm
 
 
 GMEM = cute.AddressSpace.gmem
-FLAG_BLOCKS: int = 128
+FLAG_BLOCKS: int = 512
 PHASES: int = 4
 P2P_READY: int = 2
 P2P_DONE: int = 3
