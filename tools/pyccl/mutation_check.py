@@ -41,6 +41,7 @@ DELAYS = "injected_delays"
 FAILURES = "virtual_rank_reports or stops_a_waiting_virtual"
 VIRTUAL = "virtual_ranks_match"
 NET_RS = "net_reduce_scatter or net_mixed"
+COPY_ENGINE = "copy_engine"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,6 +110,41 @@ MUTANTS: tuple[Mutant, ...] = (
         "                    if Int32(p) != rank:\n",
         "                    if True:\n",
         VIRTUAL,
+    ),
+    Mutant(
+        "copy engine: stage over a half that the peers still read",
+        COMM,
+        "                if ready is not None:\n                    main.wait_event(ready)\n",
+        "",
+        COPY_ENGINE,
+    ),
+    Mutant(
+        "copy engine: pull before the peers stage",
+        COMM,
+        "                side.wait_stream(main)\n                if self._debug_delay",
+        "                if self._debug_delay",
+        COPY_ENGINE,
+    ),
+    Mutant(
+        "copy engine: say the half is free before the pulls end",
+        COMM,
+        "                done.wait_stream(side)\n",
+        "",
+        COPY_ENGINE,
+    ),
+    Mutant(
+        "copy engine: return before the peers end their pulls",
+        COMM,
+        "            main.wait_stream(side)\n            main.wait_stream(done)\n",
+        "            main.wait_stream(side)\n",
+        COPY_ENGINE,
+    ),
+    Mutant(
+        "copy engine: pull the piece of rank 0",
+        COMM,
+        "                    piece = rank * chunk if pattern in _PIECES else 0\n",
+        "                    piece = 0\n",
+        COPY_ENGINE,
     ),
     Mutant(
         "gather: each rank receives",
@@ -222,14 +258,14 @@ MUTANTS: tuple[Mutant, ...] = (
         SYNC,
         "    _leave_if(Int32(S.dead(control) != Int64(0)))\n",
         "    _leave_if(Int32(0))\n",
-        "healthy_peer_never and True",
+        "healthy_peer_never and all_reduce-1",
     ),
     Mutant(
         "barrier: go on after a stopped spin",
         SYNC,
         "                bounded,\n            )\n    _leave_if(stop)\n\n\n@cute.jit\ndef block_notify(",
         "                bounded,\n            )\n    _leave_if(Int32(0))\n\n\n@cute.jit\ndef block_notify(",
-        "healthy_peer_never and False",
+        "healthy_peer_never and all_reduce-0",
     ),
     Mutant(
         "net post: post after a stop",

@@ -29,6 +29,7 @@ from torchpyimpl.distributed.comms.pyccl._status import (
 )
 from torchpyimpl.distributed.comms.pyccl._streams import StreamOrder
 from torchpyimpl.distributed.comms.pyccl.algorithms import (
+    copy_engine,
     exchange,
     one_shot,
     p2p,
@@ -38,6 +39,7 @@ from torchpyimpl.distributed.comms.pyccl.algorithms import (
 from torchpyimpl.distributed.comms.pyccl.algorithms._common import (
     copy_unit,
     NO_DELAY,
+    SMALL_LAUNCH_BLOCKS,
     VEC_BYTES,
 )
 from torchpyimpl.distributed.comms.pyccl.algorithms.exchange import Pattern
@@ -49,10 +51,13 @@ DEFAULT_SCRATCH_BYTES: int = 256 << 20
 MAX_SCRATCH_BYTES: int = 1 << 30
 DEFAULT_TIMEOUT: timedelta = timedelta(minutes=10)
 ONE_SHOT_MAX_BYTES: int = 64 << 10
+COPY_ENGINE_MIN_BYTES: int = 192 << 20
 ALGORITHMS: tuple[str, ...] = ("one_shot", "two_shot")
 PRELOADED: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16, torch.float32)
 _ALIGN: int = 128
 _ALL: int = -1
+_PIECES: tuple[Pattern, ...] = (Pattern.ALL_TO_ALL, Pattern.SCATTER)
+_FROM_ROOT: tuple[Pattern, ...] = (Pattern.BROADCAST, Pattern.SCATTER)
 _LOADED: dict[tuple[Any, ...], Callable[..., None]] = {}
 
 
@@ -190,6 +195,7 @@ class Communicator:
         self._slot_bytes = _slot_bytes(scratch_bytes, world_size)
         self._debug_delay = NO_DELAY
         self._algorithm: str | None = None
+        self._copy_engine_bytes = COPY_ENGINE_MIN_BYTES
         self._two_shot_blocks: int | None = None
         self._loaded: dict[tuple[Any, ...], Callable[..., None]] = {}
         self._order = StreamOrder(index)
@@ -202,9 +208,12 @@ class Communicator:
             self._flag_table = torch.tensor(
                 [*bases, self._status.ptr], dtype=torch.int64, device=self.device
             )
+            self._scratch_bases = [b + flag_bytes for b in bases]
             self._scratch_table = torch.tensor(
-                [b + flag_bytes for b in bases], dtype=torch.int64, device=self.device
+                self._scratch_bases, dtype=torch.int64, device=self.device
             )
+            self._side = torch.cuda.Stream(device=self.device)
+            self._done = torch.cuda.Stream(device=self.device)
             torch.cuda.synchronize()
             self._flag_ptr = int(self._flag_table.data_ptr())
             self._scratch_ptr = int(self._scratch_table.data_ptr())
@@ -598,6 +607,9 @@ class Communicator:
             return
         unit = copy_unit(nbytes)
         src = None if input is None else _staged(input, unit)
+        if self.world_size > 1 and nbytes * self.world_size >= self._copy_engine_bytes:
+            self._pull(pattern, root, src, output, nbytes, unit)
+            return
         dst = None if output is None else _staged(output, unit, copy=False)
         stream = self._stream()
         kernel = self._kernel(exchange, unit, pattern)
@@ -625,6 +637,142 @@ class Communicator:
             )
         if output is not None and dst is not None and dst is not output:
             output.copy_(dst)
+
+    def _pull(
+        self,
+        pattern: Pattern,
+        root: int,
+        src: torch.Tensor | None,
+        output: torch.Tensor | None,
+        nbytes: int,
+        unit: int,
+    ) -> None:
+        w, rank = self.world_size, self.rank
+        pieces = w if pattern in _PIECES else 1
+        half = self._slot_bytes * w
+        chunk = half // pieces
+        if pattern in _FROM_ROOT:
+            stages = rank == root
+            peers = [] if rank == root else [root]
+        elif pattern == Pattern.GATHER:
+            stages = rank != root
+            peers = [q for q in range(w) if q != rank] if rank == root else []
+        else:
+            stages = True
+            peers = [q for q in range(w) if q != rank]
+        own = output is not None and src is not None and pattern != Pattern.BROADCAST
+        main = torch.cuda.current_stream(self._index)
+        stream = self._stream()
+        side, done = self._side, self._done
+        staged = self._kernel(copy_engine, unit, copy_engine.STAGED)
+        pulled = self._kernel(copy_engine, VEC_BYTES, copy_engine.PULLED)
+        copied = self._kernel(copy_engine, unit, copy_engine.OWN)
+        free: list[torch.cuda.Event | None] = [None, None]
+        mine = self._scratch_bases[rank]
+        starts = range(0, nbytes, chunk)
+        try:
+            for c, start in enumerate(starts):
+                n = min(chunk, nbytes - start)
+                h = c % 2
+                ready = free[h]
+                if ready is not None:
+                    main.wait_event(ready)
+                staged(
+                    0 if src is None else src.data_ptr() + start,
+                    mine + h * half,
+                    self._flag_ptr,
+                    rank,
+                    n // unit if stages and src is not None else 0,
+                    pieces,
+                    nbytes // unit,
+                    chunk // unit,
+                    self._timeout_ns,
+                    *self._debug_delay,
+                    copy_engine.blocks(n * pieces),
+                    stream,
+                )
+                side.wait_stream(main)
+                if self._debug_delay[0] >= 0:
+                    copied(
+                        0,
+                        0,
+                        self._flag_ptr,
+                        rank,
+                        0,
+                        1,
+                        0,
+                        0,
+                        self._timeout_ns,
+                        *self._debug_delay,
+                        1,
+                        side.cuda_stream,
+                    )
+                if output is not None:
+                    piece = rank * chunk if pattern in _PIECES else 0
+                    for q in peers:
+                        to = q * nbytes if pattern not in _FROM_ROOT else 0
+                        copy_engine.copy(
+                            output.data_ptr() + to + start,
+                            self._scratch_bases[q] + h * half + piece,
+                            n,
+                            side.cuda_stream,
+                        )
+                done.wait_stream(side)
+                pulled(
+                    0,
+                    0,
+                    self._flag_ptr,
+                    rank,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self._timeout_ns,
+                    *self._debug_delay,
+                    1,
+                    done.cuda_stream,
+                )
+                event = torch.cuda.Event()
+                event.record(done)
+                free[h] = event
+                if own and c == min(1, len(starts) - 1):
+                    self._own_copy(copied, pattern, src, output, nbytes, unit, stream)
+        finally:
+            main.wait_stream(side)
+            main.wait_stream(done)
+
+    def _own_copy(
+        self,
+        kernel: Callable[..., None],
+        pattern: Pattern,
+        src: torch.Tensor | None,
+        output: torch.Tensor | None,
+        nbytes: int,
+        unit: int,
+        stream: int,
+    ) -> None:
+        if src is None or output is None:
+            return
+        rank = self.rank
+        dst = output.data_ptr() + (rank * nbytes if pattern not in _FROM_ROOT else 0)
+        start = src.data_ptr() + (rank * nbytes if pattern in _PIECES else 0)
+        if dst % unit:
+            copy_engine.copy(dst, start, nbytes, stream)
+            return
+        kernel(
+            start,
+            dst,
+            self._flag_ptr,
+            rank,
+            nbytes // unit,
+            1,
+            0,
+            0,
+            self._timeout_ns,
+            *self._debug_delay,
+            SMALL_LAUNCH_BLOCKS,
+            stream,
+        )
 
     def _barrier(self) -> None:
         stream = self._stream()

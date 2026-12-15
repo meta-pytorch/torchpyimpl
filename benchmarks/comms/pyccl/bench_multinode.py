@@ -107,6 +107,8 @@ def _ops(
         )
     if op in ("gather", "scatter"):
         return _rooted(op, comm, x)
+    if op == "broadcast":
+        return lambda: comm.broadcast(x, 0), lambda: dist.broadcast(y, 0)
     out, ref = torch.empty_like(x), torch.empty_like(x)
     if op == "all_to_all":
         return (
@@ -155,6 +157,7 @@ def main() -> None:
             "all_gather",
             "gather",
             "scatter",
+            "broadcast",
         ],
         default="all_reduce",
     )
@@ -169,6 +172,7 @@ def main() -> None:
     parser.add_argument("--p2p-chunk-bytes", type=int, default=DEFAULT_P2P_CHUNK_BYTES)
     parser.add_argument("--net-lag", type=int, default=DEFAULT_NET_LAG)
     parser.add_argument("--p2p-qps-per-nic", type=int, default=DEFAULT_P2P_QPS_PER_NIC)
+    parser.add_argument("--copy-engine-bytes", type=int, default=-1)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     size = int(os.environ["WORLD_SIZE"])
@@ -195,6 +199,8 @@ def main() -> None:
         p2p_qps_per_nic=args.p2p_qps_per_nic,
         timeout=timedelta(seconds=60),
     )
+    if args.copy_engine_bytes >= 0 and comm.local is not None:
+        comm.local._copy_engine_bytes = args.copy_engine_bytes
     dtype = _DTYPES[args.dtype]
     if rank == 0:
         head = f"{'bytes':>11} {'pyccl us':>10} {'nccl us':>10} {'pyccl GB/s':>10} {'nccl GB/s':>10}"
