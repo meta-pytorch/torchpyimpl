@@ -97,6 +97,7 @@ def _worker(rank: int, size: int, port: int, args: argparse.Namespace) -> None:
         device,
         scratch_bytes=args.scratch_bytes,
     )
+    comm._algorithm = None if args.algorithm == "auto" else args.algorithm
     dtype = _DTYPES[args.dtype]
     rows = []
     nbytes = args.min_bytes
@@ -148,10 +149,13 @@ def main() -> None:
     parser.add_argument("--dtype", choices=list(_DTYPES), default="bf16")
     parser.add_argument("--min-bytes", type=int, default=1 << 10)
     parser.add_argument("--max-bytes", type=int, default=64 << 20)
-    parser.add_argument("--scratch-bytes", type=int, default=16 << 20)
+    parser.add_argument("--scratch-bytes", type=int, default=32 << 20)
     parser.add_argument("--iters", type=int, default=50)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument(
+        "--algorithm", choices=["auto", "one_shot", "two_shot"], default="auto"
+    )
     args = parser.parse_args()
     mp.spawn(
         _worker, args=(args.world_size, _free_port(), args), nprocs=args.world_size

@@ -13,6 +13,9 @@ output with this specification bit for bit. They do not use a tolerance.
 |---|---|
 | `all_reduce` (sum), bf16, fp16, fp32 | Convert each input to fp32. Add the inputs in rank order 0, 1, ..., W-1, starting from the input of rank 0. Round the fp32 sum to the input dtype one time. |
 
+The one-shot and two-shot algorithms have the same contract. The contract tests
+run each algorithm, and also the automatic selection.
+
 `testing.fp32_accumulated_sum()` computes the specification on the CPU. The
 specification has these properties:
 
@@ -62,6 +65,10 @@ communication.
 The tests use sizes that are not a multiple of the vector width, tensors that
 are not 16-byte aligned, and tensors that are larger than the scratch buffer.
 
+Each test tensor is in a larger buffer, with 256 elements of guard bytes
+(`0x5A`) before and after it. The tests check that the guard bytes do not
+change, so a write outside the tensor fails a test.
+
 ## Synchronization tests
 
 A missing or wrong barrier gives a race. A race can stay hidden for a long
@@ -104,22 +111,31 @@ rank and checks that the other rank gets the error.
 
 ## Mutation checks
 
-A test that cannot fail does not prove anything. We change the code in ways
-that a real error would, and make sure that a test fails. Each change below
-makes at least one test fail.
+A test that cannot fail does not prove anything. `tools/pyccl/mutation_check.py`
+changes the code in ways that a real error would, runs the tests that must find
+the error, and puts the code back. It fails if a test does not find a change.
+A run with no tests is an error, not a find.
+
+```
+python tools/pyccl/mutation_check.py           # all changes
+python tools/pyccl/mutation_check.py -k two-shot
+```
 
 | Change | Test that fails |
 |---|---|
-| Remove the barrier before the reduce | the tests with injected delays |
-| Remove the barrier after the reduce | the tests with injected delays |
-| Add in an order that depends on the rank | virtual ranks, W >= 3 |
-| Round to the dtype after each add | virtual ranks, W >= 3 |
-| Start the sum from +0 | the contract test (`NEG_ZERO`) |
-| Drop the elements after the last full vector | the contract test |
-| `round_to()` uses the torch conversion | `test_numerics.py` |
-| The bound has no final rounding, or is 1000 times too large | `test_numerics.py` |
+| One-shot or two-shot: remove a barrier | the tests with injected delays |
+| One-shot: add the input of this rank first | virtual ranks, W >= 3 |
+| One-shot or two-shot: round after each add | virtual ranks, W >= 3 |
+| Two-shot: segments do not stop at the end of the data | the guard bands |
+| Barrier: the wait does not wait | the tests with injected delays (timeout) |
+| Communicator: drop the elements after the last full vector | the contract test |
+| Oracle: the reference starts from +0 | `test_numerics.py` (`NEG_ZERO`) |
 
-Do these checks again when you change a kernel or the oracle.
+`test_numerics.py` also fails if `round_to()` uses the torch conversion, or if
+the bound has no final rounding or is 1000 times too large.
+
+Run the mutation check when you change a kernel, the communicator or the oracle.
+Add a change to the list when you add a kernel.
 
 ## Comparison with NCCL
 
