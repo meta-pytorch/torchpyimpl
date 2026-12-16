@@ -265,3 +265,10 @@ The collective tests of each op run in three modes from `_modes.py`:
 synchronous, asynchronous and in a CUDA graph. In the graph mode, a test
 captures its ops in one graph. Then it replays the graph four times back to
 back, with new inputs and no host synchronization, and checks each result.
+
+`test_pyccl_parity.py` runs each collective of `pynccl` on a pyccl group and
+on a pynccl group with the same inputs. The results must be bitwise equal.
+The test runs each case with no forced algorithm and with each NVLS
+algorithm forced. A case that `covered()` in the test does not include
+must raise `NotImplementedError`. Thus `covered()` is the list of the
+cases that NVLS can do.
