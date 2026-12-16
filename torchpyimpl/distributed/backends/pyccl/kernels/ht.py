@@ -64,6 +64,21 @@ def _part(
     return start, end
 
 
+@cute.jit
+def _copy_parts(
+    dst: Int64,
+    src: Int64,
+    per_rank: Int32,
+    per_block: Int32,
+    n_vec: Int32,
+    world_size: cutlass.Constexpr[int],
+) -> None:
+    """Copy the vectors of this block in each rank part from ``src`` to ``dst``."""
+    for s in cutlass.range_constexpr(world_size):
+        start, end = _part(Int32(s), per_rank, per_block, n_vec)
+        _copy(dst, src, start, end)
+
+
 @cute.kernel
 def _two_shot_kernel(
     inp: Int64,
@@ -81,18 +96,21 @@ def _two_shot_kernel(
     timeout_ns: Int64,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    staged: cutlass.Constexpr[bool],
 ) -> None:
     """Two-shot (HT) all-reduce: each rank reduces 1/world_size of the data.
 
     Algorithm:
-        1. Each block copies its vectors of all rank parts of ``inp`` to the
-           staging buffer of this rank (``data``).
+        1. If ``staged``, each block copies its vectors of all rank parts of
+           ``inp`` to the staging buffer of this rank (``data``). Without
+           ``staged``, ``data`` is the tensor in symmetric memory and the
+           kernel works in place.
         2. block_barrier: the buffers of all ranks have the data.
         3. Rank ``r`` owns part ``r``. For each vector of its part, a thread
            reads the sum over all ranks with multimem.ld_reduce and writes it
            to every rank with multimem.st.
-        4. block_barrier. Then each block copies its vectors of all rank
-           parts from ``data`` to ``out``.
+        4. block_barrier. Then, if ``staged``, each block copies its
+           vectors of all rank parts from ``data`` to ``out``.
         After an abort, the kernel does not do the next steps.
 
     Tiling:
@@ -114,19 +132,22 @@ def _two_shot_kernel(
         timeout_ns: time in ns after which the kernel traps, or 0.
         world_size: number of ranks in the group.
         kind: data type: 0 float32, 1 bfloat16, 2 float16.
+        staged: true to copy through the staging buffer, false to work in
+            place on a tensor in symmetric memory.
 
     Topology:
         All GPUs of the group are in one NVLink domain with multicast
         (NVLS), for example H100 or GB200 with NVSwitch.
 
     Sizes:
-        Messages above the one-shot limit, of any size: the host splits a
-        large tensor into chunks of the staging buffer.
+        Messages above the one-shot limit. The staged form takes any size:
+        the host splits a large tensor into chunks of the staging buffer. The
+        in-place form takes a tensor in symmetric memory of any size, in one
+        launch and without copies.
     """
     deadline = deadline_after(timeout_ns)
-    for s in cutlass.range_constexpr(world_size):
-        start, end = _part(Int32(s), per_rank, per_block, n_vec)
-        _copy(data, inp, start, end)
+    if cutlass.const_expr(staged):
+        _copy_parts(data, inp, per_rank, per_block, n_vec, world_size)
     aborted = block_barrier(
         counters, mc_pad, pad, abort_flag, rank, deadline, world_size
     )
@@ -140,10 +161,8 @@ def _two_shot_kernel(
         aborted = block_barrier(
             counters, mc_pad, pad, abort_flag, rank, deadline, world_size
         )
-        if aborted == Int32(0):
-            for s in cutlass.range_constexpr(world_size):
-                start, end = _part(Int32(s), per_rank, per_block, n_vec)
-                _copy(out, data, start, end)
+        if cutlass.const_expr(staged) and aborted == Int32(0):
+            _copy_parts(out, data, per_rank, per_block, n_vec, world_size)
 
 
 @cute.jit
@@ -164,18 +183,42 @@ def _launch_two_shot(
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
+    staged: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _two_shot_kernel(
         inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_rank, per_block, timeout_ns, world_size, kind,
+        per_rank, per_block, timeout_ns, world_size, kind, staged,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _two_shot(world_size: int, kind: int, device: int) -> Launcher:
+def _two_shot(world_size: int, kind: int, staged: bool, device: int) -> Launcher:
     types = (Int64,) * 8 + (Int32, Int32, Int32, Int32, Int64, Int32)
-    return Launcher(_launch_two_shot, types, world_size, kind)
+    return Launcher(_launch_two_shot, types, world_size, kind, staged)
+
+
+def _launch(
+    launch: Launcher,
+    inp: int,
+    out: int,
+    data: int,
+    mc_data: int,
+    n_vec: int,
+    ws: Workspace,
+    rank: int,
+    world_size: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Compute the tiling, then launch one two-shot kernel on ``n_vec`` vectors."""
+    per_rank = -(-n_vec // world_size)
+    blocks = min(MAX_BLOCKS, -(-per_rank // _THREADS))
+    per_block = -(-per_rank // blocks)
+    launch(
+        stream, inp, out, data, mc_data, ws.counters.data_ptr(), ws.mc_pad, ws.pad,
+        ws.abort_flag.data_ptr(), rank, n_vec, per_rank, per_block, timeout_ns, blocks,
+    )  # fmt: skip
 
 
 def two_shot_all_reduce(
@@ -196,15 +239,36 @@ def two_shot_all_reduce(
     ``nbytes`` must be a multiple of 16. All ranks must call it with the same
     ``nbytes``.
     """
-    launch = _two_shot(world_size, DTYPES[dtype], device)
+    launch = _two_shot(world_size, DTYPES[dtype], True, device)
     chunk = ws.nbytes // VEC_BYTES * VEC_BYTES
     for offset in range(0, nbytes, chunk):
         n_vec = min(chunk, nbytes - offset) // VEC_BYTES
-        per_rank = -(-n_vec // world_size)
-        blocks = min(MAX_BLOCKS, -(-per_rank // _THREADS))
-        per_block = -(-per_rank // blocks)
-        launch(
-            stream, inp + offset, out + offset, ws.data, ws.mc_data,
-            ws.counters.data_ptr(), ws.mc_pad, ws.pad, ws.abort_flag.data_ptr(),
-            rank, n_vec, per_rank, per_block, timeout_ns, blocks,
+        _launch(
+            launch, inp + offset, out + offset, ws.data, ws.mc_data, n_vec, ws,
+            rank, world_size, stream, timeout_ns,
         )  # fmt: skip
+
+
+def two_shot_all_reduce_symmetric(
+    ptr: int,
+    mc_ptr: int,
+    nbytes: int,
+    dtype: torch.dtype,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Launch the two-shot kernel in place on a tensor in symmetric memory.
+
+    ``ptr`` and ``mc_ptr`` are the local and multicast addresses of the tensor.
+    All ranks must use views at the same offset of the allocation.
+    """
+    launch = _two_shot(world_size, DTYPES[dtype], False, device)
+    _launch(
+        launch, ptr, ptr, ptr, mc_ptr, nbytes // VEC_BYTES, ws, rank, world_size,
+        stream, timeout_ns,
+    )  # fmt: skip

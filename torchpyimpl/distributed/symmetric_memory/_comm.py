@@ -81,12 +81,12 @@ def _synthetic_group_id(pg: dist.ProcessGroup, dev_index: int) -> int:
 
 def _resolve_comm_ptr(pg: dist.ProcessGroup, device: torch.device) -> int:
     backend = dist.get_backend_impl(pg, device)
-    # pyrefly: ignore [missing-attribute]
-    ptr = int(backend.comm_ptr)
+    ptr = int(getattr(backend, "comm_ptr", 0))
     if ptr == 0:
         raise RuntimeError(
-            f"{type(backend).__name__} returned a null comm pointer for device "
-            f"{device}."
+            f"{type(backend).__name__} has no NCCL communicator for device "
+            f"{device}. NCCL symmetric memory needs a process group with an NCCL "
+            "communicator."
         )
     logger.debug("resolved ncclComm_t for device %s: 0x%x", device, ptr)
     return ptr

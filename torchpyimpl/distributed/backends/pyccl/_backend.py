@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import cast, TYPE_CHECKING
 
@@ -27,11 +28,16 @@ from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Wo
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
-from torchpyimpl.distributed.backends.pyccl.kernels.ht import two_shot_all_reduce
+from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
+    two_shot_all_reduce,
+    two_shot_all_reduce_symmetric,
+)
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_all_reduce,
     ll_slot_bytes,
 )
+from torchpyimpl.distributed.symmetric_memory import _symm_mem
+from torchpyimpl.distributed.symmetric_memory._api import find_rendezvous
 
 
 if TYPE_CHECKING:
@@ -69,6 +75,7 @@ if TYPE_CHECKING:
 _SHRINK_ABORT = 0x01
 
 _WORKSPACE_BYTES = 4 << 20
+_MAX_VECS = 1 << 30
 ONE_SHOT_MAX_BYTES = 128 << 10
 
 _RedOpType = dist.ReduceOp.RedOpType
@@ -143,6 +150,7 @@ class PyCCLBackend(BackendBase):
         self._watch = OpWatch(self._failure, self._describe, device.index)
         self._seq = 0
         self._batch: _Batch | None = None
+        self._group: weakref.ref[dist.ProcessGroup] | None = None
         self._workspace: Workspace | None = None
         self._nvls_stream: torch.cuda.Stream | None = None
         self._nvls_done = torch.cuda.Event()
@@ -612,7 +620,27 @@ class PyCCLBackend(BackendBase):
         if op != dist.ReduceOp.SUM or tensor.dtype not in DTYPES or nbytes % VEC_BYTES:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
         ws = self._ws()
+        mc_ptr = 0
+        if nbytes > ll_slot_bytes(ws, self.size()):
+            mc_ptr = self._multicast_address(tensor)
         timeout_ns = self._trap_after_ns(opts.timeout)
+        if mc_ptr:
+
+            def in_place(stream: int) -> None:
+                two_shot_all_reduce_symmetric(
+                    tensor.data_ptr(),
+                    mc_ptr,
+                    nbytes,
+                    tensor.dtype,
+                    ws,
+                    rank=self.rank(),
+                    world_size=self.size(),
+                    device=self.device.index,
+                    stream=stream,
+                    timeout_ns=timeout_ns,
+                )
+
+            return self._nvls_launch("allreduce", opts, in_place, tensor)
         if nbytes <= ll_slot_bytes(ws, self.size()):
             all_reduce = ll_all_reduce
         elif nbytes <= ONE_SHOT_MAX_BYTES:
@@ -881,6 +909,40 @@ class PyCCLBackend(BackendBase):
                 return
             time.sleep(1e-3)
 
+    def _multicast_address(self, tensor: torch.Tensor) -> int:
+        # All ranks must select the same kernel, so this check uses only
+        # values that are the same on all ranks. A rendezvous on the group is
+        # a promise that each rank gives a view at the same offset in the
+        # allocation. Thus the check uses the offset, not the local address.
+        # Each allocation starts at an aligned address, so an aligned offset
+        # gives an aligned address. A view at an unaligned offset goes to the
+        # staged kernel on all ranks.
+        nbytes = tensor.numel() * tensor.element_size()
+        if nbytes // VEC_BYTES > _MAX_VECS:
+            return 0
+        allocator, rec, offset = _symm_mem.find_owner(int(tensor.data_ptr()))
+        if rec is None or allocator.requires_nccl_comm or offset % VEC_BYTES:
+            return 0
+        handle = find_rendezvous(tensor, self._process_group())
+        return 0 if handle is None else handle.multicast_ptr
+
+    def _process_group(self) -> dist.ProcessGroup:
+        group = self._group() if self._group is not None else None
+        if group is None:
+            group = self._find_group()
+            self._group = weakref.ref(group)
+        return group
+
+    def _find_group(self) -> dist.ProcessGroup:
+        for group in list(dist.distributed_c10d._world.pg_map):
+            try:
+                backend = dist.get_backend_impl(group, self.device)
+            except RuntimeError:
+                continue
+            if backend is self:
+                return group
+        raise RuntimeError("pyccl: this backend belongs to no process group")
+
 
 def _backend_options(
     dist_opts: _DistributedBackendOptions, pg_options: object
@@ -899,13 +961,17 @@ def _backend_options(
 
 
 def _create(dist_opts: _DistributedBackendOptions, pg_options: object) -> PyCCLBackend:
-    return PyCCLBackend(
+    backend = PyCCLBackend(
         dist_opts.store,
         dist_opts.group_rank,
         dist_opts.group_size,
         _backend_options(dist_opts, pg_options),
         resolve_device(dist_opts),
     )
+    group = getattr(dist_opts, "process_group", None)
+    if group is not None:
+        backend._group = weakref.ref(group)
+    return backend
 
 
 def register() -> None:
