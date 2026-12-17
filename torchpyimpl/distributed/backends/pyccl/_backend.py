@@ -1,0 +1,777 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+
+from __future__ import annotations
+
+import contextlib
+import functools
+from dataclasses import dataclass, field
+from typing import cast, TYPE_CHECKING
+
+import torch
+import torch.distributed as dist
+from torch._C import _distributed_c10d as c10d
+from torch._C._distributed_c10d import ErrorType
+
+from torchpyimpl.distributed.backends._compat import BackendBase
+from torchpyimpl.distributed.backends._watchdog import Failure, OpWatch
+from torchpyimpl.distributed.backends._work import Work
+from torchpyimpl.distributed.backends.nccl._bootstrap import resolve_device
+from torchpyimpl.distributed.backends.nccl._types import check_tensor, single_tensor
+from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+    from datetime import timedelta
+    from typing import Self
+
+    from torch._C._distributed_c10d import (
+        _DistributedBackendOptions,
+        AllgatherOptions,
+        AllreduceCoalescedOptions,
+        AllreduceOptions,
+        AllToAllOptions,
+        BarrierOptions,
+        BroadcastOptions,
+        GatherOptions,
+        ReduceOptions,
+        ReduceScatterOptions,
+        ScatterOptions,
+    )
+
+    _Options = (
+        AllreduceOptions
+        | AllgatherOptions
+        | AllToAllOptions
+        | BarrierOptions
+        | BroadcastOptions
+        | GatherOptions
+        | ReduceOptions
+        | ReduceScatterOptions
+        | ScatterOptions
+    )
+
+
+_SHRINK_ABORT = 0x01
+
+
+@contextlib.contextmanager
+def _on_stream(device: int, stream: torch.cuda.Stream) -> Iterator[None]:
+    prev_device = torch.cuda.current_device()
+    if prev_device != device:
+        torch.cuda.set_device(device)
+    try:
+        prev_stream = torch.cuda.current_stream(device)
+        switch = prev_stream != stream
+        if switch:
+            torch.cuda.set_stream(stream)
+        try:
+            yield
+        finally:
+            if switch:
+                torch.cuda.set_stream(prev_stream)
+    finally:
+        if prev_device != device:
+            torch.cuda.set_device(prev_device)
+
+
+def _op_name(op: object) -> str:
+    kind = getattr(op, "op", op)
+    return str(getattr(kind, "name", kind))
+
+
+@dataclass
+class _Batch:
+    streams: list[torch.cuda.Stream] = field(default_factory=list)
+    ops: list[str] = field(default_factory=list)
+    tensors: list[torch.Tensor] = field(default_factory=list)
+    works: list[Work] = field(default_factory=list)
+    error: Exception | None = None
+
+
+def _batchable[F: Callable[..., Work]](fn: F) -> F:
+    @functools.wraps(fn)
+    def op(self: PyCCLBackend, *args: object, **kwargs: object) -> Work:
+        batch = self._batch
+        if batch is None:
+            return fn(self, *args, **kwargs)
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception as e:
+            return self._defer(batch, e)
+
+    return cast("F", op)
+
+
+class PyCCLBackend(BackendBase):
+    def __init__(
+        self,
+        store: dist.Store,
+        rank: int,
+        size: int,
+        options: PyCCLOptions,
+        device: torch.device,
+    ) -> None:
+        super().__init__(rank, size)
+        self._options = options
+        self._device = device
+        self._store = store
+        self._shrinks = 0
+        self._stream = torch.cuda.Stream(
+            device=device, priority=-1 if options.is_high_priority_stream else 0
+        )
+        self._failure = Failure(self._abort_comm)
+        self._watch = OpWatch(self._failure, self._describe, device.index)
+        self._seq = 0
+        self._batch: _Batch | None = None
+
+    def __repr__(self) -> str:
+        return (
+            f"PyCCLBackend(rank={self.rank()}, size={self.size()}, "
+            f"device={self._device})"
+        )
+
+    @property
+    def options(self) -> PyCCLOptions:
+        return self._options
+
+    def getBackendName(self) -> str:
+        return BACKEND_NAME
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    def get_error(self) -> ErrorType:
+        return self._failure.kind
+
+    def set_timeout(self, timeout: timedelta) -> None:
+        self._options._timeout = timeout
+
+    def abort(self) -> None:
+        self._failure.mark(ErrorType.COMM_ERROR, f"pyccl: {self} was aborted")
+        self._abort_comm()
+
+    def _abort_comm(self) -> None:
+        pass
+
+    def shutdown(self) -> None:
+        self._watch.close()
+
+    def _no_kernel(
+        self,
+        op: str,
+        *tensors: torch.Tensor,
+        reduce_op: object = None,
+    ) -> NotImplementedError:
+        what = ", ".join(f"{t.dtype} {tuple(t.shape)}" for t in tensors) or "this call"
+        if reduce_op is not None:
+            what += f" with {_op_name(reduce_op)}"
+        return NotImplementedError(
+            f"pyccl {op}: no NVLS kernel for {what}. See the Limitations section of "
+            "docs/backends/pyccl.md."
+        )
+
+    def _single(self, tensors: Sequence[torch.Tensor], op: str) -> torch.Tensor:
+        tensor = single_tensor(tensors, op)
+        check_tensor(tensor, self._device)
+        return tensor
+
+    def _peer_tensors(
+        self, tensors: Sequence[torch.Tensor], like: torch.Tensor, op: str
+    ) -> list[torch.Tensor]:
+        if len(tensors) != self.size():
+            raise ValueError(
+                f"pyccl {op} expects {self.size()} tensors, one per rank, got "
+                f"{len(tensors)}"
+            )
+        for t in tensors:
+            check_tensor(t, self._device)
+            if t.dtype != like.dtype or t.numel() != like.numel():
+                raise ValueError(
+                    f"pyccl {op}: every tensor must match the {like.dtype} input "
+                    f"of {like.numel()} elements, got {t.dtype} with {t.numel()}"
+                )
+        return list(tensors)
+
+    def _check_sharded(self, full: torch.Tensor, shard: torch.Tensor, op: str) -> None:
+        check_tensor(full, self._device)
+        check_tensor(shard, self._device)
+        if full.dtype != shard.dtype:
+            raise TypeError(
+                f"pyccl {op}: the tensors must have the same type, got {full.dtype} "
+                f"and {shard.dtype}"
+            )
+        if full.numel() != self.size() * shard.numel():
+            raise ValueError(
+                f"pyccl {op}: the full tensor must have world_size times the elements "
+                f"of the shard, got {full.numel()} and {shard.numel()}"
+            )
+
+    def _per_rank_list(
+        self,
+        lists: Sequence[Sequence[torch.Tensor]],
+        own: torch.Tensor,
+        op: str,
+        *,
+        any_device: bool = False,
+    ) -> list[torch.Tensor]:
+        if len(lists) != 1 or len(lists[0]) != self.size():
+            raise ValueError(f"pyccl {op} expects one list of {self.size()} tensors")
+        tensors = list(lists[0])
+        for t in tensors:
+            check_tensor(t, t.device if any_device and t.is_cuda else self._device)
+            if t.dtype != own.dtype:
+                raise ValueError(f"pyccl {op}: every tensor must be {own.dtype}")
+        if tensors[self.rank()].numel() != own.numel():
+            raise ValueError(
+                f"pyccl {op}: this rank's entry must have {own.numel()} elements"
+            )
+        return tensors
+
+    def _root_tensors(
+        self,
+        lists: Sequence[Sequence[torch.Tensor]],
+        like: torch.Tensor,
+        root: int,
+        op: str,
+    ) -> list[torch.Tensor]:
+        if self.rank() != root:
+            if any(lists):
+                raise ValueError(f"pyccl {op}: only the root rank takes a tensor list")
+            return []
+        if len(lists) != 1:
+            raise ValueError(f"pyccl {op} expects one tensor list on the root rank")
+        return self._peer_tensors(lists[0], like, op)
+
+    def _op_stream(self, async_op: bool) -> torch.cuda.Stream:
+        current = torch.cuda.current_stream(self._device.index)
+        if not async_op:
+            return current
+        self._stream.wait_stream(current)
+        return self._stream
+
+    def _launch(
+        self,
+        op: str,
+        async_op: bool,
+        enqueue: Callable[[int], None],
+        tensors: Sequence[torch.Tensor],
+        *,
+        result: list[torch.Tensor] | None = None,
+        sync_host: bool = False,
+        timeout: timedelta | None = None,
+    ) -> Work:
+        self._failure.check()
+        if self._batch is not None:
+            return self._add_to_batch(
+                self._batch, op, async_op, enqueue, tensors, result
+            )
+        if timeout is None or timeout.total_seconds() <= 0:
+            timeout = self._options._timeout
+        seq = self._next_seq()
+        stream = self._op_stream(async_op)
+        with _on_stream(self._device.index, stream):
+            enqueue(stream.cuda_stream)
+        return self._complete(op, seq, stream, tensors, result, sync_host, timeout)
+
+    def _complete(
+        self,
+        op: str,
+        seq: int,
+        stream: torch.cuda.Stream,
+        tensors: Sequence[torch.Tensor],
+        result: list[torch.Tensor] | None,
+        sync_host: bool,
+        timeout: timedelta,
+    ) -> Work:
+        if stream is self._stream:
+            for t in tensors:
+                t.record_stream(stream)
+        event = torch.cuda.Event()
+        event.record(stream)
+        if not stream.is_capturing():
+            self._watch.add(event, stream.cuda_stream, timeout, op, seq)
+        return Work(
+            self._device,
+            stream,
+            event,
+            result if result is not None else [],
+            self._failure.check,
+            sync_host=sync_host,
+        )
+
+    def _describe(self, op: str, seq: int) -> str:
+        return (
+            f"pyccl {op} #{seq} on rank {self.rank()} of group "
+            f"{self._options.group_name!r}"
+        )
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    @property
+    def supports_coalescing(self) -> bool:
+        return True
+
+    def start_coalescing(self) -> None:
+        if self._batch is not None:
+            raise RuntimeError("pyccl: start_coalescing called twice")
+        self._batch = _Batch()
+
+    def end_coalescing(self) -> Work:
+        batch = self._batch
+        if batch is None:
+            raise RuntimeError("pyccl: end_coalescing without start_coalescing")
+        self._batch = None
+        seq = self._next_seq()
+        if len(batch.streams) == 1:
+            stream = batch.streams[0]
+        else:
+            stream = self._stream
+            for s in batch.streams:
+                stream.wait_stream(s)
+        complete = functools.partial(
+            self._complete,
+            f"coalesced[{', '.join(batch.ops)}]",
+            seq,
+            stream,
+            batch.tensors,
+            None,
+            False,
+            self._options._timeout,
+        )
+        if batch.error is not None:
+            if batch.ops:
+                complete()
+            for pending in batch.works:
+                pending._failed(batch.error)
+            raise batch.error
+        if not batch.ops:
+            self._failure.check()
+        work = complete()
+        for pending in batch.works:
+            pending._launched(work._recorded(), stream)
+        return work
+
+    def _add_to_batch(
+        self,
+        batch: _Batch,
+        op: str,
+        async_op: bool,
+        enqueue: Callable[[int], None],
+        tensors: Sequence[torch.Tensor],
+        result: list[torch.Tensor] | None,
+    ) -> Work:
+        if batch.error is not None:
+            return self._defer(batch, None)
+        stream = self._op_stream(async_op)
+        try:
+            with _on_stream(self._device.index, stream):
+                enqueue(stream.cuda_stream)
+        except Exception as e:
+            return self._defer(batch, e)
+        if stream not in batch.streams:
+            batch.streams.append(stream)
+        batch.ops.append(op)
+        batch.tensors += tensors
+        work = Work(
+            self._device,
+            stream,
+            None,
+            result or [],
+            self._failure.check,
+            stream_ordered=not async_op,
+        )
+        batch.works.append(work)
+        return work
+
+    def _defer(self, batch: _Batch, error: Exception | None) -> Work:
+        if batch.error is None and error is not None:
+            batch.error = error
+        work = Work(self._device, self._stream, None, [], self._failure.check)
+        batch.works.append(work)
+        return work
+
+    def _coalesce(self, issue: Callable[[], None]) -> Work:
+        batch = self._batch
+        if batch is None:
+            self.start_coalescing()
+            try:
+                issue()
+            except BaseException:
+                if self._batch is not None:
+                    self.end_coalescing()
+                raise
+            return self.end_coalescing()
+        first = len(batch.works)
+        issue()
+        works = batch.works[first:]
+        combined = Work(
+            self._device,
+            works[0]._stream if works else self._stream,
+            None,
+            [t for w in works for t in w._result],
+            self._failure.check,
+            stream_ordered=all(w._stream_ordered for w in works),
+        )
+        batch.works.append(combined)
+        return combined
+
+    @_batchable
+    def allreduce_coalesced(
+        self, tensors: Sequence[torch.Tensor], opts: AllreduceCoalescedOptions
+    ) -> Work:
+        for t in tensors:
+            check_tensor(t, self._device)
+        single = c10d.AllreduceOptions()
+        single.reduceOp, single.timeout = opts.reduceOp, opts.timeout
+        single.asyncOp = opts.asyncOp
+
+        def issue() -> None:
+            for t in tensors:
+                self.allreduce([t], single)
+
+        return self._coalesce(issue)
+
+    @_batchable
+    def allgather_coalesced(
+        self,
+        output_lists: Sequence[Sequence[torch.Tensor]],
+        inputs: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> Work:
+        for t in [*inputs, *(t for outs in output_lists for t in outs)]:
+            check_tensor(t, self._device)
+
+        def issue() -> None:
+            for outs, inp in zip(output_lists, inputs, strict=True):
+                self.allgather([outs], [inp], opts)
+
+        return self._coalesce(issue)
+
+    @_batchable
+    def all_gather_single_coalesced(
+        self,
+        outputs: Sequence[torch.Tensor],
+        inputs: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> Work:
+        for out, inp in zip(outputs, inputs, strict=True):
+            self._check_sharded(out, inp, "all_gather_single_coalesced")
+
+        def issue() -> None:
+            for out, inp in zip(outputs, inputs):
+                self.all_gather_single(out, inp, opts)
+
+        return self._coalesce(issue)
+
+    @_batchable
+    def reduce_scatter_single_coalesced(
+        self,
+        outputs: Sequence[torch.Tensor],
+        inputs: Sequence[torch.Tensor],
+        opts: ReduceScatterOptions,
+    ) -> Work:
+        for out, inp in zip(outputs, inputs, strict=True):
+            self._check_sharded(inp, out, "reduce_scatter_single_coalesced")
+
+        def issue() -> None:
+            for out, inp in zip(outputs, inputs):
+                self.reduce_scatter_single(out, inp, opts)
+
+        return self._coalesce(issue)
+
+    @_batchable
+    def send(self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int) -> Work:
+        raise self._no_kernel("send", self._single(tensors, "send"))
+
+    @_batchable
+    def recv(self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int) -> Work:
+        raise self._no_kernel("recv", self._single(tensors, "recv"))
+
+    @property
+    def supports_splitting(self) -> bool:
+        return True
+
+    def eager_connect_single_device(self, device: torch.device | None) -> None:
+        pass
+
+    def split(
+        self,
+        store: dist.Store,
+        ranks: Sequence[int],
+        opts: BackendBase.Options | None,
+    ) -> Self | None:
+        self._failure.check()
+        ranks = list(ranks)
+        if self.rank() not in ranks:
+            return None
+        return type(self)(
+            store,
+            ranks.index(self.rank()),
+            len(ranks),
+            self._options.derive(ranks, opts),
+            self._device,
+        )
+
+    def perform_nocolor_split(self, device: torch.device) -> None:
+        self._failure.check()
+
+    @property
+    def supports_shrinking(self) -> bool:
+        return True
+
+    def shrink(
+        self,
+        ranks_to_exclude: Sequence[int],
+        shrink_flags: int = 0,
+        opts_override: BackendBase.Options | None = None,
+    ) -> Self:
+        excluded = sorted(set(ranks_to_exclude))
+        if self.rank() in excluded:
+            raise ValueError("pyccl shrink: excluded ranks must not call shrink")
+        if shrink_flags & _SHRINK_ABORT:
+            self.abort()
+        else:
+            self._failure.check()
+            if not self._watch.idle():
+                raise RuntimeError(
+                    "pyccl shrink: the group can not shrink while work is pending"
+                )
+        remaining = [r for r in range(self.size()) if r not in excluded]
+        self._shrinks += 1
+        store = dist.PrefixStore(f"shrink{self._shrinks}", self._store)
+        return type(self)(
+            store,
+            remaining.index(self.rank()),
+            len(remaining),
+            self._options.derive(remaining, opts_override),
+            self._device,
+        )
+
+    @_batchable
+    def allreduce(
+        self, tensors: Sequence[torch.Tensor], opts: AllreduceOptions
+    ) -> Work:
+        tensor = self._single(tensors, "allreduce")
+        if not tensor.numel():
+            return self._nvls_empty("allreduce", opts, tensor)
+        raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
+
+    @_batchable
+    def all_gather_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: AllgatherOptions
+    ) -> Work:
+        self._check_sharded(output, input, "all_gather_single")
+        if not input.numel():
+            return self._nvls_empty("all_gather_single", opts, input, output)
+        raise self._no_kernel("all_gather_single", input)
+
+    @_batchable
+    def allgather(
+        self,
+        output_tensors: Sequence[Sequence[torch.Tensor]],
+        input_tensors: Sequence[torch.Tensor],
+        opts: AllgatherOptions,
+    ) -> Work:
+        inp = self._single(input_tensors, "allgather")
+        outputs = self._per_rank_list(output_tensors, inp, "allgather", any_device=True)
+        if not any(t.numel() for t in (inp, *outputs)):
+            return self._nvls_empty("allgather", opts, inp, *outputs, result=outputs)
+        raise self._no_kernel("allgather", inp, *outputs)
+
+    @_batchable
+    def reduce_scatter_single(
+        self, output: torch.Tensor, input: torch.Tensor, opts: ReduceScatterOptions
+    ) -> Work:
+        self._check_sharded(input, output, "reduce_scatter_single")
+        if not output.numel():
+            return self._nvls_empty("reduce_scatter_single", opts, input, output)
+        raise self._no_kernel("reduce_scatter_single", input, reduce_op=opts.reduceOp)
+
+    @_batchable
+    def reduce_scatter(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[Sequence[torch.Tensor]],
+        opts: ReduceScatterOptions,
+    ) -> Work:
+        out = self._single(output_tensors, "reduce_scatter")
+        inputs = self._per_rank_list(input_tensors, out, "reduce_scatter")
+        if all(t.numel() == out.numel() for t in inputs) and not out.numel():
+            return self._nvls_empty("reduce_scatter", opts, *inputs, out)
+        raise self._no_kernel("reduce_scatter", *inputs, reduce_op=opts.reduceOp)
+
+    @_batchable
+    def broadcast(
+        self, tensors: Sequence[torch.Tensor], opts: BroadcastOptions
+    ) -> Work:
+        tensor = self._single(tensors, "broadcast")
+        self._check_root(opts.rootRank, "broadcast")
+        if not tensor.numel():
+            return self._nvls_empty("broadcast", opts, tensor)
+        raise self._no_kernel("broadcast", tensor)
+
+    @_batchable
+    def reduce(self, tensors: Sequence[torch.Tensor], opts: ReduceOptions) -> Work:
+        tensor = self._single(tensors, "reduce")
+        self._check_root(opts.rootRank, "reduce")
+        if not tensor.numel():
+            return self._nvls_empty("reduce", opts, tensor)
+        raise self._no_kernel("reduce", tensor, reduce_op=opts.reduceOp)
+
+    @_batchable
+    def gather(
+        self,
+        output_tensors: Sequence[Sequence[torch.Tensor]],
+        input_tensors: Sequence[torch.Tensor],
+        opts: GatherOptions,
+    ) -> Work:
+        inp = self._single(input_tensors, "gather")
+        root = opts.rootRank
+        self._check_root(root, "gather")
+        outputs = self._root_tensors(output_tensors, inp, root, "gather")
+        if not inp.numel():
+            return self._nvls_empty("gather", opts, inp, *outputs, result=outputs)
+        raise self._no_kernel("gather", inp)
+
+    @_batchable
+    def scatter(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[Sequence[torch.Tensor]],
+        opts: ScatterOptions,
+    ) -> Work:
+        out = self._single(output_tensors, "scatter")
+        root = opts.rootRank
+        self._check_root(root, "scatter")
+        inputs = self._root_tensors(input_tensors, out, root, "scatter")
+        if not out.numel():
+            return self._nvls_empty("scatter", opts, out, *inputs, result=[out])
+        raise self._no_kernel("scatter", out)
+
+    @_batchable
+    def alltoall(
+        self,
+        output_tensors: Sequence[torch.Tensor],
+        input_tensors: Sequence[torch.Tensor],
+        opts: AllToAllOptions,
+    ) -> Work:
+        if not len(input_tensors) == self.size() == len(output_tensors):
+            raise ValueError(
+                f"pyccl alltoall expects {self.size()} input and output tensors, got "
+                f"{len(input_tensors)} and {len(output_tensors)}"
+            )
+        tensors = (*input_tensors, *output_tensors)
+        for t in tensors:
+            check_tensor(t, self.device)
+        first = input_tensors[0]
+        same = all(
+            t.dtype == first.dtype and t.numel() == first.numel() for t in tensors
+        )
+        if same and not first.numel():
+            return self._nvls_empty(
+                "alltoall", opts, *tensors, result=list(output_tensors)
+            )
+        raise self._no_kernel("alltoall", *input_tensors)
+
+    @_batchable
+    def all_to_all_single(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: Sequence[int],
+        input_split_sizes: Sequence[int],
+        opts: AllToAllOptions,
+    ) -> Work:
+        check_tensor(input, self.device)
+        check_tensor(output, self.device)
+        if not output_split_sizes and not input_split_sizes:
+            rows = input.size(0) if input.dim() else 1
+            out_rows = output.size(0) if output.dim() else 1
+            if input.dtype != output.dtype or input.numel() != output.numel():
+                raise ValueError(
+                    "pyccl all_to_all_single: the input and the output must have "
+                    f"the same type and size, got {input.dtype} {input.numel()} and "
+                    f"{output.dtype} {output.numel()}"
+                )
+            if rows % self.size() or out_rows % self.size():
+                raise RuntimeError(
+                    f"pyccl all_to_all_single: dim 0 ({rows} and {out_rows}) does "
+                    f"not divide equally across group size {self.size()}"
+                )
+            if not input.numel():
+                return self._nvls_empty("all_to_all_single", opts, input, output)
+        raise self._no_kernel("all_to_all_single", input)
+
+    @_batchable
+    def barrier(self, opts: BarrierOptions) -> Work:
+        raise self._no_kernel("barrier")
+
+    def _nvls_empty(
+        self,
+        op: str,
+        opts: _Options,
+        *tensors: torch.Tensor,
+        result: list[torch.Tensor] | None = None,
+    ) -> Work:
+        # An op on empty tensors starts no kernel and does not synchronize the
+        # ranks. NCCL does the same: it returns at once for a count of 0. The
+        # op gives a completed Work, so it is not a barrier.
+        if result is None:
+            result = [tensors[-1]] if tensors else []
+        return self._launch(
+            op,
+            opts.asyncOp,
+            lambda _stream: None,
+            tensors,
+            result=result,
+            timeout=opts.timeout,
+        )
+
+    def _check_root(self, root: int, op: str) -> None:
+        if not 0 <= root < self.size():
+            raise ValueError(
+                f"pyccl {op}: the root rank must be in [0, {self.size()}), got {root}"
+            )
+
+
+def _backend_options(
+    dist_opts: _DistributedBackendOptions, pg_options: object
+) -> PyCCLOptions:
+    if pg_options is not None and not isinstance(pg_options, BackendBase.Options):
+        raise TypeError(
+            f"pyccl pg_options must be PyCCLOptions, got {type(pg_options).__name__}"
+        )
+    options = PyCCLOptions(
+        is_high_priority_stream=getattr(pg_options, "is_high_priority_stream", False),
+        timeout=dist_opts.timeout,
+    )
+    options.global_ranks_in_group = dist_opts.global_ranks_in_group
+    options.group_name = dist_opts.group_id
+    return options
+
+
+def _create(dist_opts: _DistributedBackendOptions, pg_options: object) -> PyCCLBackend:
+    return PyCCLBackend(
+        dist_opts.store,
+        dist_opts.group_rank,
+        dist_opts.group_size,
+        _backend_options(dist_opts, pg_options),
+        resolve_device(dist_opts),
+    )
+
+
+def register() -> None:
+    if BACKEND_NAME in dist.Backend.backend_list:
+        return
+    dist.Backend.register_backend(
+        BACKEND_NAME, _create, extended_api=True, devices=["cuda"]
+    )
