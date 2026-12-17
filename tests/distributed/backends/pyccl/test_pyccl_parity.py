@@ -390,7 +390,7 @@ def _valid(op: str | None, dtype: torch.dtype) -> bool:
 
 def covered(ctx: Ctx, case: Case) -> bool:
     n = case.nbytes
-    if case.op_name == "barrier":
+    if case.op_name in ("barrier", "send_recv", "batch_isend_irecv"):
         return True
     if n == 0 or n % VEC_BYTES:
         return False

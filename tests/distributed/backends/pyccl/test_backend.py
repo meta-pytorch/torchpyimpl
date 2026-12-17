@@ -40,13 +40,13 @@ def _default_backend(rank: int, ws: int) -> None:
 @dist_worker(backend="pyccl")
 def _ops_without_a_kernel(rank: int, ws: int) -> None:
     dist.all_reduce(torch.empty(0, device="cuda"))
-    t = torch.ones(8, device="cuda")
-    peer = (rank + 1) % ws
-    with pytest.raises(NotImplementedError, match="pyccl send: no NVLS kernel"):
-        dist.send(t, dst=peer)
+    t = torch.ones(3, device="cuda")
+    no_kernel = "pyccl broadcast: no NVLS kernel"
+    with pytest.raises(NotImplementedError, match=no_kernel):
+        dist.broadcast(t, src=0)
     batch = dist._coalescing_manager(device=torch.device("cuda"))
-    with pytest.raises(NotImplementedError, match="pyccl send: no NVLS kernel"), batch:
-        dist.isend(t, dst=peer)
+    with pytest.raises(NotImplementedError, match=no_kernel), batch:
+        dist.broadcast(t, src=0, async_op=True)
     sizes = [0 if r == 0 else 4 for r in range(ws)]
     outputs = [torch.empty(n, device="cuda") for n in sizes]
     with pytest.raises(NotImplementedError, match="pyccl allgather: no NVLS kernel"):
