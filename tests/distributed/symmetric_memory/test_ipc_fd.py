@@ -23,6 +23,7 @@ import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
 
+from torchpyimpl.distributed.symmetric_memory._rdzv import default_rdzv_backend
 from torchpyimpl.distributed.symmetric_memory.backends import _ipc_fd
 
 
@@ -41,12 +42,12 @@ def _worker(rank: int, world_size: int, tmp: str, result_path: str) -> None:
         f.write(f"rank{rank}")
     fd = os.open(path, os.O_RDONLY)
 
-    fds = _ipc_fd.all_gather_fds(fd, pg)
+    fds = _ipc_fd.all_gather_fds(fd, default_rdzv_backend(pg))
     contents = [_read(f) if f is not None else None for f in fds]
     own_returned = fds[rank] == fd
     _ipc_fd.close_fds([f for i, f in enumerate(fds) if i != rank])
 
-    root = _ipc_fd.all_gather_fds(fd if rank == 0 else None, pg)
+    root = _ipc_fd.all_gather_fds(fd if rank == 0 else None, default_rdzv_backend(pg))
     root_content = _read(root[0]) if root[0] is not None else None
     others_none = all(f is None for i, f in enumerate(root) if i not in (0,))
     if rank != 0 and root[0] is not None:
@@ -109,7 +110,8 @@ def _failure_worker(rank: int, world_size: int, result_path: str) -> None:
         _ipc_fd._recv_fd = recv_then_fail
     error = ""
     try:
-        _ipc_fd.all_gather_fds(os.open(os.devnull, os.O_RDONLY), dist.group.WORLD)
+        world = default_rdzv_backend(dist.group.WORLD)
+        _ipc_fd.all_gather_fds(os.open(os.devnull, os.O_RDONLY), world)
     except RuntimeError as e:
         error = str(e)
     errors: list[Any] = [None] * world_size

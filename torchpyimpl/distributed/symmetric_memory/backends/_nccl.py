@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import weakref
 from dataclasses import dataclass
-from typing import cast
+from typing import cast, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -28,6 +28,10 @@ from torchpyimpl.distributed.symmetric_memory._symm_mem import (
     CleanupStatus,
     SymmetricMemoryAllocatorBase,
 )
+
+
+if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Backend
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -104,6 +108,7 @@ class NCCLAllocator(SymmetricMemoryAllocatorBase):
         world_size: int,
         device: torch.device,
         group: object | None = None,
+        rdzv_backend: Backend | None = None,
     ) -> _PeerAllocInfo:
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()

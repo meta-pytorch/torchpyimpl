@@ -12,8 +12,13 @@ import os
 import shutil
 import socket
 import tempfile
+from typing import cast, TYPE_CHECKING
 
-import torch.distributed as dist
+from torchpyimpl.distributed.symmetric_memory._rdzv import all_gather_object
+
+
+if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Backend
 
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -45,14 +50,11 @@ def _remove_dir(sock_dir: str) -> None:
         logger.debug("could not remove ipc socket dir %s", sock_dir)
 
 
-def all_gather_fds(
-    local_fd: int | None,
-    pg: dist.ProcessGroup | None,
-) -> list[int | None]:
-    if pg is None:
+def all_gather_fds(local_fd: int | None, backend: Backend | None) -> list[int | None]:
+    if backend is None:
         return [local_fd]
-    rank = dist.get_rank(pg)
-    world_size = dist.get_world_size(pg)
+    rank = backend.rank()
+    world_size = backend.size()
     if world_size == 1:
         return [local_fd]
 
@@ -66,9 +68,9 @@ def all_gather_fds(
 
     fds: list[int | None] = [None for _ in range(world_size)]
     try:
-        paths: list[str] = [""] * world_size
-        dist.all_gather_object(
-            paths, sock.getsockname() if sock is not None else "", group=pg
+        paths = cast(
+            "list[str]",
+            all_gather_object(backend, sock.getsockname() if sock is not None else ""),
         )
         if not all(paths):
             if setup_error is not None:
@@ -92,8 +94,7 @@ def all_gather_fds(
                 fds[(rank - step) % world_size] = in_flight
         except Exception as e:
             ring_error = e
-        oks: list[object] = [None] * world_size
-        dist.all_gather_object(oks, ring_error is None, group=pg)
+        oks = all_gather_object(backend, ring_error is None)
         if ring_error is not None:
             raise ring_error
         if not all(oks):

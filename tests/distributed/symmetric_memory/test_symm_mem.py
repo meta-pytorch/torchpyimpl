@@ -93,6 +93,7 @@ class _FaultInjectingAllocator(sm.SymmetricMemoryAllocatorBase):
         world_size: int,
         device: torch.device,
         group: object | None = None,
+        rdzv_backend: object | None = None,
     ) -> sm._PeerAllocInfo:
         data_ptr = rec.alloc_base + sm.buffer_offset()
         ptrs = torch.tensor([data_ptr], dtype=torch.int64)

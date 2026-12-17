@@ -62,16 +62,21 @@ _next_synthetic_id: int = 0
 _synthetic_lock: threading.Lock = threading.Lock()
 
 
-def _synthetic_group_id(pg: dist.ProcessGroup, dev_index: int) -> int:
+def new_synthetic_id() -> int:
     global _next_synthetic_id
     with _synthetic_lock:
-        per_device = _synthetic_ids.setdefault(pg, {})
-        existing = per_device.get(dev_index)
-        if existing is not None:
-            return existing
         _next_synthetic_id -= 1
-        per_device[dev_index] = _next_synthetic_id
         return _next_synthetic_id
+
+
+def _synthetic_group_id(pg: dist.ProcessGroup, dev_index: int) -> int:
+    with _synthetic_lock:
+        existing = _synthetic_ids.get(pg, {}).get(dev_index)
+    if existing is not None:
+        return existing
+    new = new_synthetic_id()
+    with _synthetic_lock:
+        return _synthetic_ids.setdefault(pg, {}).setdefault(dev_index, new)
 
 
 def _resolve_comm_ptr(pg: dist.ProcessGroup, device: torch.device) -> int:

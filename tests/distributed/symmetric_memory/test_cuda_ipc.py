@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
+from typing import cast, TYPE_CHECKING
 
 import pytest
 import torch
@@ -16,6 +17,10 @@ from cuda.bindings import driver
 import torchpyimpl.distributed.symmetric_memory._symm_mem as sm
 from torchpyimpl.distributed.symmetric_memory.backends import _cuda_ipc
 from torchpyimpl.distributed.symmetric_memory.backends._cuda_ipc import IpcHandleType
+
+
+if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Backend
 
 
 def test_set_active_backend_validation() -> None:
@@ -166,17 +171,19 @@ def test_rendezvous_oom_reuses_existing_agreement(
     agreements: list[bool] = []
     freed: list[int] = []
 
-    monkeypatch.setattr(_cuda_ipc.dist, "get_rank", lambda _pg: 0)
     monkeypatch.setattr(
         _cuda_ipc, "get_transport", lambda _dev: _cuda_ipc.IpcHandleType.FABRIC
     )
     monkeypatch.setattr(_cuda_ipc, "cu_mem_export", lambda *_args: b"handle")
     monkeypatch.setattr(_cuda_ipc, "cu_device_supports_multicast", lambda _dev: False)
 
-    def gather(out: list[object], payload: object, group: object) -> None:
-        out[0] = payload
+    class _OneRank:
+        def rank(self) -> int:
+            return 0
 
-    monkeypatch.setattr(_cuda_ipc.dist, "all_gather_object", gather)
+    monkeypatch.setattr(
+        _cuda_ipc, "all_gather_object", lambda _backend, payload: [payload]
+    )
     monkeypatch.setattr(
         _cuda_ipc.CUDAIPCAllocator,
         "_agree_ready_to_exchange",
@@ -222,7 +229,7 @@ def test_rendezvous_oom_reuses_existing_agreement(
             comm_ptr=0,
             world_size=1,
             device=torch.device("cuda:0"),
-            group=object(),
+            rdzv_backend=cast("Backend", _OneRank()),
         )
 
     assert agreements == [False]
