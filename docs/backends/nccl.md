@@ -45,9 +45,11 @@ not support `enable_reconfigure` and raises `NotImplementedError` for it.
 | `_types.py` | Tensor checks; c10d `ReduceOp` to NCCL op translation |
 | `_options.py` | `NCCLOptions` |
 | `_bootstrap.py` | Device resolution, unique-id exchange, communicator creation and destruction |
-| `_work.py` | `NCCLWork` |
-| `_watchdog.py` | Hang detection and failure state |
 | `_backend.py` | `NCCLBackend`: communicator lifecycle, op launch, coalescing batches, all ops, and registration |
+
+Two modules in `torchpyimpl/distributed/backends/` do not use NCCL, so other
+backends can use them too: `_work.py` (`Work`) and `_watchdog.py` (hang
+detection and failure state).
 
 A backend that overrides some collectives, such as one running custom kernels
 on symmetric memory, subclasses `NCCLBackend` and falls back to `super()`.

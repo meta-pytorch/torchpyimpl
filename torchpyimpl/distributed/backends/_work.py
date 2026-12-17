@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 _NO_TIMEOUT = timedelta(0)
 
 
-class NCCLWork(dist.Work):
+class Work(dist.Work):
     def __init__(
         self,
         device: torch.device,
@@ -56,7 +56,7 @@ class NCCLWork(dist.Work):
                 self._check()
                 if time.monotonic() > deadline:
                     raise dist.DistBackendError(
-                        f"pynccl: work did not complete within {timeout}"
+                        f"the work did not complete within {timeout}"
                     )
                 time.sleep(1e-4)
         current = torch.cuda.current_stream(self._device.index)
@@ -114,7 +114,7 @@ class NCCLWork(dist.Work):
     def _recorded(self) -> torch.cuda.Event:
         if self._event is None:
             raise RuntimeError(
-                "pynccl: this op is in an open coalescing batch; wait on the "
+                "this op is in an open coalescing batch; wait on the "
                 "work returned by end_coalescing"
             )
         return self._event

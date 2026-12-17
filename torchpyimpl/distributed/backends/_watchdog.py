@@ -176,7 +176,7 @@ class _Poller:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(
-            target=self._run, args=(device,), daemon=True, name="pynccl_watchdog"
+            target=self._run, args=(device,), daemon=True, name="torchpyimpl_watchdog"
         )
         self._thread.start()
         atexit.register(self.stop)
@@ -205,7 +205,7 @@ class _Poller:
         mode = driver.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
         (err, _) = driver.cuThreadExchangeStreamCaptureMode(mode)
         if err != driver.CUresult.CUDA_SUCCESS:
-            logger.warning("pynccl watchdog: setting the capture mode failed: %s", err)
+            logger.warning("watchdog: setting the capture mode failed: %s", err)
         while not self._stop.wait(self._interval):
             with self._lock:
                 watches = list(self._watches)
@@ -214,4 +214,4 @@ class _Poller:
                 try:
                     watch.poll(now)
                 except Exception:
-                    logger.exception("pynccl watchdog poll failed")
+                    logger.exception("watchdog poll failed")

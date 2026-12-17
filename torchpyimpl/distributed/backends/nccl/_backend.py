@@ -21,6 +21,8 @@ from torch._C import _distributed_c10d as c10d
 from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends._compat import BackendBase
+from torchpyimpl.distributed.backends._watchdog import Failure, OpWatch
+from torchpyimpl.distributed.backends._work import Work
 from torchpyimpl.distributed.backends.nccl._bootstrap import (
     create_communicator,
     destroy_communicator,
@@ -38,8 +40,6 @@ from torchpyimpl.distributed.backends.nccl._types import (
     single_tensor,
     to_nccl_reduce_op,
 )
-from torchpyimpl.distributed.backends.nccl._watchdog import Failure, OpWatch
-from torchpyimpl.distributed.backends.nccl._work import NCCLWork
 
 
 if TYPE_CHECKING:
@@ -97,14 +97,14 @@ class _Batch:
     epilogues: list[tuple[torch.cuda.Stream, Callable[[], None]]] = field(
         default_factory=list
     )
-    works: list[NCCLWork] = field(default_factory=list)
+    works: list[Work] = field(default_factory=list)
     error: Exception | None = None
     failed_op: str = ""
 
 
-def _batchable[F: Callable[..., NCCLWork]](fn: F) -> F:
+def _batchable[F: Callable[..., Work]](fn: F) -> F:
     @functools.wraps(fn)
-    def op(self: NCCLBackend, *args: object, **kwargs: object) -> NCCLWork:
+    def op(self: NCCLBackend, *args: object, **kwargs: object) -> Work:
         batch = self._batch
         if batch is None:
             return fn(self, *args, **kwargs)
@@ -326,7 +326,7 @@ class NCCLBackend(BackendBase):
         sync_host: bool = False,
         timeout: timedelta | None = None,
         epilogue: Callable[[], None] | None = None,
-    ) -> NCCLWork:
+    ) -> Work:
         self._failure.check()
         reduce_ops = [reduce_op] if reduce_op is not None else []
         epilogues = [epilogue] if epilogue is not None else []
@@ -368,7 +368,7 @@ class NCCLBackend(BackendBase):
         self._free_lock.acquire()
         self._batch = _Batch()
 
-    def end_coalescing(self) -> NCCLWork:
+    def end_coalescing(self) -> Work:
         batch = self._batch
         if batch is None:
             raise RuntimeError("pynccl: end_coalescing without start_coalescing")
@@ -430,7 +430,7 @@ class NCCLBackend(BackendBase):
         reduce_ops: list[NcclReduceOp],
         result: list[torch.Tensor] | None,
         epilogues: list[Callable[[], None]],
-    ) -> NCCLWork:
+    ) -> Work:
         batch.reduce_ops += reduce_ops
         if batch.error is not None:
             return self._defer(batch, op, None)
@@ -460,7 +460,7 @@ class NCCLBackend(BackendBase):
         batch.tensors += tensors
         batch.results += result or []
         batch.epilogues += [(stream, e) for e in epilogues]
-        work = NCCLWork(
+        work = Work(
             self._device,
             stream,
             None,
@@ -471,10 +471,10 @@ class NCCLBackend(BackendBase):
         batch.works.append(work)
         return work
 
-    def _defer(self, batch: _Batch, op: str, error: Exception | None) -> NCCLWork:
+    def _defer(self, batch: _Batch, op: str, error: Exception | None) -> Work:
         if batch.error is None and error is not None:
             batch.error, batch.failed_op = error, op
-        work = NCCLWork(self._device, self._stream, None, [], self._failure.check)
+        work = Work(self._device, self._stream, None, [], self._failure.check)
         batch.works.append(work)
         return work
 
@@ -553,7 +553,7 @@ class NCCLBackend(BackendBase):
         result: list[torch.Tensor] | None,
         sync_host: bool,
         timeout: timedelta,
-    ) -> NCCLWork:
+    ) -> Work:
         if stream is self._stream:
             for t in tensors:
                 t.record_stream(stream)
@@ -564,7 +564,7 @@ class NCCLBackend(BackendBase):
         event.record(stream)
         if not stream.is_capturing():
             self._watch.add(event, stream.cuda_stream, timeout, op, seq)
-        return NCCLWork(
+        return Work(
             self._device,
             stream,
             event,
@@ -582,7 +582,7 @@ class NCCLBackend(BackendBase):
     @_batchable
     def allreduce(
         self, tensors: Sequence[torch.Tensor], opts: AllreduceOptions
-    ) -> NCCLWork:
+    ) -> Work:
         tensor = self._single(tensors, "allreduce")
         buf = nccl_view(tensor)
         op = self._reduce_op(opts.reduceOp, tensor)
@@ -597,7 +597,7 @@ class NCCLBackend(BackendBase):
         )
 
     @_batchable
-    def barrier(self, opts: BarrierOptions) -> NCCLWork:
+    def barrier(self, opts: BarrierOptions) -> Work:
         buf = self._barrier_buf
         return self._launch(
             "barrier",
@@ -611,7 +611,7 @@ class NCCLBackend(BackendBase):
     @_batchable
     def all_gather_single(
         self, output: torch.Tensor, input: torch.Tensor, opts: AllgatherOptions
-    ) -> NCCLWork:
+    ) -> Work:
         self._check_sharded(output, input, "all_gather_single")
         send, recv = nccl_view(input), nccl_view(output)
         return self._launch(
@@ -629,7 +629,7 @@ class NCCLBackend(BackendBase):
         output_tensors: Sequence[Sequence[torch.Tensor]],
         input_tensors: Sequence[torch.Tensor],
         opts: AllgatherOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         inp = self._single(input_tensors, "allgather")
         outputs = self._per_rank_list(output_tensors, inp, "allgather", any_device=True)
         local = [o for o in outputs if o.device == self._device]
@@ -677,7 +677,7 @@ class NCCLBackend(BackendBase):
     @_batchable
     def reduce_scatter_single(
         self, output: torch.Tensor, input: torch.Tensor, opts: ReduceScatterOptions
-    ) -> NCCLWork:
+    ) -> Work:
         self._check_sharded(input, output, "reduce_scatter_single")
         send, recv = nccl_view(input), nccl_view(output)
         op = self._reduce_op(opts.reduceOp, output)
@@ -707,7 +707,7 @@ class NCCLBackend(BackendBase):
         output_tensors: Sequence[torch.Tensor],
         input_tensors: Sequence[Sequence[torch.Tensor]],
         opts: ReduceScatterOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         out = self._single(output_tensors, "reduce_scatter")
         if len(input_tensors) != 1:
             raise ValueError("pynccl reduce_scatter expects one input tensor list")
@@ -790,7 +790,7 @@ class NCCLBackend(BackendBase):
     @_batchable
     def broadcast(
         self, tensors: Sequence[torch.Tensor], opts: BroadcastOptions
-    ) -> NCCLWork:
+    ) -> Work:
         tensor = self._single(tensors, "broadcast")
         buf, root = nccl_view(tensor), opts.rootRank
         return self._launch(
@@ -803,7 +803,7 @@ class NCCLBackend(BackendBase):
         )
 
     @_batchable
-    def reduce(self, tensors: Sequence[torch.Tensor], opts: ReduceOptions) -> NCCLWork:
+    def reduce(self, tensors: Sequence[torch.Tensor], opts: ReduceOptions) -> Work:
         tensor = self._single(tensors, "reduce")
         buf, root = nccl_view(tensor), opts.rootRank
         op = self._reduce_op(opts.reduceOp, tensor)
@@ -823,7 +823,7 @@ class NCCLBackend(BackendBase):
         output_tensors: Sequence[Sequence[torch.Tensor]],
         input_tensors: Sequence[torch.Tensor],
         opts: GatherOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         inp = self._single(input_tensors, "gather")
         root = opts.rootRank
         outputs = self._root_tensors(output_tensors, inp, root, "gather")
@@ -850,7 +850,7 @@ class NCCLBackend(BackendBase):
     @_batchable
     def gather_single(
         self, output: torch.Tensor, input: torch.Tensor, opts: GatherOptions
-    ) -> NCCLWork:
+    ) -> Work:
         check_tensor(input, self._device)
         root = opts.rootRank
         is_root = self.rank() == root
@@ -881,7 +881,7 @@ class NCCLBackend(BackendBase):
         output_tensors: Sequence[torch.Tensor],
         input_tensors: Sequence[Sequence[torch.Tensor]],
         opts: ScatterOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         out = self._single(output_tensors, "scatter")
         root = opts.rootRank
         inputs = self._root_tensors(input_tensors, out, root, "scatter")
@@ -921,7 +921,7 @@ class NCCLBackend(BackendBase):
         return self._peer_tensors(lists[0], like, op)
 
     @_batchable
-    def send(self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int) -> NCCLWork:
+    def send(self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int) -> Work:
         tensor = self._single(tensors, "send")
         buf = nccl_view(tensor)
         return self._launch(
@@ -929,7 +929,7 @@ class NCCLBackend(BackendBase):
         )
 
     @_batchable
-    def recv(self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int) -> NCCLWork:
+    def recv(self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int) -> Work:
         tensor = self._single(tensors, "recv")
         buf = nccl_view(tensor)
         return self._launch(
@@ -946,7 +946,7 @@ class NCCLBackend(BackendBase):
         output_tensors: Sequence[torch.Tensor],
         input_tensors: Sequence[torch.Tensor],
         opts: AllToAllOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         if len(input_tensors) != self.size() or len(output_tensors) != self.size():
             raise ValueError(
                 f"pynccl alltoall expects {self.size()} inputs and outputs"
@@ -979,7 +979,7 @@ class NCCLBackend(BackendBase):
         output_split_sizes: Sequence[int],
         input_split_sizes: Sequence[int],
         opts: AllToAllOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         check_tensor(input, self._device)
         check_tensor(output, self._device)
         if input.dtype != output.dtype:
@@ -1062,7 +1062,7 @@ class NCCLBackend(BackendBase):
     @_batchable
     def allreduce_coalesced(
         self, tensors: Sequence[torch.Tensor], opts: AllreduceCoalescedOptions
-    ) -> NCCLWork:
+    ) -> Work:
         self._check_all(tensors)
         single = c10d.AllreduceOptions()
         single.reduceOp, single.timeout = opts.reduceOp, opts.timeout
@@ -1080,7 +1080,7 @@ class NCCLBackend(BackendBase):
         output_lists: Sequence[Sequence[torch.Tensor]],
         inputs: Sequence[torch.Tensor],
         opts: AllgatherOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         self._check_all([*inputs, *(t for outs in output_lists for t in outs)])
 
         def issue() -> None:
@@ -1095,7 +1095,7 @@ class NCCLBackend(BackendBase):
         outputs: Sequence[torch.Tensor],
         inputs: Sequence[torch.Tensor],
         opts: AllgatherOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         for out, inp in zip(outputs, inputs, strict=True):
             self._check_sharded(out, inp, "all_gather_single_coalesced")
 
@@ -1111,7 +1111,7 @@ class NCCLBackend(BackendBase):
         outputs: Sequence[torch.Tensor],
         inputs: Sequence[torch.Tensor],
         opts: ReduceScatterOptions,
-    ) -> NCCLWork:
+    ) -> Work:
         for out, inp in zip(outputs, inputs, strict=True):
             self._check_sharded(inp, out, "reduce_scatter_single_coalesced")
 
@@ -1125,7 +1125,7 @@ class NCCLBackend(BackendBase):
         for t in tensors:
             check_tensor(t, self._device)
 
-    def _coalesce(self, issue: Callable[[], None]) -> NCCLWork:
+    def _coalesce(self, issue: Callable[[], None]) -> Work:
         batch = self._batch
         if batch is None:
             self.start_coalescing()
@@ -1139,7 +1139,7 @@ class NCCLBackend(BackendBase):
         first = len(batch.works)
         issue()
         works = batch.works[first:]
-        combined = NCCLWork(
+        combined = Work(
             self._device,
             works[0]._stream if works else self._stream,
             None,

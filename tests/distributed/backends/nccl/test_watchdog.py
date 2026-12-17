@@ -29,7 +29,7 @@ from tests.distributed.backends.nccl._world import (
 from torch._C import _distributed_c10d as c10d
 from torch._C._distributed_c10d import ErrorType
 
-from torchpyimpl.distributed.backends.nccl._watchdog import _Poller, Failure, OpWatch
+from torchpyimpl.distributed.backends._watchdog import _Poller, Failure, OpWatch
 
 
 if TYPE_CHECKING:
