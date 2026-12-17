@@ -96,6 +96,31 @@ def mc_st_release(addr: Int64, value: Int32) -> None:
     )
 
 
+def mc_ld_reduce_v4(addr: Int64, kind: int) -> list[Int32]:
+    """Load the sum over all ranks of 16 bytes at the multicast ``addr``.
+
+    One multimem.ld_reduce reads the 16 bytes at the same offset on every rank
+    and adds them in the NVLink switch. ``kind`` selects the data type: 0
+    float32 (4 values), 1 bfloat16 or 2 float16 (8 values that add in
+    float32). The result has the type of the input.
+    """
+    if kind == 0:
+        res = T.vector(4, element_type=T.f32())
+        dtype, acc = T.f32(), None
+    else:
+        res = T.vector(8, element_type=T.i16() if kind == 1 else T.f16())
+        dtype, acc = (T.bf16() if kind == 1 else T.f16()), T.f32()
+    out = nvvm.multimem_ld_reduce(
+        res,
+        gptr(addr).llvm_ptr,
+        attr("#nvvm.mem_order<weak>"),
+        attr("#nvvm.red_op<add>"),
+        dtype,
+        acc_prec=acc,
+    )
+    return words(Vector(out))
+
+
 _TYPES = (Float32, BFloat16, Float16)
 
 
