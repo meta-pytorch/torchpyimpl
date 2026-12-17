@@ -1,0 +1,82 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Device helpers for the pyccl kernels.
+
+Each helper adds a few PTX instructions through CuTeDSL. A helper without
+dynamic control flow is a plain function: it runs when the kernel is traced
+and adds its instructions in place. Only a helper with ``if`` or ``while`` on
+runtime values needs ``@cute.jit``. Addresses are 64-bit integers, and a
+16-byte vector is a list of 32-bit words.
+"""
+
+from __future__ import annotations
+
+from typing import Any, TYPE_CHECKING
+
+import cutlass.cute as cute
+import torch
+from cutlass import AddressSpace, Int32, Int64, Vector
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import nvvm
+from cutlass.cutlass_dsl import T
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
+GMEM = AddressSpace.gmem
+VEC_BYTES = 16
+
+DTYPES: dict[torch.dtype, int] = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
+
+
+def gptr(addr: Int64, dtype: Any = Int32) -> Any:
+    """Return a global-memory pointer of ``dtype`` at the address ``addr``."""
+    return cute.make_ptr(dtype, addr, GMEM)
+
+
+def attr(text: str) -> Any:
+    """Parse an MLIR attribute, for example a memory order or a scope."""
+    # pyrefly: ignore [missing-attribute]
+    return ir.Attribute.parse(text)
+
+
+def vec(values: Sequence[Any], dtype: Any) -> Vector:
+    """Pack 32-bit words into a vector and view it as ``dtype``."""
+    return Vector.from_elements(tuple(values), Int32).bitcast(dtype)
+
+
+def words(v: Vector) -> list[Int32]:
+    """Return the 32-bit words of the vector ``v``."""
+    return list(v.bitcast(Int32).to_elements())
+
+
+def ld_v4(addr: Int64) -> list[Int32]:
+    """Load 16 bytes from ``addr`` (16-byte aligned) as four 32-bit words."""
+    return words(cute.arch.load(gptr(addr), T.vector(4, element_type=T.i32())))
+
+
+def st_v4(addr: Int64, v: Sequence[Int32]) -> None:
+    """Store four 32-bit words to ``addr`` (16-byte aligned) in one store."""
+    cute.arch.store(gptr(addr), vec(v, Int32))
+
+
+def mc_st_release(addr: Int64, value: Int32) -> None:
+    """Store a 32-bit value to the multicast address ``addr``.
+
+    One multimem.st with release order at system scope writes the value at the
+    same offset on every rank. A peer that reads the value with an acquire
+    load also sees the earlier writes of this thread.
+    """
+    nvvm.multimem_st(
+        value.ir_value(),
+        gptr(addr).llvm_ptr,
+        attr("#nvvm.mem_order<release>"),
+        attr("#nvvm.mem_scope<sys>"),
+        T.i32(),
+    )
