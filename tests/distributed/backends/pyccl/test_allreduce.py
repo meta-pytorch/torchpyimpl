@@ -25,28 +25,34 @@ from torchpyimpl.distributed.backends.pyccl import _backend as pyccl
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
 
 _DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 _TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2, torch.float16: 1e-3}
+_KERNELS = ("ll_all_reduce", "one_shot_all_reduce")
 
 
 @contextlib.contextmanager
-def _kernel_calls(group: dist.ProcessGroup | None = None) -> Iterator[list[int]]:
+def _kernel_calls(group: dist.ProcessGroup | None = None) -> Iterator[list[str]]:
     assert dist.get_backend_impl(group).workspace() is not None
-    calls: list[int] = []
-    real = pyccl.one_shot_all_reduce
+    calls: list[str] = []
+    real = {name: getattr(pyccl, name) for name in _KERNELS}
 
-    def counting(*args: object, **kwargs: object) -> None:
-        calls.append(1)
-        real(*args, **kwargs)  # pyrefly: ignore [bad-argument-type]
+    def counting(name: str) -> Callable[..., None]:
+        def run(*args: object, **kwargs: object) -> None:
+            calls.append(name)
+            real[name](*args, **kwargs)
 
-    pyccl.one_shot_all_reduce = counting
+        return run
+
+    for name in _KERNELS:
+        setattr(pyccl, name, counting(name))
     yield calls
-    pyccl.one_shot_all_reduce = real
+    for name, fn in real.items():
+        setattr(pyccl, name, fn)
 
 
 def _input(rank: int, numel: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -69,7 +75,7 @@ def _check(t: torch.Tensor, ws: int, seed: int) -> None:
 def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
     elems_per_vec = 16 // dtype.itemsize
     sizes = [elems_per_vec, 1024, 16384 + elems_per_vec]
-    sizes.append(pyccl.ONE_SHOT_MAX_BYTES // dtype.itemsize)
+    sizes.append(pyccl.ALLREDUCE_MAX_BYTES // dtype.itemsize)
     with _kernel_calls() as calls:
         for seed, numel in enumerate(sizes):
             t = _input(rank, numel, dtype, seed).cuda()
@@ -77,12 +83,12 @@ def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> Non
             if work is not None:
                 work.wait()
             _check(t, ws, seed)
-    assert len(calls) == len(sizes)
+    assert calls == ["ll_all_reduce"] * len(sizes)
 
 
 @dist_worker(backend="pyccl")
 def _no_kernel(rank: int, ws: int) -> None:
-    max_elems = pyccl.ONE_SHOT_MAX_BYTES // 4
+    max_elems = pyccl.ALLREDUCE_MAX_BYTES // 4
     for seed, (numel, dtype, op) in enumerate(
         [
             (3, torch.float32, dist.ReduceOp.SUM),
@@ -100,7 +106,7 @@ def _no_kernel(rank: int, ws: int) -> None:
             dist.all_reduce(t)
         cm.wait()
         _check(t, ws, 10)
-    assert calls == [1]
+    assert calls == ["ll_all_reduce"]
 
 
 @dist_worker(backend="pyccl")
@@ -169,7 +175,7 @@ def _shutdown_during_replay(rank: int, ws: int) -> None:
 
 @dist_worker(backend="pyccl")
 def _slow_reader(rank: int, ws: int) -> None:
-    numel = pyccl.ONE_SHOT_MAX_BYTES // 4
+    numel = pyccl.ALLREDUCE_MAX_BYTES // 4
     side = torch.cuda.Stream()
     a = torch.randn(4096, 4096, device="cuda")
     with _kernel_calls():
@@ -198,7 +204,7 @@ def _hung_kernel(rank: int, ws: int) -> None:
     if rank == 0:
         with _kernel_calls(pg) as calls:
             work = dist.all_reduce(t, group=pg, async_op=True)
-        assert calls == [1]
+        assert calls == ["ll_all_reduce"]
         deadline = time.monotonic() + 30
         while backend.get_error() == ErrorType.SUCCESS:
             assert time.monotonic() < deadline, "watchdog did not abort"
@@ -210,6 +216,17 @@ def _hung_kernel(rank: int, ws: int) -> None:
         backend.abort()
     dist.all_reduce(torch.ones(4, device="cuda"))
     dist.destroy_process_group(pg)
+
+
+@dist_worker(backend="pyccl")
+def _one_shot_without_ll_room(rank: int, ws: int) -> None:
+    pyccl.ll_slot_bytes = lambda *_: 4096
+    with _kernel_calls() as calls:
+        for seed, numel in enumerate([1024, 1028]):
+            t = _input(rank, numel, torch.float32, seed).cuda()
+            dist.all_reduce(t)
+            _check(t, ws, seed)
+    assert calls == ["ll_all_reduce", "one_shot_all_reduce"]
 
 
 @pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
@@ -227,6 +244,11 @@ def test_raises_without_a_kernel() -> None:
 def test_alignment_differs_across_ranks() -> None:
     ws = world_size()
     mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
+
+
+def test_one_shot_without_ll_room() -> None:
+    ws = world_size()
+    mp.spawn(_one_shot_without_ll_room, args=(ws, store_path()), nprocs=ws)
 
 
 def test_back_to_back() -> None:
