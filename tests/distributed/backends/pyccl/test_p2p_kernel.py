@@ -67,7 +67,7 @@ def _send_recv(rank: int, ws: int, mode: str) -> None:
     with _kernel_calls() as calls:
         graph = run(mode, ops)
     check(0, outs)
-    assert calls == ["p2p_single"] * 2 * len(_SIZES)
+    assert calls == ["p2p_messages"] * 2 * len(_SIZES)
     if graph is not None:
         bases = [len(_SIZES) * r for r in range(1, REPLAYS + 1)]
         results = replay(graph, [inputs(b) for b in bases], srcs, outs)
@@ -125,7 +125,7 @@ def _batch(rank: int, ws: int, mode: str) -> None:
     with _kernel_calls() as calls:
         graph = run(mode, ops)
     check(0, outs)
-    assert calls == ["p2p_table"]
+    assert calls == ["p2p_messages"]
     if graph is not None:
         bases = [len(sizes) * r for r in range(1, REPLAYS + 1)]
         results = replay(graph, [inputs(b) for b in bases], srcs, outs)
@@ -207,3 +207,32 @@ def _batch_few_blocks(rank: int, ws: int) -> None:
 def test_batch_with_few_blocks() -> None:
     ws = world_size()
     mp.spawn(_batch_few_blocks, args=(ws, store_path()), nprocs=ws)
+
+
+@dist_worker(backend="pyccl")
+def _batch_to_separate_ops(rank: int, ws: int, batched: int) -> None:
+    if rank > 1:
+        return
+    if rank == batched:
+        p2p._sm_count = lambda device: 2
+    sizes = [5 * _M + 1, 20 * _M + 3]
+    start, peer = (dist.isend, 1) if rank == 0 else (dist.irecv, 0)
+    tensors = [_bytes(0, n, s) for s, n in enumerate(sizes)]
+    if rank == 1:
+        tensors = [torch.empty_like(t) for t in tensors]
+    if rank == batched:
+        works = dist.batch_isend_irecv([dist.P2POp(start, t, peer) for t in tensors])
+    else:
+        works = [start(t, peer) for t in tensors]
+    for work in works:
+        work.wait()
+    torch.cuda.synchronize()
+    if rank == 1:
+        for s, (n, t) in enumerate(zip(sizes, tensors, strict=True)):
+            assert torch.equal(t, _bytes(0, n, s))
+
+
+@pytest.mark.parametrize("batched", [0, 1])
+def test_batch_with_few_blocks_to_separate_ops(batched: int) -> None:
+    ws = world_size()
+    mp.spawn(_batch_to_separate_ops, args=(ws, store_path(), batched), nprocs=ws)

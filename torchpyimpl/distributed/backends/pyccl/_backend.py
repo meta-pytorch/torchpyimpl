@@ -61,12 +61,7 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_scatter,
     ll_slot_bytes,
 )
-from torchpyimpl.distributed.backends.pyccl.kernels.p2p import (
-    p2p_single,
-    p2p_table,
-    RECV,
-    SEND,
-)
+from torchpyimpl.distributed.backends.pyccl.kernels.p2p import Message, p2p_messages
 from torchpyimpl.distributed.backends.pyccl.kernels.staged import (
     staged_all_gather,
     staged_broadcast,
@@ -162,7 +157,7 @@ class _Batch:
     tensors: list[torch.Tensor] = field(default_factory=list)
     works: list[Work] = field(default_factory=list)
     error: Exception | None = None
-    p2p: list[tuple[int, int, torch.Tensor]] = field(default_factory=list)
+    p2p: list[Message] = field(default_factory=list)
 
 
 def _batchable[F: Callable[..., Work]](fn: F) -> F:
@@ -640,13 +635,18 @@ class PyCCLBackend(BackendBase):
     @_batchable
     def send(self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int) -> Work:
         tensor = self._single(tensors, "send")
-        return self._p2p(SEND, self._peer(dstRank, "send"), tensor, "send", [])
+        peer = self._peer(dstRank, "send")
+        nbytes = tensor.numel() * tensor.element_size()
+        message = Message.send(peer, tensor.data_ptr(), nbytes)
+        return self._p2p("send", message, tensor, [])
 
     @_batchable
     def recv(self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int) -> Work:
         tensor = self._single(tensors, "recv")
         peer = self._peer(srcRank, "recv")
-        return self._p2p(RECV, peer, tensor, "recv", [tensor])
+        nbytes = tensor.numel() * tensor.element_size()
+        message = Message.recv(peer, tensor.data_ptr(), nbytes)
+        return self._p2p("recv", message, tensor, [tensor])
 
     def _peer(self, peer: int, op: str) -> int:
         if not 0 <= peer < self.size() or peer == self.rank():
@@ -658,10 +658,9 @@ class PyCCLBackend(BackendBase):
 
     def _p2p(
         self,
-        kind: int,
-        peer: int,
-        tensor: torch.Tensor,
         op: str,
+        message: Message,
+        tensor: torch.Tensor,
         result: list[torch.Tensor],
     ) -> Work:
         batch = self._batch
@@ -669,7 +668,9 @@ class PyCCLBackend(BackendBase):
             self._failure.check()
             if batch.error is not None:
                 return self._defer(batch, None)
-            batch.p2p.append((kind, peer, tensor))
+            self._stream.wait_stream(torch.cuda.current_stream(self._device.index))
+            if message.nbytes:
+                batch.p2p.append(message)
             batch.ops.append(op)
             batch.tensors.append(tensor)
             work = Work(
@@ -682,37 +683,20 @@ class PyCCLBackend(BackendBase):
             )
             batch.works.append(work)
             return work
-        nbytes = tensor.numel() * tensor.element_size()
-        if not nbytes:
+        if not message.nbytes:
             return self._nvls_empty(op, _P2P, tensor, result=result)
-        ws, timeout_ns = self._ws(), self._trap_after_ns(_P2P.timeout)
-
-        def kernel(stream: int) -> None:
-            where = self._where(stream, timeout_ns)
-            p2p_single(kind, peer, tensor.data_ptr(), nbytes, ws, **where)
-
-        return self._nvls_launch(op, _P2P, kernel, tensor, result=result)
+        return self._launch_messages(op, _P2P, [message], [tensor], result)
 
     def _flush_p2p(self, batch: _Batch) -> None:
-        pending, batch.p2p = batch.p2p, []
-        entries = [
-            (kind, peer, t.data_ptr(), t.numel() * t.element_size())
-            for kind, peer, t in pending
-            if t.numel()
-        ]
-        if batch.error is not None or not entries:
+        messages, batch.p2p = batch.p2p, []
+        if batch.error is not None or not messages:
             return
-        stream = self._op_stream(True)
+        stream = self._stream
         try:
             ws, timeout_ns = self._ws(), self._trap_after_ns(_P2P.timeout)
 
             def kernel(s: int) -> None:
-                where = self._where(s, timeout_ns)
-                if len(entries) == 1:
-                    kind, peer, ptr, nbytes = entries[0]
-                    p2p_single(kind, peer, ptr, nbytes, ws, **where)
-                else:
-                    p2p_table(entries, ws, **where)
+                p2p_messages(messages, ws, **self._where(s, timeout_ns))
 
             with _on_stream(self._device.index, stream):
                 self._nvls_enqueue(kernel)(stream.cuda_stream)
@@ -1200,6 +1184,23 @@ class PyCCLBackend(BackendBase):
                 output.copy_(dst)
 
         return self._nvls_launch("all_to_all_single", opts, kernel, input, output)
+
+    def _launch_messages(
+        self,
+        op: str,
+        opts: _Options | _P2POptions,
+        messages: list[Message],
+        tensors: Sequence[torch.Tensor],
+        result: list[torch.Tensor],
+    ) -> Work:
+        if not messages:
+            return self._nvls_empty(op, opts, *tensors, result=result)
+        ws, timeout_ns = self._ws(), self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            p2p_messages(messages, ws, **self._where(stream, timeout_ns))
+
+        return self._nvls_launch(op, opts, kernel, *tensors, result=result)
 
     @_batchable
     def barrier(self, opts: BarrierOptions) -> Work:

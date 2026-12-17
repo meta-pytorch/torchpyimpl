@@ -17,7 +17,8 @@ earlier piece in the same slot.
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
+from enum import IntEnum
+from typing import NamedTuple, TYPE_CHECKING
 
 import cutlass
 import cutlass.cute as cute
@@ -53,9 +54,53 @@ if TYPE_CHECKING:
 _THREADS = 512
 _UNROLL = 4
 _WORDS = 128
+_GROUP_WORDS = 4
+_MESSAGE_WORDS = 3
 
-SEND, RECV = range(2)
-_SINGLE, _TABLE = range(2)
+
+class Role(IntEnum):
+    """What a group of blocks does with its messages.
+
+    SEND and RECV are also the first index of the sequence numbers in
+    ``Workspace.p2p_counters``.
+    """
+
+    SEND = 0
+    RECV = 1
+
+
+class _Mode(IntEnum):
+    """Where the kernel finds its messages.
+
+    SINGLE: one message, in the kernel arguments.
+    TABLE: a table in device memory.
+    """
+
+    SINGLE = 0
+    TABLE = 1
+
+
+class Message(NamedTuple):
+    """One message of the P2P kernel.
+
+    SEND reads ``nbytes`` at ``src`` and sends them to ``peer``. RECV receives
+    ``nbytes`` from ``peer`` and writes them at ``dst``. The addresses are
+    device addresses.
+    """
+
+    role: Role
+    peer: int
+    src: int
+    dst: int
+    nbytes: int
+
+    @classmethod
+    def send(cls, peer: int, src: int, nbytes: int) -> Message:
+        return cls(Role.SEND, peer, src, 0, nbytes)
+
+    @classmethod
+    def recv(cls, peer: int, dst: int, nbytes: int) -> Message:
+        return cls(Role.RECV, peer, 0, dst, nbytes)
 
 
 @cute.jit
@@ -131,10 +176,11 @@ def _signal(flag: Int64, value: Int32) -> None:
 
 
 @cute.jit
-def _entry(
-    kind: Int32,
+def _move(
+    role: Int32,
     peer: Int32,
-    ptr: Int64,
+    src: Int64,
+    dst: Int64,
     nbytes: Int64,
     seq: Int32,
     channel: Int32,
@@ -149,7 +195,8 @@ def _entry(
     """Move the pieces of one message that use ``channel``.
 
     The pieces of the channel are ``channel``, ``channel + CHANNELS`` and so
-    on. Each piece increases ``seq`` by one.
+    on. ``seq`` is the number of pieces that this channel moved before, for
+    this peer and role. Each piece increases it by one.
 
     - SEND: wait until the ack counter of the peer on this rank reaches
       ``seq - SLOTS + 1``. Then write the piece into slot ``seq % SLOTS`` on
@@ -159,24 +206,18 @@ def _entry(
       ``seq + 1``. Then copy the piece out of slot ``seq % SLOTS``, and set the
       ack counter of this rank on the peer to ``seq + 1``.
 
-    Args:
-        kind: SEND or RECV.
-        ptr: address of the message on this rank: the source for SEND, the
-            destination for RECV.
-        nbytes: bytes of the message.
-        seq: number of pieces that this channel moved before, for this peer and
-            direction.
-        local: address of the workspace of this rank. The signal pad is at its
-            start.
-        remote: address of the workspace of the peer.
-        p2p: offset of the receive slots in the workspace.
-
-    Return the next ``seq`` and the status: 0, or not 0 after an abort.
+    ``local`` and ``remote`` are the workspaces of this rank and of the peer.
+    The signal pad is at their start, and the receive slots are at offset
+    ``p2p``. Return the next ``seq`` and the status: 0, or not 0 after an
+    abort.
     """
-    flags = Int64(PAD_ROWS * world_size * 4)
-    acks = flags + Int64(CHANNELS * world_size * 4)
+    ready_flags = Int64(PAD_ROWS * world_size * 4)
+    ack_flags = ready_flags + Int64(CHANNELS * world_size * 4)
+    used = src
+    if role == Int32(Role.RECV):
+        used = dst
+    vec = Int32((used & Int64(VEC_BYTES - 1)) == Int64(0))
     status = Int32(0)
-    vec = Int32((ptr & Int64(VEC_BYTES - 1)) == Int64(0))
     j = Int64(channel)
     while (j * Int64(SLOT_BYTES) < nbytes) & (status == Int32(0)):
         offset = j * Int64(SLOT_BYTES)
@@ -184,23 +225,23 @@ def _entry(
         if length > Int64(SLOT_BYTES):
             length = Int64(SLOT_BYTES)
         slot = Int64(seq & Int32(SLOTS - 1))
-        if kind == Int32(SEND):
-            ack = local + acks + Int64((channel * world_size + peer) * 4)
+        if role == Int32(Role.SEND):
+            ack = local + ack_flags + Int64((channel * world_size + peer) * 4)
             status = _wait(ack, seq - Int32(SLOTS - 1), abort_flag, deadline)
             if status == Int32(0):
-                area = Int64(rank * CHANNELS + channel) * Int64(SLOTS) + slot
-                dst = remote + p2p + area * Int64(SLOT_BYTES)
-                _copy(dst, ptr + offset, length, vec)
-                ready = remote + flags + Int64((channel * world_size + rank) * 4)
+                index = Int64(rank * CHANNELS + channel) * Int64(SLOTS) + slot
+                into = remote + p2p + index * Int64(SLOT_BYTES)
+                _copy(into, src + offset, length, vec)
+                ready = remote + ready_flags + Int64((channel * world_size + rank) * 4)
                 _signal(ready, seq + Int32(1))
-        if kind == Int32(RECV):
-            ready = local + flags + Int64((channel * world_size + peer) * 4)
+        if role == Int32(Role.RECV):
+            ready = local + ready_flags + Int64((channel * world_size + peer) * 4)
             status = _wait(ready, seq + Int32(1), abort_flag, deadline)
             if status == Int32(0):
-                area = Int64(peer * CHANNELS + channel) * Int64(SLOTS) + slot
-                src = local + p2p + area * Int64(SLOT_BYTES)
-                _copy(ptr + offset, src, length, vec)
-                ack = remote + acks + Int64((channel * world_size + rank) * 4)
+                index = Int64(peer * CHANNELS + channel) * Int64(SLOTS) + slot
+                out_of = local + p2p + index * Int64(SLOT_BYTES)
+                _copy(dst + offset, out_of, length, vec)
+                ack = remote + ack_flags + Int64((channel * world_size + rank) * 4)
                 _signal(ack, seq + Int32(1))
         seq = seq + Int32(1)
         j = j + Int64(CHANNELS)
@@ -208,18 +249,20 @@ def _entry(
 
 
 @cute.jit
-def _word(desc: Int64, index: Int32) -> Int64:
-    """Load the 64-bit word ``index`` of the table at ``desc``."""
-    ptr = cute.make_ptr(Int64, desc, GMEM) + index
+def _word(table: Int64, index: Int32) -> Int64:
+    """Load the 64-bit word ``index`` of the table at ``table``."""
+    ptr = cute.make_ptr(Int64, table, GMEM) + index
     return cute.arch.load(ptr.llvm_ptr, Int64)
 
 
 @cute.kernel
 def _p2p_kernel(
-    desc: Int64,
-    key: Int64,
-    ptr: Int64,
+    role: Int32,
+    peer: Int32,
+    src: Int64,
+    dst: Int64,
     nbytes: Int64,
+    table: Int64,
     peers: Int64,
     local: Int64,
     p2p: Int64,
@@ -234,16 +277,21 @@ def _p2p_kernel(
     """Send and receive messages between pairs of ranks, through receive slots.
 
     Algorithm:
-        1. Each group of ``per_group`` blocks serves one peer and one
-           direction. The group finds its peer and its kind: for _SINGLE from
-           ``key``, for _TABLE from the table at ``desc``.
-        2. Each block of the group serves the channels ``c``, ``c + per_group``
-           and so on, in ascending order. For each channel, it loads the
-           sequence number of the channel from ``counters``.
-        3. For each message of the group, the block moves the pieces of its
-           channel (_entry).
-        4. Thread 0 stores the new sequence number. After an abort, the block
-           stops and does not store it.
+        1. Each group of ``per_group`` blocks serves one peer and one role. The
+           group finds its role, its peer and its messages from ``mode``:
+
+           - SINGLE: one message: ``role``, ``peer``, ``src``, ``dst`` and
+             ``nbytes``.
+           - TABLE: the record of the group in ``table``.
+
+        2. The block moves the messages of the group one after the other. For
+           each message, it moves the pieces of the channels ``c``,
+           ``c + per_group`` and so on (_move). Thus the block and the peer
+           use the same order, also if the peer moves the messages in
+           different launches.
+        3. Before each channel, the block loads the sequence number of the
+           channel from ``counters``. After it, thread 0 stores the new number.
+           After an abort, the block stops and does not store it.
 
     Tiling:
         The grid has ``groups * per_group`` blocks of 512 threads. The host
@@ -253,24 +301,22 @@ def _p2p_kernel(
         both GPUs.
 
     Args:
-        desc: device address of the table, for _TABLE. Word 0 is the number of
-            groups G. Then G records of three words: the key, the first message
-            and the number of messages. Then two words for each message: the
-            address and the bytes.
-        key: ``kind << 32 | peer`` of the message, for _SINGLE.
-        ptr: address of the message, for _SINGLE.
-        nbytes: bytes of the message, for _SINGLE.
+        role, peer, src, dst, nbytes: the message, for SINGLE.
+        table: device address of the table, for TABLE. Word 0 is the number of
+            groups G. Then G records of four words: the role, the peer, the
+            index of the first message of the group and the number of messages.
+            Then three words for each message: ``src``, ``dst`` and ``nbytes``.
         peers: device address of the workspace addresses of all ranks.
         local: address of the workspace of this rank.
         p2p: offset of the receive slots in the workspace.
-        counters: device address of the sequence numbers: one for each
-            direction, channel and peer.
+        counters: device address of the sequence numbers: one for each role
+            (SEND or RECV), channel and peer.
         abort_flag: address of the abort flag, in pinned host memory.
         rank: rank of this process in the group.
-        per_group: number of blocks for each peer and direction.
+        per_group: number of blocks for each group.
         timeout_ns: time in ns after which the kernel traps, or 0.
         world_size: number of ranks in the group.
-        mode: _SINGLE or _TABLE.
+        mode: a _Mode.
 
     Topology:
         All GPUs of the group can access the memory of each other over NVLink.
@@ -283,51 +329,52 @@ def _p2p_kernel(
     bidx, _, _ = cute.arch.block_idx()
     deadline = deadline_after(timeout_ns)
     group = bidx // per_group
-    channel = bidx - group * per_group
+    first_channel = bidx - group * per_group
     first = Int32(0)
-    count = Int32(0)
-    base = Int32(0)
-    mine = key
-    if cutlass.const_expr(mode == _TABLE):
-        at = Int32(1) + Int32(3) * group
-        mine = _word(desc, at)
-        first = Int32(_word(desc, at + Int32(1)))
-        count = Int32(_word(desc, at + Int32(2)))
-        base = Int32(1) + Int32(3) * Int32(_word(desc, Int32(0)))
-    kind = Int32(mine >> Int64(32))
-    peer = Int32(mine & Int64(0xFFFFFFFF))
+    count = Int32(1)
+    messages = Int32(0)
+    if cutlass.const_expr(mode == _Mode.TABLE):
+        record = Int32(1) + Int32(_GROUP_WORDS) * group
+        role = Int32(_word(table, record))
+        peer = Int32(_word(table, record + Int32(1)))
+        first = Int32(_word(table, record + Int32(2)))
+        count = Int32(_word(table, record + Int32(3)))
+        messages = Int32(1) + Int32(_GROUP_WORDS) * Int32(_word(table, Int32(0)))
     remote = _word(peers, peer)
     status = Int32(0)
-    while (channel < Int32(CHANNELS)) & (status == Int32(0)):
-        index = (kind * Int32(CHANNELS) + channel) * Int32(world_size) + peer
-        counter = cute.make_ptr(Int32, counters, GMEM) + index
-        seq = cute.arch.load(counter.llvm_ptr, Int32)
-        if cutlass.const_expr(mode == _SINGLE):
-            seq, status = _entry(
-                kind, peer, ptr, nbytes, seq, channel, rank, local, remote, p2p,
+    e = first
+    while (e < first + count) & (status == Int32(0)):
+        if cutlass.const_expr(mode == _Mode.TABLE):
+            at = messages + Int32(_MESSAGE_WORDS) * e
+            src = _word(table, at)
+            dst = _word(table, at + Int32(1))
+            nbytes = _word(table, at + Int32(2))
+        channel = first_channel
+        while (channel < Int32(CHANNELS)) & (status == Int32(0)):
+            index = (role * Int32(CHANNELS) + channel) * Int32(world_size) + peer
+            counter = cute.make_ptr(Int32, counters, GMEM) + index
+            seq = cute.arch.load(counter.llvm_ptr, Int32)
+            seq, status = _move(
+                role, peer, src, dst, nbytes, seq, channel, rank, local, remote, p2p,
                 abort_flag, deadline, world_size,
             )  # fmt: skip
-        if cutlass.const_expr(mode == _TABLE):
-            e = first
-            while (e < first + count) & (status == Int32(0)):
-                at = base + Int32(2) * e
-                seq, status = _entry(
-                    kind, peer, _word(desc, at), _word(desc, at + Int32(1)), seq,
-                    channel, rank, local, remote, p2p, abort_flag, deadline,
-                    world_size,
-                )  # fmt: skip
-                e = e + Int32(1)
-        if (tidx == Int32(0)) & (status == Int32(0)):
-            cute.arch.store(counter.llvm_ptr, seq)
-        channel = channel + per_group
+            if (tidx == Int32(0)) & (status == Int32(0)):
+                cute.arch.store(counter.llvm_ptr, seq)
+            channel = channel + per_group
+        if cutlass.const_expr(mode == _Mode.TABLE):
+            # The next message loads the counters that thread 0 stored.
+            cute.arch.sync_threads()
+        e = e + Int32(1)
 
 
 @cute.jit
 def _launch_p2p(
-    desc: Int64,
-    key: Int64,
-    ptr: Int64,
+    role: Int32,
+    peer: Int32,
+    src: Int64,
+    dst: Int64,
     nbytes: Int64,
+    table: Int64,
     peers: Int64,
     local: Int64,
     p2p: Int64,
@@ -342,15 +389,15 @@ def _launch_p2p(
     stream: cuda_driver.CUstream,
 ) -> None:
     _p2p_kernel(
-        desc, key, ptr, nbytes, peers, local, p2p, counters, abort_flag, rank,
-        per_group, timeout_ns, world_size, mode,
+        role, peer, src, dst, nbytes, table, peers, local, p2p, counters, abort_flag,
+        rank, per_group, timeout_ns, world_size, mode,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _p2p(world_size: int, mode: int, device: int) -> Launcher:
-    types = (Int64,) * 9 + (Int32, Int32, Int64, Int32)
-    return Launcher(_launch_p2p, types, world_size, mode)
+def _p2p(world_size: int, mode: _Mode, device: int) -> Launcher:
+    types = (Int32, Int32) + (Int64,) * 9 + (Int32, Int32, Int64, Int32)
+    return Launcher(_launch_p2p, types, world_size, int(mode))
 
 
 def _words(value: int | Sequence[int]) -> tuple[Int64, ...]:
@@ -367,7 +414,7 @@ def _words(value: int | Sequence[int]) -> tuple[Int64, ...]:
 def _write_kernel(dst: Int64, count: Int32, words: tuple) -> None:
     """Write the first ``count`` values of ``words`` to ``dst``, with one thread.
 
-    A CUDA graph keeps only the kernel arguments. Thus p2p_table writes its
+    A CUDA graph keeps only the kernel arguments. Thus _write_table writes the
     table with this kernel, not with a copy from the host.
     """
     tidx, _, _ = cute.arch.thread_idx()
@@ -392,101 +439,91 @@ def _writer(device: int) -> Launcher:
     return Launcher(_launch_write, (Int64, Int32, _words))
 
 
-def _run(
-    mode: int,
-    groups: int,
-    desc: int,
-    key: int,
-    ptr: int,
-    nbytes: int,
-    ws: Workspace,
-    rank: int,
-    world_size: int,
-    device: int,
-    stream: int,
-    timeout_ns: int,
-) -> None:
-    """Launch the P2P kernel in ``mode`` with ``groups`` groups of blocks.
-
-    ``per_group`` is at most CHANNELS and at most the number of SMs divided by
-    ``groups``, and at least 1.
-    """
-    per_group = max(1, min(CHANNELS, _sm_count(device) // groups))
-    _p2p(world_size, mode, device)(
-        stream, desc, key, ptr, nbytes, ws.peers.data_ptr(), ws.pad, ws.p2p_offset,
-        ws.p2p_counters.data_ptr(), ws.abort_flag.data_ptr(), rank, per_group,
-        timeout_ns, groups * per_group,
-    )  # fmt: skip
-
-
 @functools.cache
 def _sm_count(device: int) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
-def _key(kind: int, peer: int) -> int:
-    """Put the kind and the peer of a message into one word."""
-    return kind << 32 | peer
-
-
-def p2p_single(
-    kind: int,
-    peer: int,
-    ptr: int,
-    nbytes: int,
+def _launch(
+    mode: _Mode,
+    groups: int,
     ws: Workspace,
     *,
+    role: Role = Role.SEND,
+    peer: int = 0,
+    src: int = 0,
+    dst: int = 0,
+    nbytes: int = 0,
+    table: int = 0,
     rank: int,
     world_size: int,
     device: int,
     stream: int,
     timeout_ns: int,
 ) -> None:
-    """Send (SEND) or receive (RECV) one message with ``peer``, in one launch.
-
-    The message is ``nbytes`` at ``ptr``.
-    """
-    _run(
-        _SINGLE, 1, 0, _key(kind, peer), ptr, nbytes, ws, rank, world_size, device,
-        stream, timeout_ns,
+    per_group = max(1, min(CHANNELS, _sm_count(device) // groups))
+    _p2p(world_size, mode, device)(
+        stream, int(role), peer, src, dst, nbytes, table, ws.peers.data_ptr(), ws.pad,
+        ws.p2p_offset, ws.p2p_counters.data_ptr(), ws.abort_flag.data_ptr(), rank,
+        per_group, timeout_ns, groups * per_group,
     )  # fmt: skip
 
 
-def p2p_table(
-    entries: Sequence[tuple[int, int, int, int]],
-    ws: Workspace,
-    *,
-    rank: int,
-    world_size: int,
-    device: int,
-    stream: int,
-    timeout_ns: int,
-) -> None:
-    """Move a list of messages in one launch.
-
-    Each entry is ``(kind, peer, ptr, nbytes)``. The messages for one peer and
-    direction form one group. Each channel moves the messages of a group in the
-    order of the list. Thus the sends to a peer must be in the same order as
-    the recvs on that peer. A small kernel first writes the table to device
-    memory, because a CUDA graph keeps only the kernel arguments.
-    """
-    groups: dict[int, list[int]] = {}
-    for kind, peer, ptr, nbytes in entries:
-        groups.setdefault(_key(kind, peer), []).extend((ptr, nbytes))
+def _table_words(messages: Sequence[Message]) -> tuple[int, list[int]]:
+    """Return the number of groups and the words of the table of ``messages``."""
+    groups: dict[tuple[Role, int], list[Message]] = {}
+    for message in messages:
+        groups.setdefault((message.role, message.peer), []).append(message)
     words = [len(groups)]
-    start = 0
-    for key, items in groups.items():
-        words += [key, start, len(items) // 2]
-        start += len(items) // 2
-    for items in groups.values():
-        words += items
-    desc = torch.empty(len(words), dtype=torch.int64, device=f"cuda:{device}")
+    first = 0
+    for (role, peer), group in groups.items():
+        words += [int(role), peer, first, len(group)]
+        first += len(group)
+    for group in groups.values():
+        for message in group:
+            words += [message.src, message.dst, message.nbytes]
+    return len(groups), words
+
+
+def _write_table(words: list[int], device: int, stream: int) -> torch.Tensor:
+    table = torch.empty(len(words), dtype=torch.int64, device=f"cuda:{device}")
     write = _writer(device)
     for start in range(0, len(words), _WORDS):
         part = words[start : start + _WORDS]
         padded = part + [0] * (_WORDS - len(part))
-        write(stream, desc.data_ptr() + 8 * start, len(part), tuple(padded))
-    _run(
-        _TABLE, len(groups), desc.data_ptr(), 0, 0, 0, ws, rank, world_size, device,
-        stream, timeout_ns,
+        write(stream, table.data_ptr() + 8 * start, len(part), tuple(padded))
+    return table
+
+
+def p2p_messages(
+    messages: Sequence[Message],
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Move ``messages`` in one launch.
+
+    The messages with one role and one peer form one group of blocks. Each
+    group moves its messages in the order of the list. Thus the sends to a
+    peer must be in the same order as the recvs on that peer. For more than
+    one message, a small kernel first writes the table to device memory. A
+    CUDA graph keeps only the kernel arguments.
+    """
+    if len(messages) == 1:
+        role, peer, src, dst, nbytes = messages[0]
+        _launch(
+            _Mode.SINGLE, 1, ws, role=role, peer=peer, src=src, dst=dst,
+            nbytes=nbytes, rank=rank, world_size=world_size, device=device,
+            stream=stream, timeout_ns=timeout_ns,
+        )  # fmt: skip
+        return
+    groups, words = _table_words(messages)
+    table = _write_table(words, device, stream)
+    _launch(
+        _Mode.TABLE, groups, ws, table=table.data_ptr(), rank=rank,
+        world_size=world_size, device=device, stream=stream, timeout_ns=timeout_ns,
     )  # fmt: skip
