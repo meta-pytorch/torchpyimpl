@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
 
 import cutlass
 import cutlass.cute as cute
@@ -17,21 +16,19 @@ from cutlass import Int32, Int64
 
 from torchpyimpl.distributed.backends.pyccl._buffers import MAX_BLOCKS, Workspace
 from torchpyimpl.distributed.backends.pyccl.kernels._launch import Launcher
-from torchpyimpl.distributed.backends.pyccl.kernels._ops import (
-    DTYPES,
-    ld_v4,
+from torchpyimpl.distributed.backends.pyccl.kernels._ops import ld_v4, st_v4, VEC_BYTES
+from torchpyimpl.distributed.backends.pyccl.kernels._reduce import (
+    Kind,
+    load_factor,
     mc_ld_reduce_v4,
-    st_v4,
-    VEC_BYTES,
+    Reduction,
+    scale_in,
+    scale_out,
 )
 from torchpyimpl.distributed.backends.pyccl.kernels._sync import (
     block_barrier,
     deadline_after,
 )
-
-
-if TYPE_CHECKING:
-    import torch
 
 
 _THREADS = 512
@@ -51,18 +48,24 @@ def _one_shot_kernel(
     n_vec: Int32,
     per_block: Int32,
     timeout_ns: Int64,
+    scale: Int64,
+    scale_ptr: Int64,
     world_size: cutlass.Constexpr[int],
-    kind: cutlass.Constexpr[int],
+    kind: cutlass.Constexpr[Kind],
 ) -> None:
     """One-shot all-reduce: each rank reduces the whole tensor.
 
+    The reduction must be a multimem kind (Reduction.multimem).
+
     Algorithm:
         1. Each block copies its part of ``inp`` to the staging buffer of
-           this rank (``data``).
+           this rank (``data``). For a MUL scale, the copy multiplies each
+           value by the factor (scale_in).
         2. block_barrier: the staging buffers of all ranks have the data.
         3. For each 16-byte vector of the part, one multimem.ld_reduce on
-           ``mc_data`` reads the sum over all ranks. The thread stores it to
-           ``out``.
+           ``mc_data`` reads the reduction over all ranks. For a DIV scale,
+           the thread divides it by world_size (scale_out). The thread stores
+           the result to ``out``.
         4. block_barrier: no rank writes its staging buffer again before all
            peers read it.
         After an abort, the kernel does not do steps 3 and 4.
@@ -82,8 +85,12 @@ def _one_shot_kernel(
         n_vec: number of 16-byte vectors.
         per_block: number of vectors of each block.
         timeout_ns: time in ns after which the kernel traps, or 0.
+        scale, scale_ptr: the factor of PREMUL_SUM or of a float AVG. If
+            ``scale_ptr`` is 0, ``scale`` holds the bits of the factor. Else
+            the kernel reads the factor from ``scale_ptr``. See load_factor.
         world_size: number of ranks in the group.
-        kind: data type: 0 float32, 1 bfloat16, 2 float16.
+        kind: the Kind of the reduction: the data type, the op and the
+            scale.
 
     Topology:
         All GPUs of the group are in one NVLink domain with multicast
@@ -100,10 +107,11 @@ def _one_shot_kernel(
     end = start + per_block
     if end > n_vec:
         end = n_vec
+    factor = load_factor(scale, scale_ptr, kind)
     i = start + tidx
     while i < end:
         offset = Int64(i) * Int64(VEC_BYTES)
-        st_v4(data + offset, ld_v4(inp + offset))
+        st_v4(data + offset, scale_in(ld_v4(inp + offset), kind, factor))
         i = i + Int32(_THREADS)
     aborted = block_barrier(
         counters, mc_pad, pad, abort_flag, rank, deadline, world_size
@@ -112,7 +120,8 @@ def _one_shot_kernel(
         i = start + tidx
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
-            st_v4(out + offset, mc_ld_reduce_v4(mc_data + offset, kind))
+            total = mc_ld_reduce_v4(mc_data + offset, kind)
+            st_v4(out + offset, scale_out(total, kind, factor, world_size, True))
             i = i + Int32(_THREADS)
         block_barrier(counters, mc_pad, pad, abort_flag, rank, deadline, world_size)
 
@@ -131,20 +140,22 @@ def _launch_one_shot(
     n_vec: Int32,
     per_block: Int32,
     timeout_ns: Int64,
+    scale: Int64,
+    scale_ptr: Int64,
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
-    kind: cutlass.Constexpr[int],
+    kind: cutlass.Constexpr[Kind],
     stream: cuda_driver.CUstream,
 ) -> None:
     _one_shot_kernel(
         inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_block, timeout_ns, world_size, kind,
+        per_block, timeout_ns, scale, scale_ptr, world_size, kind,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _one_shot(world_size: int, kind: int, device: int) -> Launcher:
-    types = (Int64,) * 8 + (Int32, Int32, Int32, Int64, Int32)
+def _one_shot(world_size: int, kind: Kind, device: int) -> Launcher:
+    types = (Int64,) * 8 + (Int32,) * 3 + (Int64,) * 3 + (Int32,)
     return Launcher(_launch_one_shot, types, world_size, kind)
 
 
@@ -152,7 +163,7 @@ def one_shot_all_reduce(
     inp: int,
     out: int,
     nbytes: int,
-    dtype: torch.dtype,
+    red: Reduction,
     ws: Workspace,
     *,
     rank: int,
@@ -169,7 +180,9 @@ def one_shot_all_reduce(
     n_vec = nbytes // VEC_BYTES
     blocks = min(MAX_BLOCKS, -(-n_vec // _THREADS))
     per_block = -(-n_vec // blocks)
-    _one_shot(world_size, DTYPES[dtype], device)(
+    scale, scale_ptr, _keep = red.scale_args(device)
+    _one_shot(world_size, red.kind, device)(
         stream, inp, out, ws.data, ws.mc_data, ws.counters.data_ptr(), ws.mc_pad,
-        ws.pad, ws.abort_flag.data_ptr(), rank, n_vec, per_block, timeout_ns, blocks,
+        ws.pad, ws.abort_flag.data_ptr(), rank, n_vec, per_block, timeout_ns, scale,
+        scale_ptr, blocks,
     )  # fmt: skip

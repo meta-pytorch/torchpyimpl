@@ -87,15 +87,55 @@ read the file, all ranks raise.
 
 | Op | Algorithms | Conditions |
 |---|---|---|
-| `all_reduce` | `ll`, `one_shot`, `two_shot` | SUM of f32, bf16 or f16, in whole 16-byte vectors. `ll` needs a tensor that fits an LL slot, and `one_shot` needs a tensor that fits the staging buffer. `two_shot` runs at any size. A larger tensor runs in parts of the size of the staging buffer. |
-| | `two_shot_symmetric` | The same, with a tensor in symmetric memory that has a rendezvous on the group, at any size. |
+| `all_reduce` | `ll` | A reduction of `pynccl` (see [Reductions](#reductions)), in whole 16-byte vectors. The tensor fits an LL slot. |
+| | `one_shot` | A reduction that multimem can do, in whole 16-byte vectors. The tensor fits the staging buffer. |
+| | `two_shot` | The same, at any size. A larger tensor runs in parts of the size of the staging buffer. |
+| | `two_shot_symmetric` | A reduction that multimem can do, with a tensor in symmetric memory that has a rendezvous on the group, at any size. |
 | `all_gather_into_tensor` | `ll` | Any dtype. The shard has whole 16-byte vectors and fits an LL slot. |
-| `reduce_scatter_tensor` | `staged` | SUM of f32, bf16 or f16. The shard has whole 16-byte vectors, and the input fits the staging buffer. |
-| | `symmetric` | The same, with an input in symmetric memory that has a rendezvous on the group, at any size. |
+| `reduce_scatter_tensor` | `ll` | A reduction of `pynccl`. The shard has whole 16-byte vectors, and the full input fits an LL slot. |
+| | `staged` | A reduction that multimem can do. The input fits the staging buffer. |
+| | `symmetric` | A reduction that multimem can do, with an input in symmetric memory that has a rendezvous on the group, at any size. |
 
 An op with empty tensors does not start a kernel. It gives a completed
 work. It does not synchronize the ranks, thus it is not a barrier. NCCL does
 the same for a count of 0.
+
+## Reductions
+
+The reductions are the same as in `pynccl`: SUM, AVG, MIN, MAX, PRODUCT
+and PREMUL_SUM. The dtypes are float32, bfloat16, float16, float64, int8,
+uint8, int32, uint32, int64, uint64, bool and the complex dtypes. Complex
+dtypes have only SUM, AVG and PREMUL_SUM, on their real view. For bool,
+SUM and MAX are a logical OR, and MIN and PRODUCT are a logical AND.
+Combinations that `pynccl` does not accept, for example AVG of bool, raise
+`NotImplementedError`.
+
+On sm_90, `multimem.ld_reduce` can do these combinations:
+
+| Op | dtypes |
+|---|---|
+| SUM, AVG, PREMUL_SUM | float32, bfloat16, float16, float64, int32, uint32, int64, uint64, complex |
+| MIN, MAX | bfloat16, float16, int32, uint32, int64, uint64 |
+| SUM, MIN, MAX, PRODUCT | bool |
+
+The LL kernel reduces the slots locally, so it can do all combinations.
+For a tensor that does not fit an LL slot, the other combinations raise
+`NotImplementedError`. Examples are MIN of float32, PRODUCT of all dtypes
+except bool, and all reductions of int8 and uint8.
+
+AVG and PREMUL_SUM of floats multiply each input by a factor before the sum,
+as NCCL does. For AVG, the factor is one divided by the world size. Kernels
+that copy the input into the staging buffer or the LL buffers multiply
+during the copy. These reductions do not run in place on symmetric memory,
+because an in-place kernel can only multiply the sum. The sum can be larger
+than the largest float16 value, and the rounding is different from NCCL. The
+factor of PREMUL_SUM can be a float or a tensor. The kernel reads a tensor
+factor from device memory, so the op does not synchronize with the host.
+
+AVG of integers divides the sum by the world size and rounds toward zero,
+as NCCL does. Integer sums and products wrap around, as in NCCL.
+bfloat16 and float16 add, multiply and compare in float32, and round one
+time at the end.
 
 ## Design
 
@@ -125,13 +165,15 @@ not race with a fast peer. The epochs are in device memory, so each replay
 of a CUDA graph increases them.
 
 **Kernels.**
-- *LL* (all-reduce and all-gather): Each block writes its part of the input
-  with `multimem.st`. The data goes into the slot of its rank in the LL
-  receive buffer of all ranks. Then it sets one flag, waits for the flags of
-  all ranks, and adds (or copies) the slots locally. This is one round of
-  synchronization. The op parity selects one of two receive buffers, so the
-  kernel needs no closing barrier. A rank writes op e only after all peers
-  set the flag of op e-1, so all peers have completed op e-2.
+- *LL* (all-reduce, all-gather and reduce-scatter): Each block writes its
+  part of the input with `multimem.st`. The data goes into the slot of its
+  rank in the LL receive buffer of all ranks. Then it sets one flag, waits
+  for the flags of all ranks, and reduces (or copies) the slots locally. For
+  reduce-scatter, the block writes its part of each slice, and reduces only
+  the slice of its rank. This is one round of synchronization. The op parity
+  selects one of two receive buffers, so the kernel needs no closing
+  barrier. A rank writes op e only after all peers set the flag of op e-1,
+  so all peers have completed op e-2.
 - *One-shot*: copy into the staging buffer, barrier, `multimem.ld_reduce`
   of the full input, barrier.
 - *Two-shot* (HT): copy into the staging buffer, barrier. Rank r reads the
@@ -196,7 +238,8 @@ a capture.
 | `_options.py` | `PyCCLOptions` |
 | `_buffers.py` | `Workspace`: signal pad, staging buffer, LL receive buffers, counters, abort flag |
 | `kernels/_launch.py` | `Launcher`: compiles one time, calls through TVM-FFI if it is installed |
-| `kernels/_ops.py` | Helpers for 16-byte vectors from CuTeDSL and NVVM operations: loads, stores, multimem, f32 adds |
+| `kernels/_ops.py` | Helpers for 16-byte vectors from CuTeDSL and NVVM operations: loads, stores, multimem stores |
+| `kernels/_reduce.py` | The reductions: `Reduction`, `multimem.ld_reduce` for each kind, local reductions, factors |
 | `kernels/_sync.py` | Barriers and flag waits |
 | `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
@@ -213,8 +256,8 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
 - Tensors that are not a whole number of 16-byte vectors, for example 3
   float32 elements. The object collectives of `torch.distributed`, for
   example `all_gather_object`, send one int64 size, so they raise too.
-- Reductions other than SUM over f32, bf16 and f16. bf16 and f16 add in
-  f32.
+- A reduction that multimem can not do, on a tensor that does not fit an
+  LL slot. Reductions of float8 dtypes have no kernel.
 - All-gather shards that are larger than one LL slot. An LL slot is the LL
   receive buffers divided by two times the world size.
 - Reduce-scatter on an input that does not fit the staging buffer, unless

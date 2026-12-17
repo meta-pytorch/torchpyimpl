@@ -72,7 +72,7 @@ class Algo(StrEnum):
 ALGORITHMS: dict[Op, tuple[Algo, ...]] = {
     Op.ALLREDUCE: (Algo.LL, Algo.ONE_SHOT, Algo.TWO_SHOT, Algo.TWO_SHOT_SYMMETRIC),
     Op.ALL_GATHER: (Algo.LL,),
-    Op.REDUCE_SCATTER: (Algo.STAGED, Algo.SYMMETRIC),
+    Op.REDUCE_SCATTER: (Algo.LL, Algo.STAGED, Algo.SYMMETRIC),
 }
 
 IN_PLACE: dict[Op, Algo] = {
@@ -142,6 +142,7 @@ H100_X8: dict[Op, dict[Algo, Curve]] = {
         Algo.LL: Curve([(_K, 7.8), (16 * _K, 7.8), (64 * _K, 8.5), (256 * _K, 13.0)]),
     },
     Op.REDUCE_SCATTER: {
+        Algo.LL: Curve([(_K, 8.1), (4 * _K, 8.5), (16 * _K, 9.0), (32 * _K, 11.6)]),
         Algo.STAGED: Curve([(4 * _K, 11.6), (16 * _K, 12.5), (64 * _K, 14.5),
                             (256 * _K, 23.1), (512 * _K, 31.1)]),
         Algo.SYMMETRIC: Curve([(4 * _K, 9.6), (16 * _K, 10.2), (64 * _K, 12.1),

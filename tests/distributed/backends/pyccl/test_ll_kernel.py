@@ -18,6 +18,7 @@ import torch.multiprocessing as mp
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
 
+from torchpyimpl.distributed.backends.pyccl.kernels._reduce import sum_reduction
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_all_reduce,
@@ -63,7 +64,7 @@ def _run(
         inp.data_ptr(),
         out.data_ptr(),
         inp.numel() * inp.element_size(),
-        inp.dtype,
+        sum_reduction(inp.dtype),
         _workspace(),
         rank=dist.get_rank(),
         world_size=dist.get_world_size(),

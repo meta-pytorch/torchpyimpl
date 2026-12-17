@@ -40,13 +40,10 @@ if TYPE_CHECKING:
 
 _K, _M = 1 << 10, 1 << 20
 
-# The message sizes in bytes that calibrate() measures for each op: the x
-# axis of the Curve. For an op in _SCALED, the size is the size of one part,
-# and the tensors have world_size parts.
 SIZES: dict[Op, list[int]] = {
     Op.ALLREDUCE: [4 * _K, 64 * _K, 256 * _K, _M, 4 * _M, 16 * _M],
     Op.ALL_GATHER: [_K, 16 * _K, 64 * _K, 256 * _K, _M],
-    Op.REDUCE_SCATTER: [4 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
+    Op.REDUCE_SCATTER: [_K, 4 * _K, 16 * _K, 32 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
 }
 _SCALED = frozenset({Op.ALL_GATHER, Op.REDUCE_SCATTER})
 _ITERS = 20

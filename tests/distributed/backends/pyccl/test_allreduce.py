@@ -21,8 +21,10 @@ from tests.distributed.backends.nccl._world import world_size
 from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
 from torch._C._distributed_c10d import ErrorType
 
+from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.backends.pyccl import _backend as pyccl
 from torchpyimpl.distributed.backends.pyccl._model import Algo, Op
+from torchpyimpl.distributed.backends.pyccl.kernels.ll import ll_slot_bytes
 
 
 if TYPE_CHECKING:
@@ -36,6 +38,7 @@ _TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2, torch.float16: 1e-3}
 _KERNELS = (
     "ll_all_gather",
     "ll_all_reduce",
+    "ll_reduce_scatter",
     "one_shot_all_reduce",
     "reduce_scatter",
     "two_shot_all_reduce",
@@ -77,6 +80,10 @@ def _forced(
 
 def _staging_bytes() -> int:
     return dist.get_backend_impl().workspace().nbytes
+
+
+def _ll_bytes() -> int:
+    return ll_slot_bytes(dist.get_backend_impl().workspace(), dist.get_world_size())
 
 
 def _input(rank: int, numel: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -128,8 +135,7 @@ def _no_kernel(rank: int, ws: int) -> None:
     for seed, (numel, dtype, op) in enumerate(
         [
             (3, torch.float32, dist.ReduceOp.SUM),
-            (1024, torch.float32, dist.ReduceOp.MAX),
-            (1024, torch.float64, dist.ReduceOp.SUM),
+            (_ll_bytes() // 4 + 4, torch.float32, dist.ReduceOp.MAX),
         ]
     ):
         t = _input(rank, numel, dtype, seed).cuda()
@@ -277,6 +283,19 @@ def _model_picks(rank: int, ws: int) -> None:
     assert calls == ["ll_all_reduce"]
 
 
+@dist_worker(backend="pyccl")
+def _scaled_not_in_place(rank: int, ws: int) -> None:
+    world = dist.group.WORLD
+    assert world is not None
+    t = symm_mem.empty(1 << 16, dtype=torch.float16, device="cuda")
+    symm_mem.rendezvous(t, world)
+    t.fill_(30000.0)
+    with _forced("allreduce", "two_shot_symmetric"), _kernel_calls() as calls:
+        dist.all_reduce(t, op=dist.ReduceOp.AVG)
+    assert "two_shot_all_reduce_symmetric" not in calls
+    assert torch.all(t == 30000.0)
+
+
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("dtype", _DTYPES, ids=str)
 def test_matches_nccl(dtype: torch.dtype, mode: str) -> None:
@@ -297,6 +316,11 @@ def test_alignment_differs_across_ranks() -> None:
 def test_model_picks_the_kernel() -> None:
     ws = world_size()
     mp.spawn(_model_picks, args=(ws, store_path()), nprocs=ws)
+
+
+def test_scaled_reductions_do_not_run_in_place() -> None:
+    ws = world_size()
+    mp.spawn(_scaled_not_in_place, args=(ws, store_path()), nprocs=ws)
 
 
 def test_back_to_back() -> None:

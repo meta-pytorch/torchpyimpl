@@ -36,7 +36,8 @@ from torchpyimpl.distributed.backends.pyccl._model import (
     PerfModel,
 )
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
-from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
+from torchpyimpl.distributed.backends.pyccl.kernels._ops import VEC_BYTES
+from torchpyimpl.distributed.backends.pyccl.kernels._reduce import Reduction, reduction
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
 from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
     reduce_scatter,
@@ -46,6 +47,7 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_all_gather,
     ll_all_reduce,
+    ll_reduce_scatter,
     ll_slot_bytes,
 )
 from torchpyimpl.distributed.symmetric_memory import _symm_mem
@@ -90,8 +92,6 @@ _SHRINK_ABORT = 0x01
 
 _WORKSPACE_BYTES = 4 << 20
 _MAX_VECS = 1 << 30
-
-_RedOpType = dist.ReduceOp.RedOpType
 
 
 @contextlib.contextmanager
@@ -674,13 +674,15 @@ class PyCCLBackend(BackendBase):
         nbytes = tensor.numel() * tensor.element_size()
         if not nbytes:
             return self._nvls_empty("allreduce", opts, tensor)
-        op = opts.reduceOp
-        op = op if isinstance(op, _RedOpType) else op.op
-        if op != dist.ReduceOp.SUM or tensor.dtype not in DTYPES or nbytes % VEC_BYTES:
+        found = self._reduction(tensor.dtype, opts.reduceOp, nbytes)
+        if found is None:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
         ws = self._ws()
-        candidates = self._candidates(Op.ALLREDUCE, nbytes, ws)
-        mc_ptr = self._symmetric(Op.ALLREDUCE, nbytes, candidates, tensor)
+        red: Reduction = found
+        candidates = self._candidates(Op.ALLREDUCE, nbytes, ws, red.multimem)
+        mc_ptr = 0
+        if red.in_place:
+            mc_ptr = self._symmetric(Op.ALLREDUCE, nbytes, candidates, tensor)
         algo = self._model.choose(Op.ALLREDUCE, nbytes, candidates)
         if algo is None:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
@@ -692,7 +694,7 @@ class PyCCLBackend(BackendBase):
                     tensor.data_ptr(),
                     mc_ptr,
                     nbytes,
-                    tensor.dtype,
+                    red,
                     ws,
                     rank=self.rank(),
                     world_size=self.size(),
@@ -718,7 +720,7 @@ class PyCCLBackend(BackendBase):
                 buf.data_ptr(),
                 buf.data_ptr(),
                 nbytes,
-                tensor.dtype,
+                red,
                 ws,
                 rank=self.rank(),
                 world_size=self.size(),
@@ -791,15 +793,17 @@ class PyCCLBackend(BackendBase):
         nbytes = output.numel() * output.element_size()
         if not nbytes:
             return self._nvls_empty("reduce_scatter_single", opts, input, output)
-        op = opts.reduceOp
-        op = op if isinstance(op, _RedOpType) else op.op
-        if op != dist.ReduceOp.SUM or output.dtype not in DTYPES or nbytes % VEC_BYTES:
+        found = self._reduction(output.dtype, opts.reduceOp, nbytes)
+        if found is None:
             raise self._no_kernel(
                 "reduce_scatter_single", input, reduce_op=opts.reduceOp
             )
         ws = self._ws()
-        candidates = self._candidates(Op.REDUCE_SCATTER, nbytes, ws)
-        mc_ptr = self._symmetric(Op.REDUCE_SCATTER, nbytes, candidates, input)
+        red: Reduction = found
+        candidates = self._candidates(Op.REDUCE_SCATTER, nbytes, ws, red.multimem)
+        mc_ptr = 0
+        if red.in_place:
+            mc_ptr = self._symmetric(Op.REDUCE_SCATTER, nbytes, candidates, input)
         algo = self._model.choose(Op.REDUCE_SCATTER, nbytes, candidates)
         if algo is None:
             raise self._no_kernel(
@@ -813,19 +817,21 @@ class PyCCLBackend(BackendBase):
             src = input if aligned_in else input.clone()
             aligned = output.data_ptr() % VEC_BYTES == 0
             dst = output if aligned else torch.empty_like(output)
-            reduce_scatter(
-                src.data_ptr(),
-                mc_ptr,
-                dst.data_ptr(),
-                nbytes,
-                output.dtype,
-                ws,
-                rank=self.rank(),
-                world_size=self.size(),
-                device=self.device.index,
-                stream=stream,
-                timeout_ns=timeout_ns,
-            )
+            kwargs = {
+                "rank": self.rank(),
+                "world_size": self.size(),
+                "device": self.device.index,
+                "stream": stream,
+                "timeout_ns": timeout_ns,
+            }
+            if algo == Algo.LL:
+                ll_reduce_scatter(
+                    src.data_ptr(), dst.data_ptr(), nbytes, red, ws, **kwargs
+                )
+            else:
+                reduce_scatter(
+                    src.data_ptr(), mc_ptr, dst.data_ptr(), nbytes, red, ws, **kwargs
+                )
             if not aligned:
                 output.copy_(dst)
 
@@ -1038,15 +1044,30 @@ class PyCCLBackend(BackendBase):
                 return
             time.sleep(1e-3)
 
-    def _candidates(self, op: Op, nbytes: int, ws: Workspace) -> list[Algo]:
-        fits_ll = nbytes <= ll_slot_bytes(ws, self.size())
+    def _reduction(
+        self,
+        dtype: torch.dtype,
+        op: dist.ReduceOp | dist.ReduceOp.RedOpType,
+        nbytes: int,
+    ) -> Reduction | None:
+        if nbytes == 0 or nbytes % VEC_BYTES:
+            return None
+        return reduction(dtype, op, self.size())
+
+    def _candidates(
+        self, op: Op, nbytes: int, ws: Workspace, multimem: bool = True
+    ) -> list[Algo]:
+        slot = ll_slot_bytes(ws, self.size())
         if op == Op.ALLREDUCE:
             one_shot = [Algo.ONE_SHOT] if nbytes <= ws.nbytes else []
-            return [*([Algo.LL] if fits_ll else []), *one_shot, Algo.TWO_SHOT]
+            ll = [Algo.LL] if nbytes <= slot else []
+            return [*ll, *([*one_shot, Algo.TWO_SHOT] if multimem else [])]
         if op == Op.ALL_GATHER:
-            return [Algo.LL] if fits_ll else []
-        fits = self.size() * nbytes <= ws.nbytes
-        return [Algo.STAGED] if fits else []
+            return [Algo.LL] if nbytes <= slot else []
+        total = self.size() * nbytes
+        ll = [Algo.LL] if total <= slot else []
+        staged = [Algo.STAGED] if multimem and total <= ws.nbytes else []
+        return [*ll, *staged]
 
     def _symmetric(
         self, op: Op, nbytes: int, candidates: list[Algo], tensor: torch.Tensor
