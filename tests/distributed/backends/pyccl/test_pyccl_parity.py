@@ -407,7 +407,7 @@ def covered(ctx: Ctx, case: Case) -> bool:
     if name == "all_reduce":
         return n <= ctx.ll_slot or multimem
     if name in ("all_gather_into_tensor", "all_gather"):
-        return n <= ctx.ll_slot
+        return True
     if name in ("reduce_scatter_tensor", "reduce_scatter"):
         total = ctx.ws * n
         fits = total <= ctx.staging or (case.symmetric and in_place)

@@ -94,6 +94,8 @@ all ranks raise.
 | | `two_shot` | The same, at any size. A larger tensor runs in parts of the size of the staging buffer. |
 | | `two_shot_symmetric` | A reduction that multimem can do, with a tensor in symmetric memory that has a rendezvous on the group, at any size. |
 | `all_gather_into_tensor`, `all_gather` | `ll` | Any dtype. The shard has whole 16-byte vectors and fits an LL slot. For the list form, all outputs are on the device of the group and have the size of the input. |
+| | `staged` | The same, at any size. |
+| | `symmetric` | `all_gather_into_tensor` with an output in symmetric memory that has a rendezvous on the group, at any size. |
 | `reduce_scatter_tensor`, `reduce_scatter` | `ll` | A reduction of `pynccl`. The shard has whole 16-byte vectors, and the full input fits an LL slot. For the list form, all inputs have the size of the output. |
 | | `staged` | A reduction that multimem can do. The input fits the staging buffer. |
 | | `symmetric` | A reduction that multimem can do, with an input in symmetric memory that has a rendezvous on the group, at any size. |
@@ -205,6 +207,13 @@ of a CUDA graph increases them.
   receive buffers.
 - *Reduce-scatter*: the first half of two-shot. Rank r keeps the sums of
   slice r locally.
+- *Staged all-gather*: barrier, then each rank sends its slice to all
+  ranks with `multimem.st`, then barrier. Then each rank copies from the
+  staging buffer to the output. The first barrier makes sure that all
+  peers have completed their previous kernel, so the staging buffer is
+  free. A larger tensor runs as a series of kernels, one for each part
+  that fits the staging buffer. With an output in symmetric memory, the
+  kernel writes to its multicast address, and there is no copy.
 - *Barrier*: one block does one barrier. The host then waits for the
   stream.
 
@@ -264,6 +273,7 @@ a capture.
 | `kernels/_reduce.py` | The reductions: `Reduction`, `multimem.ld_reduce` for each kind, local reductions, factors |
 | `kernels/_sync.py` | Barriers and flag waits |
 | `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
+| `kernels/staged.py` | Staged and symmetric all-gather |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
@@ -280,17 +290,20 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   example `all_gather_object`, send one int64 size, so they raise too.
 - A reduction that multimem can not do, on a tensor that does not fit an
   LL slot. Reductions of float8 dtypes have no kernel.
-- All-gather shards that are larger than one LL slot. An LL slot is the LL
-  receive buffers divided by two times the world size.
 - Reduce-scatter on an input that does not fit the staging buffer, unless
   the input is in symmetric memory with a rendezvous on the group.
 - Broadcast, reduce, gather, scatter and all-to-all on a tensor that does
-  not fit an LL slot. These ops have only the LL kernel.
+  not fit an LL slot. These ops have only the LL kernel. An LL slot is the
+  LL receive buffers divided by two times the world size.
 - `all_to_all_single` with unequal splits, `send` and `recv`. These ops
   have no NVLS kernel yet.
 
 Other limitations:
 
+- On 8 H100s, the multicast stores of one GPU reach about 90 GB/s in the
+  staged kernel. More blocks, more loads in flight and weak stores did
+  not change this. Thus, all-gather that is not in symmetric memory is
+  slower than in NCCL from shards of about 1 MiB.
 - Launch overhead: if you install `apache-tvm-ffi`, the backend calls the
   kernels through TVM-FFI, at about 3 us. If not, it uses the default path
   of CuTeDSL, at 15-50 us.
@@ -307,14 +320,14 @@ the time for each op in us, `nccl` / `pyccl`, on 8 H100s (NCCL
 |---|---|---|---|---|---|
 | all_reduce, graphs, symmetric | 20.2 / 6.1 | 28.4 / 15.2 | 58.1 / 30.2 | 118.8 / 76.9 | 328.2 / 260.7 |
 | all_reduce, graphs | 20.7 / 6.5 | 28.5 / 20.1 | 59.1 / 38.4 | 122.8 / 154.1 | 330.4 / 672.4 |
-| all_gather_into_tensor, graphs | 15.6 / 7.3 | 22.4 / 10.0 | 37.6 / - | 69.0 / - | 206.3 / - |
+| all_gather_into_tensor, graphs | 15.6 / 7.3 | 22.4 / 10.0 | 37.6 / 27.2 | 69.0 / 107.7 | 206.3 / 432.3 |
+| all_gather_into_tensor, graphs, symmetric | 15.3 / 7.5 | 22.4 / 9.8 | 37.1 / 25.9 | 66.7 / 62.2 | 205.9 / 194.4 |
 | reduce_scatter_tensor, graphs, symmetric | 15.4 / 7.4 | 18.8 / 14.9 | 32.9 / 28.9 | 72.2 / 64.8 | 202.4 / 202.9 |
 
-The sizes are the full buffer, as in nccl-tests. A dash marks a size that
-has no NVLS kernel. Above the staging buffer, an all-reduce of a tensor that
-is not in symmetric memory runs in parts, so it is slower than in NCCL. In
-place, all-reduce gets to about 450 GB/s of bus bandwidth at 64 MiB, and
-NCCL gets to about 355 GB/s.
+The sizes are the full buffer, as in nccl-tests. Above the staging buffer,
+all-reduce and all-gather of tensors that are not in symmetric memory run
+in parts, so they are slower than in NCCL. In place, all-reduce gets to
+about 450 GB/s of bus bandwidth at 64 MiB, and NCCL gets to about 355 GB/s.
 
 In eager mode, all backends are host-bound below about 1 MiB. `nccl` uses
 about 30-45 us for each op, and `pyccl` uses about 80-100 us. Of this time,
@@ -334,6 +347,9 @@ scatter and all-to-all):
 
 A dash marks a size that does not fit an LL slot. There, the op raises
 `NotImplementedError`.
+
+With an output in symmetric memory, all-gather takes 37.3 us for a 1 MiB
+shard and 101.6 us for a 4 MiB shard. NCCL takes 48.6 us and 124.2 us.
 
 ## Testing
 

@@ -60,6 +60,10 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_scatter,
     ll_slot_bytes,
 )
+from torchpyimpl.distributed.backends.pyccl.kernels.staged import (
+    staged_all_gather,
+    symmetric_all_gather,
+)
 from torchpyimpl.distributed.symmetric_memory import _symm_mem
 from torchpyimpl.distributed.symmetric_memory._api import find_rendezvous
 
@@ -750,33 +754,21 @@ class PyCCLBackend(BackendBase):
         nbytes = input.numel() * input.element_size()
         if not nbytes:
             return self._nvls_empty("all_gather_single", opts, input, output)
-        ws = self._ws()
-        if (
-            nbytes % VEC_BYTES
-            or self._model.choose(
-                Op.ALL_GATHER, nbytes, self._candidates(Op.ALL_GATHER, nbytes, ws)
-            )
-            is None
-        ):
+        algo, ws, mc_ptr = self._route(Op.ALL_GATHER, nbytes, output)
+        if ws is None:
             raise self._no_kernel("all_gather_single", input)
         timeout_ns = self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
-            src = input if input.data_ptr() % VEC_BYTES == 0 else input.clone()
-            aligned = output.data_ptr() % VEC_BYTES == 0
-            dst = output if aligned else torch.empty_like(output)
-            ll_all_gather(
-                src.data_ptr(),
-                dst.data_ptr(),
-                nbytes,
-                ws,
-                rank=self.rank(),
-                world_size=self.size(),
-                device=self.device.index,
-                stream=stream,
-                timeout_ns=timeout_ns,
-            )
-            if not aligned:
+            src = _aligned(input)
+            where = self._where(stream, timeout_ns)
+            if algo == Algo.SYMMETRIC:
+                symmetric_all_gather(src.data_ptr(), mc_ptr, nbytes, ws, **where)
+                return
+            dst = _aligned(output, copy=False)
+            gather = ll_all_gather if algo == Algo.LL else staged_all_gather
+            gather(src.data_ptr(), dst.data_ptr(), nbytes, ws, **where)
+            if dst is not output:
                 output.copy_(dst)
 
         return self._nvls_launch("all_gather_single", opts, kernel, input, output)
@@ -793,9 +785,9 @@ class PyCCLBackend(BackendBase):
         nbytes = inp.numel() * inp.element_size()
         if not any(t.numel() for t in (inp, *outputs)):
             return self._nvls_empty("allgather", opts, inp, *outputs, result=outputs)
-        ws = None
+        algo, ws = None, None
         if all(o.device == self.device and o.numel() == inp.numel() for o in outputs):
-            ws = self._ll_workspace(Op.ALL_GATHER, nbytes)
+            algo, ws, _ = self._route(Op.ALL_GATHER, nbytes)
         if ws is None:
             raise self._no_kernel("allgather", inp, *outputs)
         timeout_ns = self._trap_after_ns(opts.timeout)
@@ -806,7 +798,8 @@ class PyCCLBackend(BackendBase):
                 self.size(), nbytes, dtype=torch.uint8, device=self.device
             )
             where = self._where(stream, timeout_ns)
-            ll_all_gather(src.data_ptr(), flat.data_ptr(), nbytes, ws, **where)
+            gather = ll_all_gather if algo == Algo.LL else staged_all_gather
+            gather(src.data_ptr(), flat.data_ptr(), nbytes, ws, **where)
             torch._foreach_copy_([_bytes(o) for o in outputs], list(flat))
 
         return self._nvls_launch(
@@ -1230,11 +1223,23 @@ class PyCCLBackend(BackendBase):
         }
 
     def _ll_workspace(self, op: Op, nbytes: int) -> Workspace | None:
+        algo, ws, _ = self._route(op, nbytes)
+        return ws if algo == Algo.LL else None
+
+    def _route(
+        self, op: Op, nbytes: int, symmetric: torch.Tensor | None = None
+    ) -> tuple[Algo | None, Workspace | None, int]:
         ws = self._ws()
         if nbytes <= 0 or nbytes % VEC_BYTES:
-            return None
-        algo = self._model.choose(op, nbytes, self._candidates(op, nbytes, ws))
-        return ws if algo == Algo.LL else None
+            return None, None, 0
+        candidates = self._candidates(op, nbytes, ws)
+        mc_ptr = 0
+        if symmetric is not None and op in IN_PLACE:
+            mc_ptr = self._symmetric(op, nbytes, candidates, symmetric)
+        algo = self._model.choose(op, nbytes, candidates)
+        if algo is None:
+            return None, None, 0
+        return algo, ws, mc_ptr if algo == IN_PLACE.get(op) else 0
 
     def _candidates(
         self, op: Op, nbytes: int, ws: Workspace, multimem: bool = True
@@ -1248,7 +1253,7 @@ class PyCCLBackend(BackendBase):
             ll = [Algo.LL] if nbytes <= slot else []
             return [*ll, *([*one_shot, Algo.TWO_SHOT] if multimem else [])]
         if op == Op.ALL_GATHER:
-            return [Algo.LL] if nbytes <= slot else []
+            return [*([Algo.LL] if nbytes <= slot else []), Algo.STAGED]
         total = self.size() * nbytes
         ll = [Algo.LL] if total <= slot else []
         staged = [Algo.STAGED] if multimem and total <= ws.nbytes else []
