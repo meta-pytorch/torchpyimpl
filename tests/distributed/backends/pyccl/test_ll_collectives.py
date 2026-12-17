@@ -158,9 +158,8 @@ def _no_kernel(rank: int, ws: int) -> None:
     no_kernel = functools.partial(
         pytest.raises, NotImplementedError, match="no NVLS kernel"
     )
-    for n in (3, large):
-        with no_kernel():
-            dist.broadcast(_values(rank, n, 1), src=0)
+    with no_kernel():
+        dist.broadcast(_values(rank, 3, 1), src=0)
     ins = [_values(r, per_rank, 2) for r in range(ws)]
     out = torch.zeros(per_rank, device="cuda")
     with no_kernel():

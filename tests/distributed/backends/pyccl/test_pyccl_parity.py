@@ -396,7 +396,9 @@ def covered(ctx: Ctx, case: Case) -> bool:
         return True
     if n == 0 or n % VEC_BYTES:
         return False
-    if case.op_name in ("broadcast", "reduce", "gather"):
+    if case.op_name == "broadcast":
+        return True
+    if case.op_name in ("reduce", "gather"):
         return n <= ctx.ll_slot
     if case.op_name in ("scatter", "all_to_all_single", "all_to_all"):
         return ctx.ws * n <= ctx.ll_slot

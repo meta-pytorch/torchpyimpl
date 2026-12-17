@@ -62,7 +62,9 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
 )
 from torchpyimpl.distributed.backends.pyccl.kernels.staged import (
     staged_all_gather,
+    staged_broadcast,
     symmetric_all_gather,
+    symmetric_broadcast,
 )
 from torchpyimpl.distributed.symmetric_memory import _symm_mem
 from torchpyimpl.distributed.symmetric_memory._api import find_rendezvous
@@ -109,6 +111,7 @@ _MAX_VECS = 1 << 30
 
 _ROOTED = (Op.BROADCAST, Op.REDUCE, Op.GATHER)
 _CHUNKED = (Op.SCATTER, Op.ALL_TO_ALL)
+_STAGED = (Op.BROADCAST,)
 
 
 @contextlib.contextmanager
@@ -904,15 +907,20 @@ class PyCCLBackend(BackendBase):
         self._check_root(opts.rootRank, "broadcast")
         if not nbytes:
             return self._nvls_empty("broadcast", opts, tensor)
-        ws = self._ll_workspace(Op.BROADCAST, nbytes)
+        algo, ws, mc_ptr = self._route(Op.BROADCAST, nbytes, tensor)
         if ws is None:
             raise self._no_kernel("broadcast", tensor)
         root, timeout_ns = opts.rootRank, self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
-            buf = _aligned(tensor)
             where = self._where(stream, timeout_ns)
-            ll_broadcast(buf.data_ptr(), nbytes, ws, root=root, **where)
+            if algo == Algo.SYMMETRIC:
+                ptr = tensor.data_ptr()
+                symmetric_broadcast(ptr, mc_ptr, nbytes, ws, root=root, **where)
+                return
+            buf = _aligned(tensor)
+            send = ll_broadcast if algo == Algo.LL else staged_broadcast
+            send(buf.data_ptr(), nbytes, ws, root=root, **where)
             if buf is not tensor:
                 tensor.copy_(buf)
 
@@ -1247,7 +1255,8 @@ class PyCCLBackend(BackendBase):
         slot = ll_slot_bytes(ws, self.size())
         if op in _ROOTED or op in _CHUNKED:
             used = nbytes if op in _ROOTED else self.size() * nbytes
-            return [Algo.LL] if used <= slot else []
+            ll = [Algo.LL] if used <= slot else []
+            return [*ll, *([Algo.STAGED] if op in _STAGED else [])]
         if op == Op.ALLREDUCE:
             one_shot = [Algo.ONE_SHOT] if nbytes <= ws.nbytes else []
             ll = [Algo.LL] if nbytes <= slot else []
