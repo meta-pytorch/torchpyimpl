@@ -6,7 +6,9 @@
 
 
 from torchpyimpl.distributed.backends.pyccl._backend import PyCCLBackend, register
+from torchpyimpl.distributed.backends.pyccl._calibrate import calibrate
+from torchpyimpl.distributed.backends.pyccl._model import Op, PerfModel
 from torchpyimpl.distributed.backends.pyccl._options import PyCCLOptions
 
 
-__all__ = ["PyCCLBackend", "PyCCLOptions", "register"]
+__all__ = ["Op", "PerfModel", "PyCCLBackend", "PyCCLOptions", "calibrate", "register"]

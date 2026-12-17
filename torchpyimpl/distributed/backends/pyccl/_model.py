@@ -13,11 +13,18 @@ that can run an op (the candidates), and the model selects the candidate
 with the lowest time. TORCHPYIMPL_PYCCL_ALGOS can force an algorithm for an
 op, for example "allreduce=two_shot". All ranks must select the same
 algorithm, so all ranks must use the same curves and forced algorithms.
+
+calibrate() measures the curves of the current machine. PerfModel.save()
+writes them to a JSON file, under the GPU name and the world size. A backend
+loads the curves for its GPU and group size from the file in
+PyCCLOptions(cost_model=...) or in TORCHPYIMPL_PYCCL_COST_MODEL.
 """
 
 from __future__ import annotations
 
 import bisect
+import hashlib
+import json
 import os
 from enum import StrEnum
 from typing import NamedTuple, TYPE_CHECKING
@@ -68,6 +75,11 @@ ALGORITHMS: dict[Op, tuple[Algo, ...]] = {
     Op.REDUCE_SCATTER: (Algo.STAGED, Algo.SYMMETRIC),
 }
 
+IN_PLACE: dict[Op, Algo] = {
+    Op.ALLREDUCE: Algo.TWO_SHOT_SYMMETRIC,
+    Op.REDUCE_SCATTER: Algo.SYMMETRIC,
+}
+
 _K, _M = 1 << 10, 1 << 20
 
 
@@ -113,6 +125,7 @@ class Curve:
 
 
 # Curves measured on 8 H100 GPUs with NVSwitch, from CUDA graph replays.
+# calibrate() measures the curves of the current machine.
 H100_X8: dict[Op, dict[Algo, Curve]] = {
     Op.ALLREDUCE: {
         Algo.LL: Curve([(4 * _K, 6.2), (16 * _K, 6.4), (64 * _K, 6.9), (128 * _K, 8.6),
@@ -138,6 +151,8 @@ H100_X8: dict[Op, dict[Algo, Curve]] = {
 }  # fmt: skip
 
 ENV = "TORCHPYIMPL_PYCCL_ALGOS"
+COST_MODEL_ENV = "TORCHPYIMPL_PYCCL_COST_MODEL"
+_FORMAT = 1
 
 
 class PerfModel:
@@ -145,16 +160,23 @@ class PerfModel:
 
     ``curves`` gives a Curve for each op and algorithm. ``forced`` gives an
     algorithm for some ops. The model selects a forced algorithm when it is
-    a candidate, else the candidate with the lowest cost.
+    a candidate, else the candidate with the lowest cost. ``device`` and
+    ``world_size`` tell the GPU and the group size of measured curves. They
+    are None for the default curves.
     """
 
     def __init__(
         self,
         curves: Mapping[Op, Mapping[Algo, Curve]] = H100_X8,
         forced: Mapping[Op, Algo] | None = None,
+        *,
+        device: str | None = None,
+        world_size: int | None = None,
     ) -> None:
         self.curves = {op: dict(algos) for op, algos in curves.items()}
         self.forced = dict(forced or {})
+        self.device = device
+        self.world_size = world_size
         for op, algo in self.forced.items():
             if algo not in ALGORITHMS.get(op, ()):
                 raise ValueError(f"pyccl: unknown algorithm {op}={algo}")
@@ -198,3 +220,109 @@ class PerfModel:
         if not candidates:
             return None
         return min(candidates, key=lambda algo: self.cost(op, algo, nbytes))
+
+    def measured(self) -> dict[Op, dict[Algo, Curve]]:
+        """Return the curves that are not the default curves."""
+        out: dict[Op, dict[Algo, Curve]] = {}
+        for op, algos in self.curves.items():
+            default = H100_X8.get(op, {})
+            mine = {a: c for a, c in algos.items() if c is not default.get(a)}
+            if mine:
+                out[op] = mine
+        return out
+
+    def digest(self) -> str:
+        """Return a hash of all curves and forced algorithms.
+
+        Two models select the same algorithms if they have the same digest.
+        """
+        data = {
+            "curves": _encode(self.curves),
+            "forced": {str(op): str(algo) for op, algo in self.forced.items()},
+        }
+        text = json.dumps(data, sort_keys=True)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the measured curves to the JSON file ``path``.
+
+        The curves go under the GPU name and the world size of the model. The
+        file keeps the curves of other GPUs, world sizes, ops and algorithms.
+        The forced algorithms are not saved. Call this function on one rank
+        only.
+
+        Raises:
+            ValueError: if the model has no GPU name or world size, that
+                is, if calibrate() did not make it.
+        """
+        if self.device is None or self.world_size is None:
+            raise ValueError(
+                "pyccl: only a model from calibrate() or load() has a GPU name "
+                "and a world size to save"
+            )
+        data = _read(path) if os.path.exists(path) else _empty()
+        entry = data["models"].setdefault(self.device, {})
+        curves = entry.setdefault(str(self.world_size), {})
+        for op, algos in _encode(self.measured()).items():
+            curves.setdefault(op, {}).update(algos)
+        tmp = f"{os.fspath(path)}.tmp{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(
+        cls,
+        path: str | os.PathLike[str],
+        device: str,
+        world_size: int,
+        forced: Mapping[Op, Algo] | None = None,
+    ) -> PerfModel | None:
+        """Return the model for ``device`` and ``world_size`` from ``path``.
+
+        The curves in the file replace the default curves of the same op and
+        algorithm. Returns None if the file has no curves for the GPU and the
+        world size.
+
+        Raises:
+            ValueError: if the file is not a cost model file of this format,
+                or has an unknown op or algorithm.
+        """
+        data = _read(path)
+        saved = data["models"].get(device, {}).get(str(world_size))
+        if saved is None:
+            return None
+        curves = {op: dict(algos) for op, algos in H100_X8.items()}
+        for op, algos in saved.items():
+            if op not in set(Op):
+                raise ValueError(f"pyccl: unknown op {op!r} in {path}")
+            for algo, points in algos.items():
+                if algo not in ALGORITHMS.get(Op(op), ()):
+                    raise ValueError(f"pyccl: unknown algorithm {op}={algo} in {path}")
+                curves.setdefault(Op(op), {})[Algo(algo)] = Curve(points)
+        return cls(curves, forced, device=device, world_size=world_size)
+
+
+def _encode(
+    curves: Mapping[Op, Mapping[Algo, Curve]],
+) -> dict[str, dict[str, list[list[float]]]]:
+    return {
+        str(op): {
+            str(a): [[p.nbytes, p.us] for p in c.points] for a, c in algos.items()
+        }
+        for op, algos in curves.items()
+    }
+
+
+def _empty() -> dict:
+    return {"format": _FORMAT, "models": {}}
+
+
+def _read(path: str | os.PathLike[str]) -> dict:
+    with open(path) as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or data.get("format") != _FORMAT:
+        raise ValueError(
+            f"pyccl: {path} is not a pyccl cost model file of format {_FORMAT}"
+        )
+    return data

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 import math
+import os
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -26,7 +28,13 @@ from torchpyimpl.distributed.backends._work import Work
 from torchpyimpl.distributed.backends.nccl._bootstrap import resolve_device
 from torchpyimpl.distributed.backends.nccl._types import check_tensor, single_tensor
 from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Workspace
-from torchpyimpl.distributed.backends.pyccl._model import Algo, Op, PerfModel
+from torchpyimpl.distributed.backends.pyccl._model import (
+    Algo,
+    COST_MODEL_ENV,
+    IN_PLACE,
+    Op,
+    PerfModel,
+)
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
@@ -75,6 +83,8 @@ if TYPE_CHECKING:
         | ScatterOptions
     )
 
+
+logger = logging.getLogger(__name__)
 
 _SHRINK_ABORT = 0x01
 
@@ -162,6 +172,9 @@ class PyCCLBackend(BackendBase):
             self._cpu = dist.ProcessGroupGloo(
                 dist.PrefixStore("pyccl/cpu", store), rank, size, options._timeout
             )
+            self._model = self._agreed_model(
+                options.cost_model or os.environ.get(COST_MODEL_ENV)
+            )
             self._workspace = create_workspace(self._cpu, device, _WORKSPACE_BYTES)
         except BaseException:
             self._watch.close()
@@ -175,6 +188,48 @@ class PyCCLBackend(BackendBase):
 
     def workspace(self) -> Workspace | None:
         return self._workspace
+
+    def _agreed_model(self, path: str | os.PathLike[str] | None) -> PerfModel:
+        # All ranks must select the same algorithms. Each rank loads its model
+        # and keeps a local error. Then the ranks compare the digests of
+        # their models, so that all ranks raise or no rank raises.
+        model, error = self._model, None
+        if path:
+            try:
+                name = torch.cuda.get_device_name(self._device)
+                loaded = PerfModel.load(path, name, self.size(), model.forced)
+                if loaded is None:
+                    logger.warning(
+                        "pyccl: %s has no curves for %s with %d ranks. The group "
+                        "uses the default curves.",
+                        path,
+                        name,
+                        self.size(),
+                    )
+                else:
+                    model = loaded
+            except Exception as e:
+                error = e
+        digest = "" if error is not None else model.digest()
+        mine = torch.tensor(list(digest.encode().ljust(64, b"-")), dtype=torch.uint8)
+        out = [torch.empty_like(mine) for _ in range(self.size())]
+        # pyrefly: ignore [missing-attribute]
+        self._cpu.allgather([out], [mine]).wait()
+        if error is not None:
+            raise error
+        digests = [bytes(t.tolist()).decode() for t in out]
+        if any(d.startswith("-") for d in digests):
+            raise RuntimeError(
+                f"pyccl: a peer rank could not load the cost model {path}; see the "
+                "error of that rank"
+            )
+        if len(set(digests)) > 1:
+            raise ValueError(
+                "pyccl: the ranks of the group have different cost models or "
+                "TORCHPYIMPL_PYCCL_ALGOS values. All ranks must select the same "
+                "algorithms."
+            )
+        return model
 
     def _ws(self) -> Workspace:
         ws = self._workspace
@@ -624,16 +679,8 @@ class PyCCLBackend(BackendBase):
         if op != dist.ReduceOp.SUM or tensor.dtype not in DTYPES or nbytes % VEC_BYTES:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
         ws = self._ws()
-        candidates = [Algo.TWO_SHOT]
-        if nbytes <= ll_slot_bytes(ws, self.size()):
-            candidates.append(Algo.LL)
-        if nbytes <= ws.nbytes:
-            candidates.append(Algo.ONE_SHOT)
-        mc_ptr = self._symmetric(
-            Op.ALLREDUCE, Algo.TWO_SHOT_SYMMETRIC, nbytes, candidates, tensor
-        )
-        if mc_ptr:
-            candidates.append(Algo.TWO_SHOT_SYMMETRIC)
+        candidates = self._candidates(Op.ALLREDUCE, nbytes, ws)
+        mc_ptr = self._symmetric(Op.ALLREDUCE, nbytes, candidates, tensor)
         algo = self._model.choose(Op.ALLREDUCE, nbytes, candidates)
         if algo is None:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
@@ -693,10 +740,13 @@ class PyCCLBackend(BackendBase):
         if not nbytes:
             return self._nvls_empty("all_gather_single", opts, input, output)
         ws = self._ws()
-        candidates: list[Algo] = []
-        if nbytes % VEC_BYTES == 0 and nbytes <= ll_slot_bytes(ws, self.size()):
-            candidates.append(Algo.LL)
-        if self._model.choose(Op.ALL_GATHER, nbytes, candidates) is None:
+        if (
+            nbytes % VEC_BYTES
+            or self._model.choose(
+                Op.ALL_GATHER, nbytes, self._candidates(Op.ALL_GATHER, nbytes, ws)
+            )
+            is None
+        ):
             raise self._no_kernel("all_gather_single", input)
         timeout_ns = self._trap_after_ns(opts.timeout)
 
@@ -748,14 +798,8 @@ class PyCCLBackend(BackendBase):
                 "reduce_scatter_single", input, reduce_op=opts.reduceOp
             )
         ws = self._ws()
-        candidates: list[Algo] = []
-        if input.numel() * input.element_size() <= ws.nbytes:
-            candidates.append(Algo.STAGED)
-        mc_ptr = self._symmetric(
-            Op.REDUCE_SCATTER, Algo.SYMMETRIC, nbytes, candidates, input
-        )
-        if mc_ptr:
-            candidates.append(Algo.SYMMETRIC)
+        candidates = self._candidates(Op.REDUCE_SCATTER, nbytes, ws)
+        mc_ptr = self._symmetric(Op.REDUCE_SCATTER, nbytes, candidates, input)
         algo = self._model.choose(Op.REDUCE_SCATTER, nbytes, candidates)
         if algo is None:
             raise self._no_kernel(
@@ -994,19 +1038,27 @@ class PyCCLBackend(BackendBase):
                 return
             time.sleep(1e-3)
 
+    def _candidates(self, op: Op, nbytes: int, ws: Workspace) -> list[Algo]:
+        fits_ll = nbytes <= ll_slot_bytes(ws, self.size())
+        if op == Op.ALLREDUCE:
+            one_shot = [Algo.ONE_SHOT] if nbytes <= ws.nbytes else []
+            return [*([Algo.LL] if fits_ll else []), *one_shot, Algo.TWO_SHOT]
+        if op == Op.ALL_GATHER:
+            return [Algo.LL] if fits_ll else []
+        fits = self.size() * nbytes <= ws.nbytes
+        return [Algo.STAGED] if fits else []
+
     def _symmetric(
-        self,
-        op: Op,
-        algo: Algo,
-        nbytes: int,
-        candidates: list[Algo],
-        tensor: torch.Tensor,
+        self, op: Op, nbytes: int, candidates: list[Algo], tensor: torch.Tensor
     ) -> int:
-        model = self._model
+        model, algo = self._model, IN_PLACE[op]
         best = min((model.cost(op, a, nbytes) for a in candidates), default=math.inf)
         if model.forced.get(op) != algo and model.cost(op, algo, nbytes) >= best:
             return 0
-        return self._multicast_address(tensor)
+        mc_ptr = self._multicast_address(tensor)
+        if mc_ptr:
+            candidates.append(algo)
+        return mc_ptr
 
     def _multicast_address(self, tensor: torch.Tensor) -> int:
         # All ranks must select the same kernel, so this check uses only
@@ -1053,6 +1105,7 @@ def _backend_options(
     options = PyCCLOptions(
         is_high_priority_stream=getattr(pg_options, "is_high_priority_stream", False),
         timeout=dist_opts.timeout,
+        cost_model=getattr(pg_options, "cost_model", None),
     )
     options.global_ranks_in_group = dist_opts.global_ranks_in_group
     options.group_name = dist_opts.group_id
