@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import math
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ from torchpyimpl.distributed.backends._work import Work
 from torchpyimpl.distributed.backends.nccl._bootstrap import resolve_device
 from torchpyimpl.distributed.backends.nccl._types import check_tensor, single_tensor
 from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Workspace
+from torchpyimpl.distributed.backends.pyccl._model import Algo, Op, PerfModel
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
@@ -78,7 +80,6 @@ _SHRINK_ABORT = 0x01
 
 _WORKSPACE_BYTES = 4 << 20
 _MAX_VECS = 1 << 30
-ONE_SHOT_MAX_BYTES = 128 << 10
 
 _RedOpType = dist.ReduceOp.RedOpType
 
@@ -142,6 +143,7 @@ class PyCCLBackend(BackendBase):
     ) -> None:
         super().__init__(rank, size)
         self._options = options
+        self._model = PerfModel.from_env()
         self._device = device
         self._store = store
         self._shrinks = 0
@@ -622,11 +624,21 @@ class PyCCLBackend(BackendBase):
         if op != dist.ReduceOp.SUM or tensor.dtype not in DTYPES or nbytes % VEC_BYTES:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
         ws = self._ws()
-        mc_ptr = 0
-        if nbytes > ll_slot_bytes(ws, self.size()):
-            mc_ptr = self._multicast_address(tensor)
-        timeout_ns = self._trap_after_ns(opts.timeout)
+        candidates = [Algo.TWO_SHOT]
+        if nbytes <= ll_slot_bytes(ws, self.size()):
+            candidates.append(Algo.LL)
+        if nbytes <= ws.nbytes:
+            candidates.append(Algo.ONE_SHOT)
+        mc_ptr = self._symmetric(
+            Op.ALLREDUCE, Algo.TWO_SHOT_SYMMETRIC, nbytes, candidates, tensor
+        )
         if mc_ptr:
+            candidates.append(Algo.TWO_SHOT_SYMMETRIC)
+        algo = self._model.choose(Op.ALLREDUCE, nbytes, candidates)
+        if algo is None:
+            raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+        if algo == Algo.TWO_SHOT_SYMMETRIC:
 
             def in_place(stream: int) -> None:
                 two_shot_all_reduce_symmetric(
@@ -643,12 +655,11 @@ class PyCCLBackend(BackendBase):
                 )
 
             return self._nvls_launch("allreduce", opts, in_place, tensor)
-        if nbytes <= ll_slot_bytes(ws, self.size()):
-            all_reduce = ll_all_reduce
-        elif nbytes <= ONE_SHOT_MAX_BYTES:
-            all_reduce = one_shot_all_reduce
-        else:
-            all_reduce = two_shot_all_reduce
+        all_reduce = {
+            Algo.LL: ll_all_reduce,
+            Algo.ONE_SHOT: one_shot_all_reduce,
+            Algo.TWO_SHOT: two_shot_all_reduce,
+        }[algo]
 
         def kernel(stream: int) -> None:
             # The kernel needs 16-byte aligned addresses. Only a view at an
@@ -682,7 +693,10 @@ class PyCCLBackend(BackendBase):
         if not nbytes:
             return self._nvls_empty("all_gather_single", opts, input, output)
         ws = self._ws()
-        if nbytes % VEC_BYTES or nbytes > ll_slot_bytes(ws, self.size()):
+        candidates: list[Algo] = []
+        if nbytes % VEC_BYTES == 0 and nbytes <= ll_slot_bytes(ws, self.size()):
+            candidates.append(Algo.LL)
+        if self._model.choose(Op.ALL_GATHER, nbytes, candidates) is None:
             raise self._no_kernel("all_gather_single", input)
         timeout_ns = self._trap_after_ns(opts.timeout)
 
@@ -734,11 +748,20 @@ class PyCCLBackend(BackendBase):
                 "reduce_scatter_single", input, reduce_op=opts.reduceOp
             )
         ws = self._ws()
-        mc_ptr = self._multicast_address(input)
-        if mc_ptr == 0 and input.numel() * input.element_size() > ws.nbytes:
+        candidates: list[Algo] = []
+        if input.numel() * input.element_size() <= ws.nbytes:
+            candidates.append(Algo.STAGED)
+        mc_ptr = self._symmetric(
+            Op.REDUCE_SCATTER, Algo.SYMMETRIC, nbytes, candidates, input
+        )
+        if mc_ptr:
+            candidates.append(Algo.SYMMETRIC)
+        algo = self._model.choose(Op.REDUCE_SCATTER, nbytes, candidates)
+        if algo is None:
             raise self._no_kernel(
                 "reduce_scatter_single", input, reduce_op=opts.reduceOp
             )
+        mc_ptr = mc_ptr if algo == Algo.SYMMETRIC else 0
         timeout_ns = self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
@@ -970,6 +993,20 @@ class PyCCLBackend(BackendBase):
             except RuntimeError:
                 return
             time.sleep(1e-3)
+
+    def _symmetric(
+        self,
+        op: Op,
+        algo: Algo,
+        nbytes: int,
+        candidates: list[Algo],
+        tensor: torch.Tensor,
+    ) -> int:
+        model = self._model
+        best = min((model.cost(op, a, nbytes) for a in candidates), default=math.inf)
+        if model.forced.get(op) != algo and model.cost(op, algo, nbytes) >= best:
+            return 0
+        return self._multicast_address(tensor)
 
     def _multicast_address(self, tensor: torch.Tensor) -> int:
         # All ranks must select the same kernel, so this check uses only
