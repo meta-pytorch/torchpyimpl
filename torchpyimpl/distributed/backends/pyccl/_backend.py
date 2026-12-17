@@ -62,6 +62,8 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_slot_bytes,
 )
 from torchpyimpl.distributed.backends.pyccl.kernels.p2p import (
+    COPY,
+    p2p_all_to_all,
     p2p_single,
     p2p_table,
     RECV,
@@ -696,7 +698,7 @@ class PyCCLBackend(BackendBase):
     def _flush_p2p(self, batch: _Batch) -> None:
         pending, batch.p2p = batch.p2p, []
         entries = [
-            (kind, peer, t.data_ptr(), t.numel() * t.element_size())
+            (kind, peer, t.data_ptr(), 0, t.numel() * t.element_size())
             for kind, peer, t in pending
             if t.numel()
         ]
@@ -707,12 +709,7 @@ class PyCCLBackend(BackendBase):
             ws, timeout_ns = self._ws(), self._trap_after_ns(_P2P.timeout)
 
             def kernel(s: int) -> None:
-                where = self._where(s, timeout_ns)
-                if len(entries) == 1:
-                    kind, peer, ptr, nbytes = entries[0]
-                    p2p_single(kind, peer, ptr, nbytes, ws, **where)
-                else:
-                    p2p_table(entries, ws, **where)
+                _run_entries(entries, ws, self._where(s, timeout_ns))
 
             with _on_stream(self._device.index, stream):
                 self._nvls_enqueue(kernel)(stream.cuda_stream)
@@ -1127,34 +1124,17 @@ class PyCCLBackend(BackendBase):
         tensors = (*input_tensors, *output_tensors)
         for t in tensors:
             check_tensor(t, self.device)
-        first = input_tensors[0]
-        ws = None
-        if all(t.dtype == first.dtype and t.numel() == first.numel() for t in tensors):
-            nbytes = first.numel() * first.element_size()
-            if not nbytes:
-                return self._nvls_empty(
-                    "alltoall", opts, *tensors, result=list(output_tensors)
-                )
-            ws = self._ll_workspace(Op.ALL_TO_ALL, nbytes)
-        if ws is None:
-            raise self._no_kernel("alltoall", *input_tensors)
-        timeout_ns = self._trap_after_ns(opts.timeout)
-
-        def kernel(stream: int) -> None:
-            flat_in = torch.cat([_bytes(t) for t in input_tensors])
-            flat_out = torch.empty_like(flat_in)
-            where = self._where(stream, timeout_ns)
-            ll_all_to_all(flat_in.data_ptr(), flat_out.data_ptr(), nbytes, ws, **where)
-            rows = list(flat_out.view(self.size(), -1))
-            torch._foreach_copy_([_bytes(o) for o in output_tensors], rows)
-
-        return self._nvls_launch(
+            if t.dtype != input_tensors[0].dtype:
+                raise ValueError("pyccl alltoall: all tensors must have one dtype")
+        entries = self._exchange(
+            [t.data_ptr() for t in input_tensors],
+            [t.data_ptr() for t in output_tensors],
+            [t.numel() * t.element_size() for t in input_tensors],
+            [t.numel() * t.element_size() for t in output_tensors],
             "alltoall",
-            opts,
-            kernel,
-            *input_tensors,
-            *output_tensors,
-            result=list(output_tensors),
+        )
+        return self._p2p_collective(
+            "alltoall", opts, entries, tensors, list(output_tensors)
         )
 
     @_batchable
@@ -1168,38 +1148,139 @@ class PyCCLBackend(BackendBase):
     ) -> Work:
         check_tensor(input, self.device)
         check_tensor(output, self.device)
-        ws = None
-        if not output_split_sizes and not input_split_sizes:
-            rows = input.size(0) if input.dim() else 1
-            out_rows = output.size(0) if output.dim() else 1
-            if input.dtype != output.dtype or input.numel() != output.numel():
-                raise ValueError(
-                    "pyccl all_to_all_single: the input and the output must have "
-                    f"the same type and size, got {input.dtype} {input.numel()} and "
-                    f"{output.dtype} {output.numel()}"
-                )
-            if rows % self.size() or out_rows % self.size():
-                raise RuntimeError(
-                    f"pyccl all_to_all_single: dim 0 ({rows} and {out_rows}) does "
-                    f"not divide equally across group size {self.size()}"
-                )
-            nbytes = input.numel() * input.element_size() // self.size()
-            if not nbytes:
-                return self._nvls_empty("all_to_all_single", opts, input, output)
-            ws = self._ll_workspace(Op.ALL_TO_ALL, nbytes)
-        if ws is None:
-            raise self._no_kernel("all_to_all_single", input)
+        if input.dtype != output.dtype:
+            raise ValueError(
+                "pyccl all_to_all_single: the input and the output must have the "
+                f"same type, got {input.dtype} and {output.dtype}"
+            )
+        if output_split_sizes or input_split_sizes:
+            return self._uneven_all_to_all(
+                output, input, output_split_sizes, input_split_sizes, opts
+            )
+        rows = input.size(0) if input.dim() else 1
+        out_rows = output.size(0) if output.dim() else 1
+        if input.numel() != output.numel():
+            raise ValueError(
+                "pyccl all_to_all_single: the input and the output must have the "
+                f"same size, got {input.numel()} and {output.numel()}"
+            )
+        if rows % self.size() or out_rows % self.size():
+            raise RuntimeError(
+                f"pyccl all_to_all_single: dim 0 ({rows} and {out_rows}) does "
+                f"not divide equally across group size {self.size()}"
+            )
+        nbytes = input.numel() * input.element_size() // self.size()
+        if not nbytes:
+            return self._nvls_empty("all_to_all_single", opts, input, output)
+        ws = self._ws()
+        candidates = [Algo.P2P]
+        if nbytes % VEC_BYTES == 0:
+            candidates = self._candidates(Op.ALL_TO_ALL, nbytes, ws)
+        algo = self._model.choose(Op.ALL_TO_ALL, nbytes, candidates)
         timeout_ns = self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
+            where = self._where(stream, timeout_ns)
+            if algo == Algo.P2P:
+                p2p_all_to_all(input.data_ptr(), output.data_ptr(), nbytes, ws, **where)
+                return
             src = _aligned(input)
             dst = _aligned(output, copy=False)
-            where = self._where(stream, timeout_ns)
             ll_all_to_all(src.data_ptr(), dst.data_ptr(), nbytes, ws, **where)
             if dst is not output:
                 output.copy_(dst)
 
         return self._nvls_launch("all_to_all_single", opts, kernel, input, output)
+
+    def _uneven_all_to_all(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: Sequence[int],
+        input_split_sizes: Sequence[int],
+        opts: AllToAllOptions,
+    ) -> Work:
+        row_in, ins = self._split_bytes(input, input_split_sizes, "input")
+        row_out, outs = self._split_bytes(output, output_split_sizes, "output")
+        if row_in != row_out and input.numel() and output.numel():
+            raise ValueError(
+                "pyccl all_to_all_single: the rows of the input and the output must "
+                f"have the same size, got {row_in} and {row_out} bytes"
+            )
+        in_offsets = [sum(ins[:p]) for p in range(self.size())]
+        out_offsets = [sum(outs[:p]) for p in range(self.size())]
+        entries = self._exchange(
+            [input.data_ptr() + off for off in in_offsets],
+            [output.data_ptr() + off for off in out_offsets],
+            ins,
+            outs,
+            "all_to_all_single",
+        )
+        return self._p2p_collective(
+            "all_to_all_single", opts, entries, (input, output), [output]
+        )
+
+    def _split_bytes(
+        self, tensor: torch.Tensor, sizes: Sequence[int], name: str
+    ) -> tuple[int, list[int]]:
+        rows = tensor.size(0) if tensor.dim() else 1
+        row = tensor.numel() * tensor.element_size() // rows if rows else 0
+        if not sizes:
+            if rows % self.size():
+                raise RuntimeError(
+                    f"pyccl all_to_all_single: {name} dim 0 ({rows}) does not "
+                    f"divide equally across group size {self.size()}"
+                )
+            return row, [rows // self.size() * row] * self.size()
+        if len(sizes) != self.size() or any(s < 0 for s in sizes) or sum(sizes) != rows:
+            raise RuntimeError(
+                f"pyccl all_to_all_single: {name} split sizes {list(sizes)} must be "
+                f"one non-negative entry per rank summing to {rows} rows"
+            )
+        return row, [s * row for s in sizes]
+
+    def _exchange(
+        self,
+        srcs: Sequence[int],
+        dsts: Sequence[int],
+        send_bytes: Sequence[int],
+        recv_bytes: Sequence[int],
+        op: str,
+    ) -> list[tuple[int, int, int, int, int]]:
+        me = self.rank()
+        if send_bytes[me] != recv_bytes[me]:
+            raise ValueError(
+                f"pyccl {op}: this rank sends {send_bytes[me]} bytes to itself but "
+                f"receives {recv_bytes[me]}"
+            )
+        entries = []
+        for peer in range(self.size()):
+            if peer == me:
+                if send_bytes[me]:
+                    entries.append((COPY, me, srcs[me], dsts[me], send_bytes[me]))
+                continue
+            if send_bytes[peer]:
+                entries.append((SEND, peer, srcs[peer], 0, send_bytes[peer]))
+            if recv_bytes[peer]:
+                entries.append((RECV, peer, dsts[peer], 0, recv_bytes[peer]))
+        return entries
+
+    def _p2p_collective(
+        self,
+        op: str,
+        opts: AllToAllOptions,
+        entries: list[tuple[int, int, int, int, int]],
+        tensors: Sequence[torch.Tensor],
+        result: list[torch.Tensor],
+    ) -> Work:
+        if not entries:
+            return self._nvls_empty(op, opts, *tensors, result=result)
+        ws, timeout_ns = self._ws(), self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            _run_entries(entries, ws, self._where(stream, timeout_ns))
+
+        return self._nvls_launch(op, opts, kernel, *tensors, result=result)
 
     @_batchable
     def barrier(self, opts: BarrierOptions) -> Work:
@@ -1357,7 +1438,14 @@ class PyCCLBackend(BackendBase):
         if op in _ROOTED or op in _CHUNKED:
             used = nbytes if op in _ROOTED else self.size() * nbytes
             ll = [Algo.LL] if used <= slot else []
-            return [*ll, *([Algo.STAGED] if op in _STAGED else [])]
+            more = (
+                [Algo.STAGED]
+                if op in _STAGED
+                else [Algo.P2P]
+                if op == Op.ALL_TO_ALL
+                else []
+            )
+            return [*ll, *more]
         if op == Op.ALLREDUCE:
             one_shot = [Algo.ONE_SHOT] if nbytes <= ws.nbytes else []
             ll = [Algo.LL] if nbytes <= slot else []
@@ -1422,6 +1510,18 @@ def _aligned(tensor: torch.Tensor, copy: bool = True) -> torch.Tensor:
     if tensor.data_ptr() % VEC_BYTES == 0:
         return tensor
     return tensor.clone() if copy else torch.empty_like(tensor)
+
+
+def _run_entries(
+    entries: list[tuple[int, int, int, int, int]],
+    ws: Workspace,
+    where: dict[str, int],
+) -> None:
+    kind, peer, ptr, _, nbytes = entries[0]
+    if len(entries) == 1 and kind != COPY:
+        p2p_single(kind, peer, ptr, nbytes, ws, **where)
+    else:
+        p2p_table(entries, ws, **where)
 
 
 def _bytes(tensor: torch.Tensor) -> torch.Tensor:
