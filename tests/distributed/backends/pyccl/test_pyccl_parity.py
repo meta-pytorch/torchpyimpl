@@ -62,6 +62,11 @@ MODEL_KEY = {
     "all_to_all_single": Op.ALL_TO_ALL,
     "all_to_all_single uneven": Op.ALL_TO_ALL,
     "all_to_all": Op.ALL_TO_ALL,
+    "all_gather": Op.ALL_GATHER,
+    "reduce_scatter": Op.REDUCE_SCATTER,
+    "coalesced all_reduce": Op.ALLREDUCE,
+    "coalesced all_gather_into_tensor": Op.ALL_GATHER,
+    "coalesced reduce_scatter_tensor": Op.REDUCE_SCATTER,
 }
 
 
@@ -401,9 +406,9 @@ def covered(ctx: Ctx, case: Case) -> bool:
     name = case.op_name.removeprefix("coalesced ")
     if name == "all_reduce":
         return n <= ctx.ll_slot or multimem
-    if name == "all_gather_into_tensor":
+    if name in ("all_gather_into_tensor", "all_gather"):
         return n <= ctx.ll_slot
-    if name == "reduce_scatter_tensor":
+    if name in ("reduce_scatter_tensor", "reduce_scatter"):
         total = ctx.ws * n
         fits = total <= ctx.staging or (case.symmetric and in_place)
         return total <= ctx.ll_slot or (multimem and fits)

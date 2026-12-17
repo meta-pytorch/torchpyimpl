@@ -93,8 +93,8 @@ all ranks raise.
 | | `one_shot` | A reduction that multimem can do, in whole 16-byte vectors. The tensor fits the staging buffer. |
 | | `two_shot` | The same, at any size. A larger tensor runs in parts of the size of the staging buffer. |
 | | `two_shot_symmetric` | A reduction that multimem can do, with a tensor in symmetric memory that has a rendezvous on the group, at any size. |
-| `all_gather_into_tensor` | `ll` | Any dtype. The shard has whole 16-byte vectors and fits an LL slot. |
-| `reduce_scatter_tensor` | `ll` | A reduction of `pynccl`. The shard has whole 16-byte vectors, and the full input fits an LL slot. |
+| `all_gather_into_tensor`, `all_gather` | `ll` | Any dtype. The shard has whole 16-byte vectors and fits an LL slot. For the list form, all outputs are on the device of the group and have the size of the input. |
+| `reduce_scatter_tensor`, `reduce_scatter` | `ll` | A reduction of `pynccl`. The shard has whole 16-byte vectors, and the full input fits an LL slot. For the list form, all inputs have the size of the output. |
 | | `staged` | A reduction that multimem can do. The input fits the staging buffer. |
 | | `symmetric` | A reduction that multimem can do, with an input in symmetric memory that has a rendezvous on the group, at any size. |
 | `broadcast` | `ll` | Any dtype. The tensor has whole 16-byte vectors and fits an LL slot. |
@@ -286,9 +286,8 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   the input is in symmetric memory with a rendezvous on the group.
 - Broadcast, reduce, gather, scatter and all-to-all on a tensor that does
   not fit an LL slot. These ops have only the LL kernel.
-- `all_to_all_single` with unequal splits, `send`, `recv`, and the list
-  forms of `all_gather` and `reduce_scatter`. These ops have no NVLS kernel
-  yet.
+- `all_to_all_single` with unequal splits, `send` and `recv`. These ops
+  have no NVLS kernel yet.
 
 Other limitations:
 
