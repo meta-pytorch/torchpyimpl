@@ -36,9 +36,15 @@ pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
 _DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 _TOL = {torch.float32: 1e-5, torch.bfloat16: 1e-2, torch.float16: 1e-3}
 _KERNELS = (
+    "barrier",
     "ll_all_gather",
     "ll_all_reduce",
+    "ll_all_to_all",
+    "ll_broadcast",
+    "ll_gather",
+    "ll_reduce",
     "ll_reduce_scatter",
+    "ll_scatter",
     "one_shot_all_reduce",
     "reduce_scatter",
     "two_shot_all_reduce",
