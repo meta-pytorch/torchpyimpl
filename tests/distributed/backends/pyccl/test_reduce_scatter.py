@@ -54,7 +54,8 @@ def _sums(rank: int, ws: int, dtype: torch.dtype, mode: str, algo: str) -> None:
         largest = _ll_bytes() // (ws * dtype.itemsize)
         sizes = [per_vec, 64 * per_vec, largest - largest % per_vec]
     else:
-        sizes = [per_vec, 1000 * per_vec, _staged_numel(dtype)]
+        staged = _staged_numel(dtype)
+        sizes = [per_vec, 1000 * per_vec, staged, 3 * staged + 5 * per_vec]
     inps = [torch.empty(ws * n, dtype=dtype, device="cuda") for n in sizes]
     outs = [torch.empty(n, dtype=dtype, device="cuda") for n in sizes]
 
@@ -115,10 +116,8 @@ def _symmetric_in_place(rank: int, ws: int, mode: str) -> None:
 
 @dist_worker(backend="pyccl")
 def _no_kernel(rank: int, ws: int) -> None:
-    too_large = _staged_numel(torch.float32) + 4
     cases = [
         (3, dist.ReduceOp.SUM),
-        (too_large, dist.ReduceOp.SUM),
         (_ll_bytes() // (4 * ws) + 4, dist.ReduceOp.MAX),
     ]
     for seed, (n, op) in enumerate(cases):

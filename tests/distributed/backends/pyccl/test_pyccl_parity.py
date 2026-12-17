@@ -41,7 +41,6 @@ REDUCE_DTYPES = (*FLOATS, *INTS, torch.bool, torch.complex64)
 MOVE_DTYPES = (torch.float32, torch.bfloat16, torch.uint8, torch.float64)
 OPS = ("sum", "avg", "min", "max", "product", "premul_sum", "premul_tensor")
 SUMS = frozenset({"sum", "avg", "premul_sum", "premul_tensor"})
-SCALED = frozenset({"avg", "premul_sum", "premul_tensor"})
 MULTIMEM: dict[torch.dtype, frozenset[str]] = {
     torch.float32: SUMS,
     torch.float64: SUMS,
@@ -89,7 +88,6 @@ class Ctx:
     rank: int
     ws: int
     ll_slot: int
-    staging: int
     sym_in: torch.Tensor
     sym_out: torch.Tensor
 
@@ -403,17 +401,13 @@ def covered(ctx: Ctx, case: Case) -> bool:
     if case.op_name in ("all_to_all_single", "all_to_all"):
         return ctx.ws * n <= ctx.ll_slot
     multimem = case.reduce_op in MULTIMEM.get(case.dtype, frozenset())
-    floating = case.dtype.is_floating_point or case.dtype.is_complex
-    in_place = multimem and not (floating and case.reduce_op in SCALED)
     name = case.op_name.removeprefix("coalesced ")
     if name == "all_reduce":
         return n <= ctx.ll_slot or multimem
     if name in ("all_gather_into_tensor", "all_gather"):
         return True
     if name in ("reduce_scatter_tensor", "reduce_scatter"):
-        total = ctx.ws * n
-        fits = total <= ctx.staging or (case.symmetric and in_place)
-        return total <= ctx.ll_slot or (multimem and fits)
+        return ctx.ws * n <= ctx.ll_slot or multimem
     return False
 
 
@@ -459,7 +453,7 @@ def _parity(rank: int, ws: int, family: str) -> None:
     sym_out = symm_mem.empty(largest, dtype=torch.uint8, device="cuda")
     symm_mem.rendezvous(sym_in, pg)
     symm_mem.rendezvous(sym_out, pg)
-    ctx = Ctx(rank, ws, ll_slot_bytes(workspace, ws), workspace.nbytes, sym_in, sym_out)
+    ctx = Ctx(rank, ws, ll_slot_bytes(workspace, ws), sym_in, sym_out)
     failures: list[str] = []
     seed = 0
     for spec in FAMILIES[family]:
