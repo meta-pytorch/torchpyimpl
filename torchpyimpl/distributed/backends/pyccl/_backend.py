@@ -33,6 +33,7 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
     two_shot_all_reduce_symmetric,
 )
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
+    ll_all_gather,
     ll_all_reduce,
     ll_slot_bytes,
 )
@@ -676,9 +677,33 @@ class PyCCLBackend(BackendBase):
         self, output: torch.Tensor, input: torch.Tensor, opts: AllgatherOptions
     ) -> Work:
         self._check_sharded(output, input, "all_gather_single")
-        if not input.numel():
+        nbytes = input.numel() * input.element_size()
+        if not nbytes:
             return self._nvls_empty("all_gather_single", opts, input, output)
-        raise self._no_kernel("all_gather_single", input)
+        ws = self._ws()
+        if nbytes % VEC_BYTES or nbytes > ll_slot_bytes(ws, self.size()):
+            raise self._no_kernel("all_gather_single", input)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            src = input if input.data_ptr() % VEC_BYTES == 0 else input.clone()
+            aligned = output.data_ptr() % VEC_BYTES == 0
+            dst = output if aligned else torch.empty_like(output)
+            ll_all_gather(
+                src.data_ptr(),
+                dst.data_ptr(),
+                nbytes,
+                ws,
+                rank=self.rank(),
+                world_size=self.size(),
+                device=self.device.index,
+                stream=stream,
+                timeout_ns=timeout_ns,
+            )
+            if not aligned:
+                output.copy_(dst)
+
+        return self._nvls_launch("all_gather_single", opts, kernel, input, output)
 
     @_batchable
     def allgather(
