@@ -15,6 +15,7 @@ import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
+from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
 from tests.distributed.backends.pyccl.test_allreduce import (
     _check,
     _expected,
@@ -62,7 +63,11 @@ def _find_rendezvous(rank: int, ws: int) -> None:
 
 
 def _check_routes(
-    rank: int, ws: int, dtype: torch.dtype, group: dist.ProcessGroup | None = None
+    rank: int,
+    ws: int,
+    dtype: torch.dtype,
+    group: dist.ProcessGroup | None = None,
+    mode: str = "sync",
 ) -> None:
     item = dtype.itemsize
     big = _symmetric(16 * _MIB // item + 4096, dtype, group)
@@ -70,22 +75,27 @@ def _check_routes(
     cases.append((big[4096 : 4096 + _MIB // item + 16 // item], _ZERO_COPY))
     cases.append((big[:1024], "ll_all_reduce"))
     cases.append((big[1 : 1 + 8 * _MIB // item], "two_shot_all_reduce"))
+    plain = symm_mem.empty(8 * _MIB // item, dtype=dtype, device="cuda")
+    cases.append((plain, "two_shot_all_reduce"))
     with _kernel_calls() as calls:
         for seed, (t, kernel) in enumerate(cases):
             t.copy_(_input(rank, t.numel(), dtype, seed))
-            dist.all_reduce(t, group=group)
+            graph = run(
+                mode, lambda a, t=t: [dist.all_reduce(t, group=group, async_op=a)]
+            )
             _check(t, ws, seed)
             assert calls[-1] == kernel
-        plain = symm_mem.empty(8 * _MIB // item, dtype=dtype, device="cuda")
-        plain.copy_(_input(rank, plain.numel(), dtype, 9))
-        dist.all_reduce(plain, group=group)
-        _check(plain, ws, 9)
-        assert calls[-1] == "two_shot_all_reduce"
+            if graph is None:
+                continue
+            seeds = [seed + 10 * r for r in range(1, REPLAYS + 1)]
+            sources = [[_input(rank, t.numel(), dtype, s).cuda()] for s in seeds]
+            for s, (got,) in zip(seeds, replay(graph, sources, [t], [t]), strict=True):
+                _check(got, ws, s)
 
 
 @dist_worker(backend="pyccl")
-def _routes(rank: int, ws: int, dtype: torch.dtype) -> None:
-    _check_routes(rank, ws, dtype)
+def _routes(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
+    _check_routes(rank, ws, dtype, mode=mode)
 
 
 @dist_worker(backend="pyccl")
@@ -141,10 +151,11 @@ def test_find_rendezvous() -> None:
     mp.spawn(_find_rendezvous, args=(ws, store_path()), nprocs=ws)
 
 
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
-def test_symmetric_inputs_run_in_place(dtype: torch.dtype) -> None:
+def test_symmetric_inputs_run_in_place(dtype: torch.dtype, mode: str) -> None:
     ws = world_size()
-    mp.spawn(_routes, args=(ws, store_path(), dtype), nprocs=ws)
+    mp.spawn(_routes, args=(ws, store_path(), dtype, mode), nprocs=ws)
 
 
 def test_back_to_back() -> None:
