@@ -29,6 +29,7 @@ from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLO
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
 from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
+    reduce_scatter,
     two_shot_all_reduce,
     two_shot_all_reduce_symmetric,
 )
@@ -723,9 +724,45 @@ class PyCCLBackend(BackendBase):
         self, output: torch.Tensor, input: torch.Tensor, opts: ReduceScatterOptions
     ) -> Work:
         self._check_sharded(input, output, "reduce_scatter_single")
-        if not output.numel():
+        nbytes = output.numel() * output.element_size()
+        if not nbytes:
             return self._nvls_empty("reduce_scatter_single", opts, input, output)
-        raise self._no_kernel("reduce_scatter_single", input, reduce_op=opts.reduceOp)
+        op = opts.reduceOp
+        op = op if isinstance(op, _RedOpType) else op.op
+        if op != dist.ReduceOp.SUM or output.dtype not in DTYPES or nbytes % VEC_BYTES:
+            raise self._no_kernel(
+                "reduce_scatter_single", input, reduce_op=opts.reduceOp
+            )
+        ws = self._ws()
+        mc_ptr = self._multicast_address(input)
+        if mc_ptr == 0 and input.numel() * input.element_size() > ws.nbytes:
+            raise self._no_kernel(
+                "reduce_scatter_single", input, reduce_op=opts.reduceOp
+            )
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            aligned_in = mc_ptr or input.data_ptr() % VEC_BYTES == 0
+            src = input if aligned_in else input.clone()
+            aligned = output.data_ptr() % VEC_BYTES == 0
+            dst = output if aligned else torch.empty_like(output)
+            reduce_scatter(
+                src.data_ptr(),
+                mc_ptr,
+                dst.data_ptr(),
+                nbytes,
+                output.dtype,
+                ws,
+                rank=self.rank(),
+                world_size=self.size(),
+                device=self.device.index,
+                stream=stream,
+                timeout_ns=timeout_ns,
+            )
+            if not aligned:
+                output.copy_(dst)
+
+        return self._nvls_launch("reduce_scatter_single", opts, kernel, input, output)
 
     @_batchable
     def reduce_scatter(

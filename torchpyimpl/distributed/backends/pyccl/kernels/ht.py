@@ -97,20 +97,24 @@ def _two_shot_kernel(
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
     staged: cutlass.Constexpr[bool],
+    scatter: cutlass.Constexpr[bool],
 ) -> None:
-    """Two-shot (HT) all-reduce: each rank reduces 1/world_size of the data.
+    """Two-shot (HT) all-reduce or reduce-scatter.
 
     Algorithm:
         1. If ``staged``, each block copies its vectors of all rank parts of
            ``inp`` to the staging buffer of this rank (``data``). Without
-           ``staged``, ``data`` is the tensor in symmetric memory and the
-           kernel works in place.
+           ``staged``, ``data`` is the input in symmetric memory and the
+           kernel reads it directly. An all-reduce then works in place.
         2. block_barrier: the buffers of all ranks have the data.
         3. Rank ``r`` owns part ``r``. For each vector of its part, a thread
-           reads the sum over all ranks with multimem.ld_reduce and writes it
-           to every rank with multimem.st.
-        4. block_barrier. Then, if ``staged``, each block copies its
-           vectors of all rank parts from ``data`` to ``out``.
+           reads the sum over all ranks with multimem.ld_reduce. For an
+           all-reduce, it writes the sum to every rank with multimem.st. For
+           a reduce-scatter (``scatter``), it writes the sum only to ``out``
+           of this rank, at the offset of the vector in part ``r``.
+        4. block_barrier. Then, if ``staged`` and not ``scatter``, each
+           block copies its vectors of all rank parts from ``data`` to
+           ``out``.
         After an abort, the kernel does not do the next steps.
 
     Tiling:
@@ -134,16 +138,19 @@ def _two_shot_kernel(
         kind: data type: 0 float32, 1 bfloat16, 2 float16.
         staged: true to copy through the staging buffer, false to work in
             place on a tensor in symmetric memory.
+        scatter: true for a reduce-scatter, false for an all-reduce.
 
     Topology:
         All GPUs of the group are in one NVLink domain with multicast
         (NVLS), for example H100 or GB200 with NVSwitch.
 
     Sizes:
-        Messages above the one-shot limit. The staged form takes any size:
-        the host splits a large tensor into chunks of the staging buffer. The
-        in-place form takes a tensor in symmetric memory of any size, in one
-        launch and without copies.
+        All-reduce: messages above the one-shot limit. The staged form takes
+        any size: the host splits a large tensor into chunks of the staging
+        buffer. The in-place form takes a tensor in symmetric memory of any
+        size, in one launch and without copies. Reduce-scatter: one launch,
+        staged when the input fits the staging buffer, or in place on an
+        input in symmetric memory.
     """
     deadline = deadline_after(timeout_ns)
     if cutlass.const_expr(staged):
@@ -156,12 +163,16 @@ def _two_shot_kernel(
         i = start + cute.arch.thread_idx()[0]
         while i < end:
             offset = Int64(i) * Int64(VEC_BYTES)
-            mc_st_v4(mc_data + offset, mc_ld_reduce_v4(mc_data + offset, kind))
+            sums = mc_ld_reduce_v4(mc_data + offset, kind)
+            if cutlass.const_expr(scatter):
+                st_v4(out + Int64(i - rank * per_rank) * Int64(VEC_BYTES), sums)
+            else:
+                mc_st_v4(mc_data + offset, sums)
             i = i + Int32(_THREADS)
         aborted = block_barrier(
             counters, mc_pad, pad, abort_flag, rank, deadline, world_size
         )
-        if cutlass.const_expr(staged) and aborted == Int32(0):
+        if cutlass.const_expr(staged and not scatter) and aborted == Int32(0):
             _copy_parts(out, data, per_rank, per_block, n_vec, world_size)
 
 
@@ -184,18 +195,21 @@ def _launch_two_shot(
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[int],
     staged: cutlass.Constexpr[bool],
+    scatter: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _two_shot_kernel(
         inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_rank, per_block, timeout_ns, world_size, kind, staged,
+        per_rank, per_block, timeout_ns, world_size, kind, staged, scatter,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _two_shot(world_size: int, kind: int, staged: bool, device: int) -> Launcher:
+def _two_shot(
+    world_size: int, kind: int, staged: bool, scatter: bool, device: int
+) -> Launcher:
     types = (Int64,) * 8 + (Int32, Int32, Int32, Int32, Int64, Int32)
-    return Launcher(_launch_two_shot, types, world_size, kind, staged)
+    return Launcher(_launch_two_shot, types, world_size, kind, staged, scatter)
 
 
 def _launch(
@@ -239,7 +253,7 @@ def two_shot_all_reduce(
     ``nbytes`` must be a multiple of 16. All ranks must call it with the same
     ``nbytes``.
     """
-    launch = _two_shot(world_size, DTYPES[dtype], True, device)
+    launch = _two_shot(world_size, DTYPES[dtype], True, False, device)
     chunk = ws.nbytes // VEC_BYTES * VEC_BYTES
     for offset in range(0, nbytes, chunk):
         n_vec = min(chunk, nbytes - offset) // VEC_BYTES
@@ -267,8 +281,38 @@ def two_shot_all_reduce_symmetric(
     ``ptr`` and ``mc_ptr`` are the local and multicast addresses of the tensor.
     All ranks must use views at the same offset of the allocation.
     """
-    launch = _two_shot(world_size, DTYPES[dtype], False, device)
+    launch = _two_shot(world_size, DTYPES[dtype], False, False, device)
     _launch(
         launch, ptr, ptr, ptr, mc_ptr, nbytes // VEC_BYTES, ws, rank, world_size,
         stream, timeout_ns,
+    )  # fmt: skip
+
+
+def reduce_scatter(
+    inp: int,
+    mc_inp: int,
+    out: int,
+    nbytes: int,
+    dtype: torch.dtype,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Launch the two-shot kernel for a reduce-scatter.
+
+    ``inp`` holds ``world_size`` parts of ``nbytes``, and ``out`` gets the sum of
+    part ``rank``. If ``mc_inp`` is 0, the kernel copies ``inp`` through the
+    staging buffer. Else ``mc_inp`` is the multicast address of ``inp`` in
+    symmetric memory, and the kernel reads it directly.
+    """
+    staged = mc_inp == 0
+    launch = _two_shot(world_size, DTYPES[dtype], staged, True, device)
+    data, mc_data = (ws.data, ws.mc_data) if staged else (inp, mc_inp)
+    _launch(
+        launch, inp, out, data, mc_data, world_size * nbytes // VEC_BYTES, ws, rank,
+        world_size, stream, timeout_ns,
     )  # fmt: skip
