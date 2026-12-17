@@ -160,10 +160,9 @@ def _no_kernel(rank: int, ws: int) -> None:
     )
     with no_kernel():
         dist.broadcast(_values(rank, 3, 1), src=0)
-    ins = [_values(r, per_rank, 2) for r in range(ws)]
-    out = torch.zeros(per_rank, device="cuda")
+    ins = [_values(r, 3, 2) for r in range(ws)]
     with no_kernel():
-        dist.scatter(out, ins if rank == 0 else None, src=0)
+        dist.scatter(torch.zeros(3, device="cuda"), ins if rank == 0 else None, src=0)
     with no_kernel():
         dist.reduce(_values(rank, large, 5), dst=0)
     out = torch.zeros(ws * per_rank, device="cuda")
