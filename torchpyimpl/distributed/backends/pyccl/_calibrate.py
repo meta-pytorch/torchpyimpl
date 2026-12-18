@@ -42,7 +42,7 @@ _K, _M = 1 << 10, 1 << 20
 
 SIZES: dict[Op, list[int]] = {
     Op.ALLREDUCE: [4 * _K, 64 * _K, 256 * _K, _M, 4 * _M, 16 * _M],
-    Op.ALL_GATHER: [_K, 16 * _K, 64 * _K, 256 * _K, _M],
+    Op.ALL_GATHER: [_K, 16 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
     Op.REDUCE_SCATTER: [_K, 4 * _K, 16 * _K, 32 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
     Op.BROADCAST: [_K, 16 * _K, 64 * _K, 256 * _K],
     Op.REDUCE: [_K, 16 * _K, 64 * _K, 256 * _K],
@@ -120,8 +120,10 @@ def _calibrate(
             if op in IN_PLACE and in_place:
                 algos.append(IN_PLACE[op])
             for algo in algos:
-                src = sym if algo == IN_PLACE.get(op) else plain
-                run = _op(op, group, src, out, nbytes, n)
+                src, dst = plain, out
+                if algo == IN_PLACE.get(op):
+                    src, dst = (plain, sym) if op == Op.ALL_GATHER else (sym, out)
+                run = _op(op, group, src, dst, nbytes, n)
                 with _forced(backend, op, algo):
                     times.append(_time(run, cpu))
                 keys.append((op, algo, nbytes))

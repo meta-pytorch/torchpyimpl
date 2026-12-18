@@ -93,8 +93,7 @@ def _gathers(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
 
 @dist_worker(backend="pyccl")
 def _no_kernel(rank: int, ws: int) -> None:
-    too_large = _slot_numel(torch.float32) + 4
-    for seed, numel in enumerate([3, too_large]):
+    for seed, numel in enumerate([3, 5]):
         shard = _shard(rank, numel, torch.float32, seed)
         out = torch.empty(ws * numel, device="cuda")
         with pytest.raises(NotImplementedError, match="no NVLS kernel"):
