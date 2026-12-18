@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import functools
 import random
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -15,9 +17,14 @@ import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
+from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
 from tests.distributed.backends.pyccl.test_allreduce import _kernel_calls
 
 from torchpyimpl.distributed.backends.pyccl import _backend as pyccl
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
@@ -45,23 +52,43 @@ def _slot_numel(dtype: torch.dtype) -> int:
 
 
 @dist_worker(backend="pyccl")
-def _gathers(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
+def _gathers(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
+    per_vec = 16 // dtype.itemsize
+    sizes = [per_vec, 1000 * per_vec, _slot_numel(dtype)]
+    shards = [torch.empty(n, dtype=dtype, device="cuda") for n in sizes]
+    outs = [torch.empty(ws * n, dtype=dtype, device="cuda") for n in sizes]
+    owns = [torch.zeros(ws * n, dtype=dtype, device="cuda") for n in sizes]
+    targets = shards + [own.chunk(ws)[rank] for own in owns]
+
+    def inputs(base: int) -> list[torch.Tensor]:
+        mine = [_shard(rank, n, dtype, s) for s, n in enumerate(sizes, base)]
+        return mine + mine
+
+    def ops(async_op: bool) -> list[dist.Work | None]:
+        works = []
+        for shard, out, own in zip(shards, outs, owns, strict=True):
+            works.append(dist.all_gather_into_tensor(out, shard, async_op=async_op))
+            mine = own.chunk(ws)[rank]
+            works.append(dist.all_gather_into_tensor(own, mine, async_op=async_op))
+        return works
+
+    def check(base: int, results: list[torch.Tensor]) -> None:
+        for seed, n in enumerate(sizes, base):
+            want = _gathered(ws, n, dtype, seed)
+            assert _same(results[seed - base], want)
+            assert _same(results[seed - base + len(sizes)], want)
+
+    for target, source in zip(targets, inputs(0), strict=True):
+        target.copy_(source)
     with _kernel_calls() as calls:
-        per_vec = 16 // dtype.itemsize
-        sizes = [per_vec, 1000 * per_vec, _slot_numel(dtype)]
-        for seed, numel in enumerate(sizes):
-            shard = _shard(rank, numel, dtype, seed)
-            out = torch.empty(ws * numel, dtype=dtype, device="cuda")
-            work = dist.all_gather_into_tensor(out, shard, async_op=async_op)
-            if work is not None:
-                work.wait()
-            want = _gathered(ws, numel, dtype, seed)
-            assert _same(out, want)
-            out = torch.zeros(ws * numel, dtype=dtype, device="cuda")
-            out.chunk(ws)[rank].copy_(shard)
-            dist.all_gather_into_tensor(out, out.chunk(ws)[rank])
-            assert _same(out, want)
+        graph = run(mode, ops)
+    check(0, outs + owns)
     assert calls == [_LL] * 2 * len(sizes)
+    if graph is not None:
+        bases = [len(sizes) * r for r in range(1, REPLAYS + 1)]
+        results = replay(graph, [inputs(b) for b in bases], targets, outs + owns)
+        for base, result in zip(bases, results, strict=True):
+            check(base, result)
 
 
 @dist_worker(backend="pyccl")
@@ -92,21 +119,23 @@ def _alignment_differs(rank: int, ws: int) -> None:
 
 
 @dist_worker(backend="pyccl")
-def _mixed_back_to_back(rank: int, ws: int) -> None:
+def _mixed_back_to_back(rank: int, ws: int, mode: str) -> None:
     rng = random.Random(0)
     gathers, reduces = [], []
+    steps: list[Callable[[], object]] = []
+    for i in range(400):
+        numel = rng.randint(1, _slot_numel(torch.float32) // (4 * ws)) * 4
+        if rng.random() < 0.5:
+            shard = _shard(rank, numel, torch.float32, i)
+            out = torch.empty(ws * numel, device="cuda")
+            steps.append(functools.partial(dist.all_gather_into_tensor, out, shard))
+            gathers.append((i, out))
+        else:
+            t = torch.full((numel,), float(rank + i), device="cuda")
+            steps.append(functools.partial(dist.all_reduce, t))
+            reduces.append((i, t))
     with _kernel_calls() as calls:
-        for i in range(400):
-            numel = rng.randint(1, _slot_numel(torch.float32) // (4 * ws)) * 4
-            if rng.random() < 0.5:
-                shard = _shard(rank, numel, torch.float32, i)
-                out = torch.empty(ws * numel, device="cuda")
-                dist.all_gather_into_tensor(out, shard)
-                gathers.append((i, out))
-            else:
-                t = torch.full((numel,), float(rank + i), device="cuda")
-                dist.all_reduce(t)
-                reduces.append((i, t))
+        run(mode, lambda _: [step() for step in steps])
     torch.cuda.synchronize()
     wrong = [
         i
@@ -120,7 +149,7 @@ def _mixed_back_to_back(rank: int, ws: int) -> None:
     assert set(calls) == {_LL, "ll_all_reduce"}
 
 
-@pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -133,9 +162,9 @@ def _mixed_back_to_back(rank: int, ws: int) -> None:
     ],
     ids=str,
 )
-def test_all_gather(dtype: torch.dtype, async_op: bool) -> None:
+def test_all_gather(dtype: torch.dtype, mode: str) -> None:
     ws = world_size()
-    mp.spawn(_gathers, args=(ws, store_path(), dtype, async_op), nprocs=ws)
+    mp.spawn(_gathers, args=(ws, store_path(), dtype, mode), nprocs=ws)
 
 
 def test_raises_without_a_kernel() -> None:
@@ -148,6 +177,7 @@ def test_alignment_differs_across_ranks() -> None:
     mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
 
 
-def test_mixed_with_all_reduce() -> None:
+@pytest.mark.parametrize("mode", ["sync", "graph"])
+def test_mixed_with_all_reduce(mode: str) -> None:
     ws = world_size()
-    mp.spawn(_mixed_back_to_back, args=(ws, store_path()), nprocs=ws)
+    mp.spawn(_mixed_back_to_back, args=(ws, store_path(), mode), nprocs=ws)

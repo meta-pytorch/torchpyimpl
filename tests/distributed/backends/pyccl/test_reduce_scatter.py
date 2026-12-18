@@ -15,6 +15,7 @@ import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
+from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
 from tests.distributed.backends.pyccl.test_allreduce import (
     _forced,
     _input,
@@ -45,22 +46,42 @@ def _staged_numel(dtype: torch.dtype) -> int:
 
 
 @dist_worker(backend="pyccl")
-def _sums(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
+def _sums(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
     per_vec = 16 // dtype.itemsize
     sizes = [per_vec, 1000 * per_vec, _staged_numel(dtype)]
-    with _forced("reduce_scatter", "staged"), _kernel_calls() as calls:
-        for seed, n in enumerate(sizes):
-            inp = _input(rank, ws * n, dtype, seed).cuda()
-            out = torch.empty(n, dtype=dtype, device="cuda")
-            work = dist.reduce_scatter_tensor(out, inp, async_op=async_op)
-            if work is not None:
-                work.wait()
+    inps = [torch.empty(ws * n, dtype=dtype, device="cuda") for n in sizes]
+    outs = [torch.empty(n, dtype=dtype, device="cuda") for n in sizes]
+
+    def inputs(base: int) -> list[torch.Tensor]:
+        return [
+            _input(rank, t.numel(), dtype, s).cuda() for s, t in enumerate(inps, base)
+        ]
+
+    def check(base: int, results: list[torch.Tensor]) -> None:
+        for seed, out in enumerate(results, base):
             _check(out, rank, ws, seed)
+
+    def ops(async_op: bool) -> list[dist.Work | None]:
+        return [
+            dist.reduce_scatter_tensor(out, inp, async_op=async_op)
+            for inp, out in zip(inps, outs, strict=True)
+        ]
+
+    for inp, source in zip(inps, inputs(0), strict=True):
+        inp.copy_(source)
+    with _forced("reduce_scatter", "staged"), _kernel_calls() as calls:
+        graph = run(mode, ops)
+    check(0, outs)
     assert calls == [_RS] * len(sizes)
+    if graph is not None:
+        bases = [len(sizes) * r for r in range(1, REPLAYS + 1)]
+        results = replay(graph, [inputs(b) for b in bases], inps, outs)
+        for base, result in zip(bases, results, strict=True):
+            check(base, result)
 
 
 @dist_worker(backend="pyccl")
-def _symmetric_in_place(rank: int, ws: int) -> None:
+def _symmetric_in_place(rank: int, ws: int, mode: str) -> None:
     n = 2 * _staged_numel(torch.float32)
     sym = symm_mem.empty(ws * n + 1024, device="cuda")
     symm_mem.rendezvous(sym, dist.group.WORLD)
@@ -68,8 +89,21 @@ def _symmetric_in_place(rank: int, ws: int) -> None:
         for seed, inp in enumerate([sym[: ws * n], sym[1024:]]):
             inp.copy_(_input(rank, ws * n, torch.float32, seed))
             out = torch.empty(n, device="cuda")
-            dist.reduce_scatter_tensor(out, inp)
+            graph = run(
+                mode,
+                lambda a, inp=inp, out=out: [
+                    dist.reduce_scatter_tensor(out, inp, async_op=a)
+                ],
+            )
             _check(out, rank, ws, seed)
+            if graph is None:
+                continue
+            seeds = [seed + 2 * r for r in range(1, REPLAYS + 1)]
+            sources = [[_input(rank, ws * n, torch.float32, s).cuda()] for s in seeds]
+            for s, (got,) in zip(
+                seeds, replay(graph, sources, [inp], [out]), strict=True
+            ):
+                _check(got, rank, ws, s)
     assert calls == [_RS, _RS]
 
 
@@ -151,18 +185,19 @@ def _back_to_back(rank: int, ws: int) -> None:
     assert not wrong, wrong
 
 
-@pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str
 )
-def test_reduce_scatter(dtype: torch.dtype, async_op: bool) -> None:
+def test_reduce_scatter(dtype: torch.dtype, mode: str) -> None:
     ws = world_size()
-    mp.spawn(_sums, args=(ws, store_path(), dtype, async_op), nprocs=ws)
+    mp.spawn(_sums, args=(ws, store_path(), dtype, mode), nprocs=ws)
 
 
-def test_symmetric_input_read_in_place() -> None:
+@pytest.mark.parametrize("mode", MODES)
+def test_symmetric_input_read_in_place(mode: str) -> None:
     ws = world_size()
-    mp.spawn(_symmetric_in_place, args=(ws, store_path()), nprocs=ws)
+    mp.spawn(_symmetric_in_place, args=(ws, store_path(), mode), nprocs=ws)
 
 
 def test_raises_without_a_kernel() -> None:

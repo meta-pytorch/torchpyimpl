@@ -18,6 +18,7 @@ import torch.multiprocessing as mp
 
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
+from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
 from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends.pyccl import _backend as pyccl
@@ -95,19 +96,31 @@ def _check(t: torch.Tensor, ws: int, seed: int) -> None:
 
 
 @dist_worker(backend="pyccl")
-def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, async_op: bool) -> None:
+def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
     elems_per_vec = 16 // dtype.itemsize
     sizes = [elems_per_vec, 1024, 16384 + elems_per_vec]
     sizes.append((1 << 20) // dtype.itemsize + elems_per_vec)
     sizes.append(_staging_bytes() // dtype.itemsize)
+    ts = [torch.empty(numel, dtype=dtype, device="cuda") for numel in sizes]
+
+    def inputs(base: int) -> list[torch.Tensor]:
+        return [
+            _input(rank, t.numel(), dtype, s).cuda() for s, t in enumerate(ts, base)
+        ]
+
+    for t, source in zip(ts, inputs(0), strict=True):
+        t.copy_(source)
     with _kernel_calls() as calls:
-        for seed, numel in enumerate(sizes):
-            t = _input(rank, numel, dtype, seed).cuda()
-            work = dist.all_reduce(t, async_op=async_op)
-            if work is not None:
-                work.wait()
-            _check(t, ws, seed)
+        graph = run(mode, lambda a: [dist.all_reduce(t, async_op=a) for t in ts])
+    for seed, t in enumerate(ts):
+        _check(t, ws, seed)
     assert len(calls) == len(sizes)
+    if graph is not None:
+        bases = [len(ts) * r for r in range(1, REPLAYS + 1)]
+        results = replay(graph, [inputs(b) for b in bases], ts, ts)
+        for base, outs in zip(bases, results, strict=True):
+            for seed, t in enumerate(outs, base):
+                _check(t, ws, seed)
 
 
 @dist_worker(backend="pyccl")
@@ -264,11 +277,11 @@ def _model_picks(rank: int, ws: int) -> None:
     assert calls == ["ll_all_reduce"]
 
 
-@pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("dtype", _DTYPES, ids=str)
-def test_matches_nccl(dtype: torch.dtype, async_op: bool) -> None:
+def test_matches_nccl(dtype: torch.dtype, mode: str) -> None:
     ws = world_size()
-    mp.spawn(_matches_nccl, args=(ws, store_path(), dtype, async_op), nprocs=ws)
+    mp.spawn(_matches_nccl, args=(ws, store_path(), dtype, mode), nprocs=ws)
 
 
 def test_raises_without_a_kernel() -> None:
