@@ -4,7 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-
 from __future__ import annotations
 
 import contextlib
@@ -22,6 +21,7 @@ from tests.distributed.backends.nccl._world import world_size
 from torch._C._distributed_c10d import ErrorType
 
 from torchpyimpl.distributed.backends.pyccl import _backend as pyccl
+from torchpyimpl.distributed.backends.pyccl._model import Algo, Op
 
 
 if TYPE_CHECKING:
@@ -60,6 +60,18 @@ def _kernel_calls(group: dist.ProcessGroup | None = None) -> Iterator[list[str]]
     yield calls
     for name, fn in real.items():
         setattr(pyccl, name, fn)
+
+
+@contextlib.contextmanager
+def _forced(
+    op: str, algo: str, group: dist.ProcessGroup | None = None
+) -> Iterator[None]:
+    forced = dist.get_backend_impl(group)._model.forced
+    prev = dict(forced)
+    forced[Op(op)] = Algo(algo)
+    yield
+    forced.clear()
+    forced.update(prev)
 
 
 def _staging_bytes() -> int:
@@ -232,21 +244,24 @@ def _hung_kernel(rank: int, ws: int) -> None:
 
 
 @dist_worker(backend="pyccl")
-def _kernel_by_size(rank: int, ws: int) -> None:
-    pyccl.ll_slot_bytes = lambda *_: 4096
-    sizes = [
-        1024,
-        1028,
-        pyccl.ONE_SHOT_MAX_BYTES // 4,
-        pyccl.ONE_SHOT_MAX_BYTES // 4 + 4,
-    ]
-    with _kernel_calls() as calls:
-        for seed, numel in enumerate(sizes):
+def _model_picks(rank: int, ws: int) -> None:
+    numel = 1 << 14
+    expected = {
+        "ll": ["ll_all_reduce"],
+        "one_shot": ["one_shot_all_reduce"],
+        "two_shot": ["two_shot_all_reduce"],
+    }
+    for seed, (algo, kernels) in enumerate(expected.items()):
+        with _forced("allreduce", algo), _kernel_calls() as calls:
             t = _input(rank, numel, torch.float32, seed).cuda()
             dist.all_reduce(t)
             _check(t, ws, seed)
-    one_shot, two_shot = "one_shot_all_reduce", "two_shot_all_reduce"
-    assert calls == ["ll_all_reduce", one_shot, one_shot, two_shot]
+        assert calls == kernels, algo
+    with _forced("allreduce", "two_shot_symmetric"), _kernel_calls() as calls:
+        t = _input(rank, numel, torch.float32, 9).cuda()
+        dist.all_reduce(t)
+        _check(t, ws, 9)
+    assert calls == ["ll_all_reduce"]
 
 
 @pytest.mark.parametrize("async_op", [False, True], ids=["sync", "async"])
@@ -266,9 +281,9 @@ def test_alignment_differs_across_ranks() -> None:
     mp.spawn(_alignment_differs, args=(ws, store_path()), nprocs=ws)
 
 
-def test_kernel_by_size() -> None:
+def test_model_picks_the_kernel() -> None:
     ws = world_size()
-    mp.spawn(_kernel_by_size, args=(ws, store_path()), nprocs=ws)
+    mp.spawn(_model_picks, args=(ws, store_path()), nprocs=ws)
 
 
 def test_back_to_back() -> None:

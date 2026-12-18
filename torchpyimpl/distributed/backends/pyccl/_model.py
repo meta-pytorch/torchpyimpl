@@ -1,0 +1,200 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+
+"""The cost model that selects the algorithm of each pyccl op.
+
+For each op and algorithm, a Curve gives the device time of one op as a
+function of the message size. The backend gives the model the algorithms
+that can run an op (the candidates), and the model selects the candidate
+with the lowest time. TORCHPYIMPL_PYCCL_ALGOS can force an algorithm for an
+op, for example "allreduce=two_shot". All ranks must select the same
+algorithm, so all ranks must use the same curves and forced algorithms.
+"""
+
+from __future__ import annotations
+
+import bisect
+import os
+from enum import StrEnum
+from typing import NamedTuple, TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
+
+class Op(StrEnum):
+    """A collective that the cost model selects an algorithm for.
+
+    The value is the name of the op in TORCHPYIMPL_PYCCL_ALGOS.
+    """
+
+    ALLREDUCE = "allreduce"
+    ALL_GATHER = "all_gather"
+    REDUCE_SCATTER = "reduce_scatter"
+
+
+class Algo(StrEnum):
+    """An algorithm for an op: a kernel and the path of the data.
+
+    The value is the name of the algorithm in TORCHPYIMPL_PYCCL_ALGOS.
+
+    LL: the LL kernel: one flag round, through the LL buffers.
+    ONE_SHOT: each rank reduces all of the data with multimem.ld_reduce.
+    TWO_SHOT: each rank reduces 1/world_size of the data, through the
+        staging buffer.
+    TWO_SHOT_SYMMETRIC: the two-shot kernel in place on a tensor in symmetric
+        memory.
+    STAGED: a kernel that copies the data through the staging buffer.
+    SYMMETRIC: a kernel that reads or writes a tensor in symmetric memory
+        directly, without the staging buffer.
+    """
+
+    LL = "ll"
+    ONE_SHOT = "one_shot"
+    TWO_SHOT = "two_shot"
+    TWO_SHOT_SYMMETRIC = "two_shot_symmetric"
+    STAGED = "staged"
+    SYMMETRIC = "symmetric"
+
+
+ALGORITHMS: dict[Op, tuple[Algo, ...]] = {
+    Op.ALLREDUCE: (Algo.LL, Algo.ONE_SHOT, Algo.TWO_SHOT, Algo.TWO_SHOT_SYMMETRIC),
+    Op.ALL_GATHER: (Algo.LL,),
+    Op.REDUCE_SCATTER: (Algo.STAGED, Algo.SYMMETRIC),
+}
+
+_K, _M = 1 << 10, 1 << 20
+
+
+class Point(NamedTuple):
+    """One measurement of a Curve.
+
+    ``nbytes`` is the message size in bytes, and ``us`` is the device time of
+    one op in microseconds.
+    """
+
+    nbytes: int
+    us: float
+
+
+class Curve:
+    """The device time of one algorithm of one op, as a function of the size.
+
+    The x axis is the message size in bytes. For allreduce, it is the size of
+    the tensor. For an op that moves one part for each rank, for example
+    all_gather or reduce_scatter, it is the size of one part. The y axis is
+    the device time of one op in microseconds, from replays of a CUDA graph.
+
+    Between two points, the curve interpolates linearly. Below the first
+    point, it gives the time of the first point. Above the last point, it
+    continues along the last segment, but it does not decrease.
+    """
+
+    def __init__(self, points: Iterable[tuple[int, float]]) -> None:
+        self.points = sorted(Point(int(x), float(y)) for x, y in points)
+        self._x = [p.nbytes for p in self.points]
+
+    def __call__(self, nbytes: int) -> float:
+        """Return the device time in microseconds for ``nbytes``."""
+        pts = self.points
+        if nbytes <= pts[0].nbytes or len(pts) == 1:
+            return pts[0].us
+        i = min(bisect.bisect_left(self._x, nbytes), len(pts) - 1)
+        (x0, y0), (x1, y1) = pts[i - 1], pts[i]
+        slope = (y1 - y0) / (x1 - x0) if x1 > x0 else 0.0
+        if nbytes > x1:
+            return y1 + max(slope, 0.0) * (nbytes - x1)
+        return y0 + slope * (nbytes - x0)
+
+
+# Curves measured on 8 H100 GPUs with NVSwitch, from CUDA graph replays.
+H100_X8: dict[Op, dict[Algo, Curve]] = {
+    Op.ALLREDUCE: {
+        Algo.LL: Curve([(4 * _K, 6.2), (16 * _K, 6.4), (64 * _K, 6.9), (128 * _K, 8.6),
+                        (256 * _K, 11.6)]),
+        Algo.ONE_SHOT: Curve([(4 * _K, 9.7), (16 * _K, 10.2), (64 * _K, 12.7),
+                              (128 * _K, 15.0), (256 * _K, 20.8), (512 * _K, 26.7),
+                              (_M, 39.4), (4 * _M, 112.6)]),
+        Algo.TWO_SHOT: Curve([(64 * _K, 14.3), (128 * _K, 15.1), (256 * _K, 15.7),
+                              (512 * _K, 17.2), (_M, 20.1), (2 * _M, 27.7), (4 * _M, 39.9)]),
+        Algo.TWO_SHOT_SYMMETRIC: Curve([(256 * _K, 11.1), (_M, 14.8), (4 * _M, 30.7),
+                                        (16 * _M, 79.1), (64 * _M, 265.8), (256 * _M, 998.7)]),
+    },
+    Op.ALL_GATHER: {
+        Algo.LL: Curve([(_K, 7.8), (16 * _K, 7.8), (64 * _K, 8.5), (256 * _K, 13.0)]),
+    },
+    Op.REDUCE_SCATTER: {
+        Algo.STAGED: Curve([(4 * _K, 11.6), (16 * _K, 12.5), (64 * _K, 14.5),
+                            (256 * _K, 23.1), (512 * _K, 31.1)]),
+        Algo.SYMMETRIC: Curve([(4 * _K, 9.6), (16 * _K, 10.2), (64 * _K, 12.1),
+                               (256 * _K, 20.6), (512 * _K, 28.7), (2 * _M, 64.4),
+                               (8 * _M, 200.8)]),
+    },
+}  # fmt: skip
+
+ENV = "TORCHPYIMPL_PYCCL_ALGOS"
+
+
+class PerfModel:
+    """Selects the algorithm of each op from the curves.
+
+    ``curves`` gives a Curve for each op and algorithm. ``forced`` gives an
+    algorithm for some ops. The model selects a forced algorithm when it is
+    a candidate, else the candidate with the lowest cost.
+    """
+
+    def __init__(
+        self,
+        curves: Mapping[Op, Mapping[Algo, Curve]] = H100_X8,
+        forced: Mapping[Op, Algo] | None = None,
+    ) -> None:
+        self.curves = {op: dict(algos) for op, algos in curves.items()}
+        self.forced = dict(forced or {})
+        for op, algo in self.forced.items():
+            if algo not in ALGORITHMS.get(op, ()):
+                raise ValueError(f"pyccl: unknown algorithm {op}={algo}")
+
+    @classmethod
+    def from_env(cls) -> PerfModel:
+        """Return the default model with the algorithms that ENV forces.
+
+        ENV is a list of op=algorithm items, for example
+        "allreduce=two_shot,reduce_scatter=staged".
+        """
+        forced = {}
+        for raw in os.environ.get(ENV, "").split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            op, sep, algo = item.partition("=")
+            if not sep:
+                raise ValueError(
+                    f"pyccl: {ENV} must be a list of op=algorithm items, got {item!r}"
+                )
+            op, algo = op.strip(), algo.strip()
+            if op not in set(Op) or algo not in set(Algo):
+                raise ValueError(f"pyccl: unknown algorithm {op}={algo} in {ENV}")
+            forced[Op(op)] = Algo(algo)
+        return cls(forced=forced)
+
+    def cost(self, op: Op, algo: Algo, nbytes: int) -> float:
+        """Return the device time in microseconds of ``algo`` for ``op``."""
+        return self.curves[op][algo](nbytes)
+
+    def choose(self, op: Op, nbytes: int, candidates: Iterable[Algo]) -> Algo | None:
+        """Select the algorithm for ``op`` on ``nbytes`` from ``candidates``.
+
+        Returns None if there is no candidate.
+        """
+        candidates = list(candidates)
+        forced = self.forced.get(op)
+        if forced is not None and forced in candidates:
+            return forced
+        if not candidates:
+            return None
+        return min(candidates, key=lambda algo: self.cost(op, algo, nbytes))
