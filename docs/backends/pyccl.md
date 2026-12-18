@@ -97,7 +97,7 @@ all ranks raise.
 | | `staged` | The same, at any size. |
 | | `symmetric` | `all_gather_into_tensor` with an output in symmetric memory that has a rendezvous on the group, at any size. |
 | `reduce_scatter_tensor`, `reduce_scatter` | `ll` | A reduction of `pynccl`. The shard has whole 16-byte vectors, and the full input fits an LL slot. For the list form, all inputs have the size of the output. |
-| | `staged` | A reduction that multimem can do. The input fits the staging buffer. |
+| | `staged` | A reduction that multimem can do, at any size. A larger input runs in parts. |
 | | `symmetric` | A reduction that multimem can do, with an input in symmetric memory that has a rendezvous on the group, at any size. |
 | `broadcast` | `ll` | Any dtype. The tensor has whole 16-byte vectors and fits an LL slot. |
 | | `staged` | The same, at any size. |
@@ -210,7 +210,9 @@ of a CUDA graph increases them.
   to peers only after its first barrier, and LL kernels use their own
   receive buffers.
 - *Reduce-scatter*: the first half of two-shot. Rank r keeps the sums of
-  slice r locally.
+  slice r locally. If the input does not fit the staging buffer, the op
+  runs as a series of kernels. Each kernel copies the same part of each
+  shard into the staging buffer, at a stride of one shard.
 - *Staged copies* (all-gather, gather, broadcast and scatter): barrier,
   then the writers send their data to all ranks with `multimem.st`, then
   barrier. All-gather and gather write the slice of each rank, broadcast
@@ -302,8 +304,6 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   two times the world size. In a one-shot reduce, only the root reads with
   `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
   16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
-- Reduce-scatter on an input that does not fit the staging buffer, unless
-  the input is in symmetric memory with a rendezvous on the group.
 - `all_to_all_single` with unequal splits. The splits are local to each
   rank, so the ranks can not agree on an algorithm without one more
   collective.
@@ -318,6 +318,11 @@ Other limitations:
   not change this. Thus, above the LL range, broadcast, gather and scatter
   are slower than in NCCL. All-gather that is not in symmetric memory is
   slower than in NCCL from shards of about 1 MiB.
+- Reduce-scatter that is not in symmetric memory is slower than in NCCL
+  from shards of about 1 MiB. Each kernel reduces only one part of each
+  shard, 512 KiB on 8 ranks. For a 4 MiB shard on 8 H100s, it takes
+  241.5 us. NCCL takes 118.1 us, and pyccl in symmetric memory takes
+  107.1 us.
 - Launch overhead: if you install `apache-tvm-ffi`, the backend calls the
   kernels through TVM-FFI, at about 3 us. If not, it uses the default path
   of CuTeDSL, at 15-50 us.
@@ -336,12 +341,14 @@ the time for each op in us, `nccl` / `pyccl`, on 8 H100s (NCCL
 | all_reduce, graphs | 20.7 / 6.5 | 28.5 / 20.1 | 59.1 / 38.4 | 122.8 / 154.1 | 330.4 / 672.4 |
 | all_gather_into_tensor, graphs | 15.6 / 7.3 | 22.4 / 10.0 | 37.6 / 27.2 | 69.0 / 107.7 | 206.3 / 432.3 |
 | all_gather_into_tensor, graphs, symmetric | 15.3 / 7.5 | 22.4 / 9.8 | 37.1 / 25.9 | 66.7 / 62.2 | 205.9 / 194.4 |
+| reduce_scatter_tensor, graphs | 15.2 / 7.4 | 19.0 / 16.9 | 34.4 / 33.0 | 71.5 / 137.0 | 201.7 / 540.1 |
 | reduce_scatter_tensor, graphs, symmetric | 15.4 / 7.4 | 18.8 / 14.9 | 32.9 / 28.9 | 72.2 / 64.8 | 202.4 / 202.9 |
 
 The sizes are the full buffer, as in nccl-tests. Above the staging buffer,
-all-reduce and all-gather of tensors that are not in symmetric memory run
-in parts, so they are slower than in NCCL. In place, all-reduce gets to
-about 450 GB/s of bus bandwidth at 64 MiB, and NCCL gets to about 355 GB/s.
+all-reduce, all-gather and reduce-scatter of tensors that are not in
+symmetric memory run in parts. Thus they are slower than in NCCL. In place,
+all-reduce gets to about 450 GB/s of bus bandwidth at 64 MiB, and NCCL gets
+to about 355 GB/s.
 
 In eager mode, all backends are host-bound below about 1 MiB. `nccl` uses
 about 30-45 us for each op, and `pyccl` uses about 80-100 us. Of this time,

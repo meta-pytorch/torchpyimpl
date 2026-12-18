@@ -45,19 +45,21 @@ def _copy(
     src: Int64,
     start: Int32,
     end: Int32,
+    shift: Int64,
     factor: Int64,
     kind: cutlass.Constexpr[Kind | None],
 ) -> None:
     """Copy the vectors ``[start, end)`` from ``src`` to ``dst``, with all threads.
 
-    The copy applies scale_in of ``kind`` with ``factor``. If ``kind`` is None,
-    the copy does not scale.
+    The source of vector ``i`` is at ``src + shift + 16 * i``. The copy
+    applies scale_in of ``kind`` with ``factor``. If ``kind`` is None, the
+    copy does not scale.
     """
     tidx, _, _ = cute.arch.thread_idx()
     i = start + tidx
     while i < end:
         offset = Int64(i) * Int64(VEC_BYTES)
-        st_v4(dst + offset, scale_in(ld_v4(src + offset), kind, factor))
+        st_v4(dst + offset, scale_in(ld_v4(src + shift + offset), kind, factor))
         i = i + Int32(_THREADS)
 
 
@@ -83,14 +85,20 @@ def _copy_parts(
     per_rank: Int32,
     per_block: Int32,
     n_vec: Int32,
+    in_stride: Int32,
     factor: Int64,
     world_size: cutlass.Constexpr[int],
     kind: cutlass.Constexpr[Kind | None],
 ) -> None:
-    """Copy the vectors of this block in each rank part from ``src`` to ``dst``."""
+    """Copy the vectors of this block in each rank part from ``src`` to ``dst``.
+
+    In ``src``, part ``s`` starts ``s * in_stride`` vectors after ``src``. In
+    ``dst``, the parts have no gaps.
+    """
     for s in cutlass.range_constexpr(world_size):
         start, end = _part(Int32(s), per_rank, per_block, n_vec)
-        _copy(dst, src, start, end, factor, kind)
+        shift = Int64(s) * Int64(in_stride - per_rank) * Int64(VEC_BYTES)
+        _copy(dst, src, start, end, shift, factor, kind)
 
 
 @cute.kernel
@@ -107,6 +115,7 @@ def _two_shot_kernel(
     n_vec: Int32,
     per_rank: Int32,
     per_block: Int32,
+    in_stride: Int32,
     timeout_ns: Int64,
     scale: Int64,
     scale_ptr: Int64,
@@ -154,6 +163,9 @@ def _two_shot_kernel(
         n_vec: number of 16-byte vectors.
         per_rank: number of vectors in the part of each rank.
         per_block: number of vectors of each block in each part.
+        in_stride: vectors from the start of one part of ``inp`` to the start
+            of the next part, for the staged copy. ``per_rank`` for a dense
+            input.
         timeout_ns: time in ns after which the kernel traps, or 0.
         scale, scale_ptr: the factor of PREMUL_SUM or of a float AVG. If
             ``scale_ptr`` is 0, ``scale`` holds the bits of the factor. Else
@@ -173,14 +185,17 @@ def _two_shot_kernel(
         All-reduce: messages above the one-shot limit. The staged form takes
         any size: the host splits a large tensor into chunks of the staging
         buffer. The in-place form takes a tensor in symmetric memory of any
-        size, in one launch and without copies. Reduce-scatter: one launch,
-        staged when the input fits the staging buffer, or in place on an
-        input in symmetric memory.
+        size, in one launch and without copies. Reduce-scatter: staged at any
+        size, in chunks. Each launch takes the same slice of each rank part,
+        so ``in_stride`` is the size of a full part. Or in place on an input
+        in symmetric memory, in one launch.
     """
     deadline = deadline_after(timeout_ns)
     factor = load_factor(scale, scale_ptr, kind)
     if cutlass.const_expr(staged):
-        _copy_parts(data, inp, per_rank, per_block, n_vec, factor, world_size, kind)
+        _copy_parts(
+            data, inp, per_rank, per_block, n_vec, in_stride, factor, world_size, kind
+        )
     aborted = block_barrier(
         counters, mc_pad, pad, abort_flag, rank, deadline, world_size
     )
@@ -200,7 +215,10 @@ def _two_shot_kernel(
             counters, mc_pad, pad, abort_flag, rank, deadline, world_size
         )
         if cutlass.const_expr(staged and not scatter) and aborted == Int32(0):
-            _copy_parts(out, data, per_rank, per_block, n_vec, factor, world_size, None)
+            _copy_parts(
+                out, data, per_rank, per_block, n_vec, per_rank, factor, world_size,
+                None,
+            )  # fmt: skip
 
 
 @cute.jit
@@ -217,6 +235,7 @@ def _launch_two_shot(
     n_vec: Int32,
     per_rank: Int32,
     per_block: Int32,
+    in_stride: Int32,
     timeout_ns: Int64,
     scale: Int64,
     scale_ptr: Int64,
@@ -229,8 +248,8 @@ def _launch_two_shot(
 ) -> None:
     _two_shot_kernel(
         inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_rank, per_block, timeout_ns, scale, scale_ptr, world_size, kind, staged,
-        scatter,
+        per_rank, per_block, in_stride, timeout_ns, scale, scale_ptr, world_size,
+        kind, staged, scatter,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
@@ -238,7 +257,7 @@ def _launch_two_shot(
 def _two_shot(
     world_size: int, kind: Kind, staged: bool, scatter: bool, device: int
 ) -> Launcher:
-    types = (Int64,) * 8 + (Int32,) * 4 + (Int64,) * 3 + (Int32,)
+    types = (Int64,) * 8 + (Int32,) * 5 + (Int64,) * 3 + (Int32,)
     return Launcher(_launch_two_shot, types, world_size, kind, staged, scatter)
 
 
@@ -255,15 +274,19 @@ def _launch(
     world_size: int,
     stream: int,
     timeout_ns: int,
+    in_stride: int = 0,
 ) -> None:
-    """Compute the tiling, then launch one two-shot kernel on ``n_vec`` vectors."""
+    """Compute the tiling, then launch one two-shot kernel on ``n_vec`` vectors.
+
+    An ``in_stride`` of 0 means a dense input.
+    """
     per_rank = -(-n_vec // world_size)
     blocks = min(MAX_BLOCKS, -(-per_rank // _THREADS))
     per_block = -(-per_rank // blocks)
     launch(
         stream, inp, out, data, mc_data, ws.counters.data_ptr(), ws.mc_pad, ws.pad,
-        ws.abort_flag.data_ptr(), rank, n_vec, per_rank, per_block, timeout_ns,
-        *scale, blocks,
+        ws.abort_flag.data_ptr(), rank, n_vec, per_rank, per_block,
+        in_stride or per_rank, timeout_ns, *scale, blocks,
     )  # fmt: skip
 
 
@@ -340,14 +363,23 @@ def reduce_scatter(
 
     ``inp`` holds ``world_size`` parts of ``nbytes``, and ``out`` gets the sum of
     part ``rank``. If ``mc_inp`` is 0, the kernel copies ``inp`` through the
-    staging buffer. Else ``mc_inp`` is the multicast address of ``inp`` in
-    symmetric memory, and the kernel reads it directly.
+    staging buffer, in chunks. Else ``mc_inp`` is the multicast address of
+    ``inp`` in symmetric memory, and one launch reads it directly.
     """
     staged = mc_inp == 0
     launch = _two_shot(world_size, red.kind, staged, True, device)
     scale, scale_ptr, _keep = red.scale_args(device)
-    data, mc_data = (ws.data, ws.mc_data) if staged else (inp, mc_inp)
-    _launch(
-        launch, inp, out, data, mc_data, world_size * nbytes // VEC_BYTES,
-        (scale, scale_ptr), ws, rank, world_size, stream, timeout_ns,
-    )  # fmt: skip
+    if not staged:
+        _launch(
+            launch, inp, out, inp, mc_inp, world_size * nbytes // VEC_BYTES,
+            (scale, scale_ptr), ws, rank, world_size, stream, timeout_ns,
+        )  # fmt: skip
+        return
+    chunk = ws.nbytes // world_size // VEC_BYTES * VEC_BYTES
+    for offset in range(0, nbytes, chunk):
+        n_vec = world_size * min(chunk, nbytes - offset) // VEC_BYTES
+        _launch(
+            launch, inp + offset, out + offset, ws.data, ws.mc_data, n_vec,
+            (scale, scale_ptr), ws, rank, world_size, stream, timeout_ns,
+            nbytes // VEC_BYTES,
+        )  # fmt: skip

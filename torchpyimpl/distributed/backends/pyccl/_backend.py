@@ -1266,10 +1266,8 @@ class PyCCLBackend(BackendBase):
             return [*ll, *([*one_shot, Algo.TWO_SHOT] if multimem else [])]
         if op == Op.ALL_GATHER:
             return [*([Algo.LL] if nbytes <= slot else []), Algo.STAGED]
-        total = self.size() * nbytes
-        ll = [Algo.LL] if total <= slot else []
-        staged = [Algo.STAGED] if multimem and total <= ws.nbytes else []
-        return [*ll, *staged]
+        ll = [Algo.LL] if self.size() * nbytes <= slot else []
+        return [*ll, *([Algo.STAGED] if multimem else [])]
 
     def _symmetric(
         self, op: Op, nbytes: int, candidates: list[Algo], tensor: torch.Tensor
