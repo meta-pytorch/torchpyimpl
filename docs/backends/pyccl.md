@@ -100,6 +100,8 @@ all ranks raise.
 | | `staged` | A reduction that multimem can do. The input fits the staging buffer. |
 | | `symmetric` | A reduction that multimem can do, with an input in symmetric memory that has a rendezvous on the group, at any size. |
 | `broadcast` | `ll` | Any dtype. The tensor has whole 16-byte vectors and fits an LL slot. |
+| | `staged` | The same, at any size. |
+| | `symmetric` | The same, with a tensor in symmetric memory that has a rendezvous on the group. |
 | `reduce` | `ll` | A reduction of `pynccl`. The tensor has whole 16-byte vectors and fits an LL slot. |
 | `gather` | `ll` | Any dtype. The input has whole 16-byte vectors and fits an LL slot. |
 | `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
@@ -207,13 +209,15 @@ of a CUDA graph increases them.
   receive buffers.
 - *Reduce-scatter*: the first half of two-shot. Rank r keeps the sums of
   slice r locally.
-- *Staged all-gather*: barrier, then each rank sends its slice to all
-  ranks with `multimem.st`, then barrier. Then each rank copies from the
-  staging buffer to the output. The first barrier makes sure that all
-  peers have completed their previous kernel, so the staging buffer is
-  free. A larger tensor runs as a series of kernels, one for each part
-  that fits the staging buffer. With an output in symmetric memory, the
-  kernel writes to its multicast address, and there is no copy.
+- *Staged copies* (all-gather and broadcast): barrier, then the writers
+  send their data to all ranks with `multimem.st`, then barrier.
+  All-gather writes the slice of each rank, broadcast writes from the
+  root. Then each rank copies from the staging buffer to the output. The
+  first barrier makes sure that all peers have completed their previous
+  kernel, so the staging buffer is free. A larger tensor runs as a series
+  of kernels, one for each part that fits the staging buffer. With an
+  output (or, for broadcast, a tensor) in symmetric memory, the kernel
+  writes to its multicast address, and there is no copy.
 - *Barrier*: one block does one barrier. The host then waits for the
   stream.
 
@@ -273,7 +277,7 @@ a capture.
 | `kernels/_reduce.py` | The reductions: `Reduction`, `multimem.ld_reduce` for each kind, local reductions, factors |
 | `kernels/_sync.py` | Barriers and flag waits |
 | `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
-| `kernels/staged.py` | Staged and symmetric all-gather |
+| `kernels/staged.py` | Staged and symmetric all-gather and broadcast |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
@@ -292,18 +296,19 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   LL slot. Reductions of float8 dtypes have no kernel.
 - Reduce-scatter on an input that does not fit the staging buffer, unless
   the input is in symmetric memory with a rendezvous on the group.
-- Broadcast, reduce, gather, scatter and all-to-all on a tensor that does
-  not fit an LL slot. These ops have only the LL kernel. An LL slot is the
-  LL receive buffers divided by two times the world size.
+- Reduce, gather, scatter and all-to-all on a tensor that does not fit an
+  LL slot. These ops have only the LL kernel. An LL slot is the LL receive
+  buffers divided by two times the world size.
 - `all_to_all_single` with unequal splits, `send` and `recv`. These ops
   have no NVLS kernel yet.
 
 Other limitations:
 
 - On 8 H100s, the multicast stores of one GPU reach about 90 GB/s in the
-  staged kernel. More blocks, more loads in flight and weak stores did
-  not change this. Thus, all-gather that is not in symmetric memory is
-  slower than in NCCL from shards of about 1 MiB.
+  staged kernels. More blocks, more loads in flight and weak stores did
+  not change this. Thus, above the LL range, broadcast is slower than in
+  NCCL. All-gather that is not in symmetric memory is slower than in NCCL
+  from shards of about 1 MiB.
 - Launch overhead: if you install `apache-tvm-ffi`, the backend calls the
   kernels through TVM-FFI, at about 3 us. If not, it uses the default path
   of CuTeDSL, at 15-50 us.

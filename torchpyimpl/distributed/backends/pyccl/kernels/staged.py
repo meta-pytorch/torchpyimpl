@@ -6,10 +6,11 @@
 
 """Staged and symmetric copy kernels for pyccl.
 
-These kernels run all-gather. They take data of any size. A staged kernel
-copies each part into the staging buffer of every rank with multicast stores,
-and then from the local staging buffer to the output. A symmetric kernel writes
-directly to a tensor in symmetric memory, through its multicast address.
+These kernels run all-gather and broadcast. They take data of any size. A
+staged kernel copies each part into the staging buffer of every rank with
+multicast stores, and then from the local staging buffer to the output. A
+symmetric kernel writes directly to a tensor in symmetric memory, through its
+multicast address.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ from torchpyimpl.distributed.backends.pyccl.kernels._sync import (
 
 _THREADS = 512
 _UNROLL = 4
+
+ALL_GATHER, BROADCAST = range(2)
 
 
 @cute.jit
@@ -84,26 +87,29 @@ def _staged_kernel(
     pad: Int64,
     abort_flag: Int64,
     rank: Int32,
+    root: Int32,
     n_vec: Int32,
     per_block: Int32,
     stride: Int64,
     out_stride: Int64,
     timeout_ns: Int64,
     world_size: cutlass.Constexpr[int],
+    mode: cutlass.Constexpr[int],
     staged: cutlass.Constexpr[bool],
 ) -> None:
-    """Staged or symmetric all-gather.
+    """Staged or symmetric all-gather or broadcast.
 
     Algorithm:
         1. block_barrier: no rank writes the buffer before all peers read the
            data of the last op.
         2. Each block writes its vectors to the buffer of every rank with
-           multicast stores (multimem.st). Each rank writes its input to part
-           ``rank``.
+           multicast stores (multimem.st). ALL_GATHER: each rank writes its
+           input to part ``rank``. BROADCAST: only the root writes its input.
         3. block_barrier: the buffers of all ranks have the data.
         4. If ``staged``, each block copies its vectors from the local staging
-           buffer (``data``) to ``out``, for all parts. Without ``staged``, the
-           buffer is the output in symmetric memory, and there is no copy.
+           buffer (``data``) to ``out``: ALL_GATHER copies all parts and
+           BROADCAST copies the buffer on the other ranks. Without ``staged``,
+           the buffer is the output in symmetric memory, and there is no copy.
         After an abort, the kernel does not do the next steps.
 
     Tiling:
@@ -124,12 +130,14 @@ def _staged_kernel(
         pad: address of the pad of this rank.
         abort_flag: address of the abort flag, in pinned host memory.
         rank: rank of this process in the group.
+        root: the root rank for BROADCAST, else -1.
         n_vec: number of 16-byte vectors of each part.
         per_block: number of vectors of each block in each part.
         stride: bytes between two parts in the buffer.
         out_stride: bytes between two parts in ``out``.
         timeout_ns: time in ns after which the kernel traps, or 0.
         world_size: number of ranks in the group.
+        mode: ALL_GATHER or BROADCAST.
         staged: true to copy through the staging buffer, false for an output
             in symmetric memory.
 
@@ -152,15 +160,25 @@ def _staged_kernel(
         counters, mc_pad, pad, abort_flag, rank, deadline, world_size
     )
     if aborted == Int32(0):
-        _copy(mc_data + Int64(rank) * stride, inp, start, end, True)
+        if cutlass.const_expr(mode == ALL_GATHER):
+            _copy(mc_data + Int64(rank) * stride, inp, start, end, True)
+        if cutlass.const_expr(mode == BROADCAST):
+            if rank == root:
+                _copy(mc_data, inp, start, end, True)
         aborted = block_barrier(
             counters, mc_pad, pad, abort_flag, rank, deadline, world_size
         )
         if cutlass.const_expr(staged):
-            if aborted == Int32(0):
-                for p in cutlass.range_constexpr(world_size):
-                    dst = out + Int64(p) * out_stride
-                    _copy(dst, data + Int64(p) * stride, start, end, False)
+            keep = aborted == Int32(0)
+            if cutlass.const_expr(mode == BROADCAST):
+                keep = keep & (rank != root)
+            if keep:
+                if cutlass.const_expr(mode == ALL_GATHER):
+                    for p in cutlass.range_constexpr(world_size):
+                        dst = out + Int64(p) * out_stride
+                        _copy(dst, data + Int64(p) * stride, start, end, False)
+                if cutlass.const_expr(mode == BROADCAST):
+                    _copy(out, data, start, end, False)
 
 
 @cute.jit
@@ -174,6 +192,7 @@ def _launch_staged(
     pad: Int64,
     abort_flag: Int64,
     rank: Int32,
+    root: Int32,
     n_vec: Int32,
     per_block: Int32,
     stride: Int64,
@@ -181,22 +200,24 @@ def _launch_staged(
     timeout_ns: Int64,
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
+    mode: cutlass.Constexpr[int],
     staged: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _staged_kernel(
-        inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_block, stride, out_stride, timeout_ns, world_size, staged,
+        inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, root,
+        n_vec, per_block, stride, out_stride, timeout_ns, world_size, mode, staged,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _staged(world_size: int, staged: bool, device: int) -> Launcher:
-    types = (Int64,) * 8 + (Int32,) * 3 + (Int64,) * 3 + (Int32,)
-    return Launcher(_launch_staged, types, world_size, staged)
+def _staged(world_size: int, mode: int, staged: bool, device: int) -> Launcher:
+    types = (Int64,) * 8 + (Int32,) * 4 + (Int64,) * 3 + (Int32,)
+    return Launcher(_launch_staged, types, world_size, mode, staged)
 
 
 def _run(
+    mode: int,
     staged: bool,
     inp: int,
     out: int,
@@ -206,19 +227,20 @@ def _run(
     stride: int,
     out_stride: int,
     ws: Workspace,
+    root: int,
     rank: int,
     world_size: int,
     device: int,
     stream: int,
     timeout_ns: int,
 ) -> None:
-    """Launch the staged or symmetric kernel on ``nbytes`` in each part."""
+    """Launch the kernel in ``mode`` on ``nbytes`` in each part."""
     n_vec = nbytes // VEC_BYTES
     blocks = min(MAX_BLOCKS, -(-n_vec // _THREADS))
     per_block = -(-n_vec // blocks)
-    _staged(world_size, staged, device)(
+    _staged(world_size, mode, staged, device)(
         stream, inp, out, data, mc_data, ws.counters.data_ptr(), ws.mc_pad, ws.pad,
-        ws.abort_flag.data_ptr(), rank, n_vec, per_block, stride, out_stride,
+        ws.abort_flag.data_ptr(), rank, root, n_vec, per_block, stride, out_stride,
         timeout_ns, blocks,
     )  # fmt: skip
 
@@ -248,8 +270,8 @@ def staged_all_gather(
     for off in range(0, nbytes, chunk):
         n = min(chunk, nbytes - off)
         _run(
-            True, inp + off, out + off, ws.data, ws.mc_data, n, n, nbytes, ws, rank,
-            world_size, device, stream, timeout_ns,
+            ALL_GATHER, True, inp + off, out + off, ws.data, ws.mc_data, n, n, nbytes,
+            ws, -1, rank, world_size, device, stream, timeout_ns,
         )  # fmt: skip
 
 
@@ -271,6 +293,52 @@ def symmetric_all_gather(
     part directly, in one launch of any size.
     """
     _run(
-        False, inp, 0, 0, mc_out, nbytes, nbytes, 0, ws, rank, world_size, device,
-        stream, timeout_ns,
+        ALL_GATHER, False, inp, 0, 0, mc_out, nbytes, nbytes, 0, ws, -1, rank,
+        world_size, device, stream, timeout_ns,
+    )  # fmt: skip
+
+
+def staged_broadcast(
+    ptr: int,
+    nbytes: int,
+    ws: Workspace,
+    *,
+    root: int,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Broadcast ``nbytes`` at ``ptr`` from ``root``, through the staging buffer."""
+    chunk = ws.nbytes // VEC_BYTES * VEC_BYTES
+    for off in range(0, nbytes, chunk):
+        n = min(chunk, nbytes - off)
+        _run(
+            BROADCAST, True, ptr + off, ptr + off, ws.data, ws.mc_data, n, 0, 0, ws,
+            root, rank, world_size, device, stream, timeout_ns,
+        )  # fmt: skip
+
+
+def symmetric_broadcast(
+    ptr: int,
+    mc_ptr: int,
+    nbytes: int,
+    ws: Workspace,
+    *,
+    root: int,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Broadcast ``nbytes`` at ``ptr`` from ``root``, in place in symmetric memory.
+
+    ``mc_ptr`` is the multicast address of the tensor. The root writes it
+    directly to all ranks, in one launch of any size.
+    """
+    _run(
+        BROADCAST, False, ptr, ptr, ptr, mc_ptr, nbytes, 0, 0, ws, root, rank,
+        world_size, device, stream, timeout_ns,
     )  # fmt: skip
