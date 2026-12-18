@@ -1,0 +1,267 @@
+# `pyccl`: collectives on NVLink SHARP memory
+
+`torchpyimpl.distributed.backends.pyccl` is a process group backend for GPUs
+that share multicast memory (NVLink SHARP), for example H100 or B200
+NVSwitch systems. Its collectives are CuTeDSL kernels on memory from
+`torchpyimpl.distributed.symmetric_memory`: all-reduce, all-gather and
+reduce-scatter. An op that has no NVLS kernel for its arguments raises
+`NotImplementedError` (see [Limitations](#limitations)).
+
+## Usage
+
+```python
+import torch
+import torch.distributed as dist
+
+dist.init_process_group("pyccl", device_id=torch.device("cuda", local_rank))
+dist.all_reduce(torch.ones(4, device="cuda"))
+```
+
+`PyCCLOptions` is the `pg_options` type. The workspace of each group is in
+the CUDA backend of symmetric memory (CUDA VMM and IPC). The workspace has
+its own pool, so it does not change the backend that `symm_mem.set_backend`
+sets. A pyccl group has no NCCL communicator, so a rendezvous of NCCL
+symmetric memory on it raises `RuntimeError`.
+
+Put a tensor in the CUDA backend of symmetric memory and rendezvous it on
+the group. Then the backend can reduce it in place at any size, without a
+staging copy. The cost model selects this algorithm when it is the
+fastest:
+
+```python
+from torchpyimpl.distributed import symmetric_memory as symm_mem
+
+grads = symm_mem.empty(n, device="cuda")
+symm_mem.rendezvous(grads, dist.group.WORLD)
+dist.all_reduce(grads)
+```
+
+`rendezvous` is a collective. Call it one time for each allocation and
+group. A rendezvous is a promise, as with the `NCCL_WIN_COLL_SYMMETRIC`
+windows of NCCL. The promise is that each collective on the group gives
+views of the allocation at the same offset on every rank. The backend
+does not check this promise. Thus all ranks select the same algorithm
+without communication. A view at an offset that is not a multiple of 16
+bytes uses a staged algorithm on all ranks.
+
+A cost model selects the algorithm for each op. Its default curves come from
+8 H100s. To measure the curves on the current machine, call
+`torchpyimpl.distributed.backends.pyccl.calibrate(group)` on all ranks of
+the group. This takes about 2 s on 4 H100s. To measure only some ops, give
+them in `ops`, for example `calibrate(group, ops=["allreduce"])`.
+
+`calibrate` returns a `PerfModel`. Call its `save(path)` on one rank. This
+writes the measured curves to a JSON file, under the GPU name and the world
+size. The file keeps the curves of other GPUs, world sizes and ops. For more
+world sizes, calibrate groups of those sizes and save each result to the
+same file.
+
+A later job loads the file with `PyCCLOptions(cost_model=path)` or
+`TORCHPYIMPL_PYCCL_COST_MODEL=path`. Each new group loads the curves for its
+GPU and its size. If the file has no curves for them, the group logs a
+warning and uses the default curves.
+
+```python
+from torchpyimpl.distributed.backends import pyccl
+
+for n in (2, 4, 8):
+    sub = dist.new_group(list(range(n)), backend="pyccl")
+    if dist.get_rank() < n:
+        model = pyccl.calibrate(sub)
+        if dist.get_rank() == 0:
+            model.save("h100.json")
+
+opts = pyccl.PyCCLOptions(cost_model="h100.json")
+dist.init_process_group("pyccl", pg_options=opts, device_id=device)
+```
+
+To force an algorithm, set `TORCHPYIMPL_PYCCL_ALGOS` to the same value on
+every rank, for example `allreduce=two_shot,reduce_scatter=staged`. The keys
+are `allreduce`, `all_gather` and `reduce_scatter`. The backend uses a
+forced algorithm only when the op can use it. All ranks of a group must
+select the same algorithms. When a group starts, its ranks compare their
+curves and forced algorithms. If they are not the same, or if a rank can not
+read the file, all ranks raise.
+
+## Ops on NVLS
+
+| Op | Algorithms | Conditions |
+|---|---|---|
+| `all_reduce` | `ll`, `one_shot`, `two_shot` | SUM of f32, bf16 or f16, in whole 16-byte vectors. `ll` needs a tensor that fits an LL slot, and `one_shot` needs a tensor that fits the staging buffer. `two_shot` runs at any size. A larger tensor runs in parts of the size of the staging buffer. |
+| | `two_shot_symmetric` | The same, with a tensor in symmetric memory that has a rendezvous on the group, at any size. |
+| `all_gather_into_tensor` | `ll` | Any dtype. The shard has whole 16-byte vectors and fits an LL slot. |
+| `reduce_scatter_tensor` | `staged` | SUM of f32, bf16 or f16. The shard has whole 16-byte vectors, and the input fits the staging buffer. |
+| | `symmetric` | The same, with an input in symmetric memory that has a rendezvous on the group, at any size. |
+
+An op with empty tensors does not start a kernel. It gives a completed
+work. It does not synchronize the ranks, thus it is not a barrier. NCCL does
+the same for a count of 0.
+
+## Design
+
+**Workspace.** Each group allocates one symmetric buffer when the group is
+created, in the CUDA backend of symmetric memory. The group does not exist
+yet. Thus the backend makes a gloo group on the store of the group. It gives
+the gloo group to `rendezvous` as `rdzv_backend`, and the memory handles go
+over it.
+The ranks agree before the rendezvous, so an allocation that fails on one rank
+raises an error on all ranks. If the GPUs have no multicast memory, the
+creation of the group raises `RuntimeError` on all ranks. When the group is
+destroyed, the backend releases the peer state of the workspace. Thus the
+MemPool can give the block to a new group.
+
+The buffer has a signal pad, a 4 MiB staging buffer and 4 MiB of LL receive
+buffers. The signal pad has one int32 slot for each rank in each row. The
+backend copies tensors that are not in symmetric memory through the staging
+buffer. Kernels get to the buffer of each rank through its multicast
+address. A `multimem.st` to this address writes to all ranks, and a
+`multimem.ld_reduce` returns the sum over all ranks.
+
+**Synchronization.** A barrier has two steps. First, each block writes its
+epoch with one multicast `st.release` into its slot of a pad row on all
+ranks. Then the block polls its local row with acquire loads until the
+slot of each rank has the epoch. Slot values only increase, so a reset can
+not race with a fast peer. The epochs are in device memory, so each replay
+of a CUDA graph increases them.
+
+**Kernels.**
+- *LL* (all-reduce and all-gather): Each block writes its part of the input
+  with `multimem.st`. The data goes into the slot of its rank in the LL
+  receive buffer of all ranks. Then it sets one flag, waits for the flags of
+  all ranks, and adds (or copies) the slots locally. This is one round of
+  synchronization. The op parity selects one of two receive buffers, so the
+  kernel needs no closing barrier. A rank writes op e only after all peers
+  set the flag of op e-1, so all peers have completed op e-2.
+- *One-shot*: copy into the staging buffer, barrier, `multimem.ld_reduce`
+  of the full input, barrier.
+- *Two-shot* (HT): copy into the staging buffer, barrier. Rank r reads the
+  sums of slice r with `multimem.ld_reduce` and writes them to all ranks
+  with `multimem.st`. Then barrier, and copy out. Each rank moves 1/world of
+  the data. In place on symmetric memory, the kernel does not do the two
+  copies. The kernel needs no closing barrier. The next staged kernel writes
+  to peers only after its first barrier, and LL kernels use their own
+  receive buffers.
+- *Reduce-scatter*: the first half of two-shot. Rank r keeps the sums of
+  slice r locally.
+
+**Routing.** Each op makes a list of the algorithms that it can use, and
+the cost model selects the fastest. If the list is empty, the op raises
+`NotImplementedError`. The decision uses only arguments that are the same
+on all ranks, and the symmetric-memory promise. It does not use local state
+such as alignment. Thus all ranks raise, or no rank raises. The backend
+copies a misaligned tensor through an aligned buffer.
+
+**Cost model.** For each op and algorithm, a curve gives the device time of
+one op in microseconds for a message size in bytes. The size is the size of
+the tensor for an op on one tensor, for example allreduce. For an op that
+moves one part for each rank, for example all_gather, it is the size of one
+part. The curve is piecewise linear through measured points. `Op` and `Algo`
+are the string enums of the ops and the algorithms.
+
+`calibrate` measures each algorithm in CUDA graphs and uses the maximum time
+over the ranks. Thus all ranks get the same curves and make the same
+decisions. When a group starts, its ranks all-gather a digest of their
+curves and forced algorithms on the gloo backend. If the digests are not the
+same, all ranks raise `ValueError`.
+
+**Work and watchdog.** The backend uses the work and watchdog classes of
+`pynccl`. Each op records a CUDA event. If the event does not complete in
+the timeout of the op, the watchdog marks the group as failed.
+
+**Failures.** While a kernel waits for peers, it polls an abort flag in
+pinned host memory. `abort()`, an abort by the watchdog and
+`shrink(SHRINK_ABORT)` set this flag. Then the backend waits up to 10 s for
+the kernels to stop. An aborted kernel does not write to the memory of
+peers. If a kernel waits for more than two times the op timeout plus one
+minute, it traps. This is a last protection.
+
+**Coalescing batches.** An NVLS kernel in a batch starts immediately, on the
+stream of the batch. All ranks issue the collectives of a batch in the same
+order, so all ranks run the kernels in the same order. If an op in a batch
+raises, for example because it has no kernel, the backend keeps the error.
+It raises the error at `end_coalescing`, as `pynccl` does.
+
+**Streams and graphs.** NVLS kernels use the same workspace. Thus a kernel
+on a different stream from the previous kernel first waits for the previous
+kernel. During a CUDA graph capture, the kernel does not wait. Thus a graph
+replay is not ordered with eager pyccl ops on other streams. Replay the graph
+on the stream of the eager ops, or synchronize the two streams. A CUDA graph
+can capture the kernels. The kernels compile on their first use, also during
+a capture.
+
+## Layout
+
+| Module | Contents |
+|---|---|
+| `_options.py` | `PyCCLOptions` |
+| `_buffers.py` | `Workspace`: signal pad, staging buffer, LL receive buffers, counters, abort flag |
+| `kernels/_launch.py` | `Launcher`: compiles one time, calls through TVM-FFI if it is installed |
+| `kernels/_ops.py` | Helpers for 16-byte vectors from CuTeDSL and NVVM operations: loads, stores, multimem, f32 adds |
+| `kernels/_sync.py` | Barriers and flag waits |
+| `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
+| `_model.py`, `_calibrate.py` | Cost model and calibration |
+| `_backend.py` | `PyCCLBackend` and registration |
+| `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
+
+## Limitations
+
+The ops in this list raise `NotImplementedError`. Use the `pynccl` or
+`nccl` backend for them, on a second group with the same ranks.
+
+- All ops on GPUs without multicast memory (NVLink SHARP). On these GPUs,
+  the creation of the group raises `RuntimeError`.
+- Tensors that are not a whole number of 16-byte vectors, for example 3
+  float32 elements. The object collectives of `torch.distributed`, for
+  example `all_gather_object`, send one int64 size, so they raise too.
+- Reductions other than SUM over f32, bf16 and f16. bf16 and f16 add in
+  f32.
+- All-gather shards that are larger than one LL slot. An LL slot is the LL
+  receive buffers divided by two times the world size.
+- Reduce-scatter on an input that does not fit the staging buffer, unless
+  the input is in symmetric memory with a rendezvous on the group.
+- These ops have no NVLS kernel yet: `broadcast`, `reduce`, `gather`,
+  `scatter`, `all_to_all`, `all_to_all_single`, `send`, `recv`, `barrier`,
+  and the list forms of `all_gather` and `reduce_scatter`.
+
+Other limitations:
+
+- Launch overhead: if you install `apache-tvm-ffi`, the backend calls the
+  kernels through TVM-FFI, at about 3 us. If not, it uses the default path
+  of CuTeDSL, at 15-50 us.
+
+## Performance
+
+`benchmarks/backends/bench_collectives.py --backends nccl pyccl`
+compares the backends. `--graph` measures the device time in CUDA graphs,
+and `--symmetric` puts the buffers in symmetric memory. The table gives
+the time for each op in us, `nccl` / `pyccl`, on 8 H100s (NCCL
+2.32.7, PyTorch nightly 2026-12-12):
+
+| Op | 4 KiB | 1 MiB | 4 MiB | 16 MiB | 64 MiB |
+|---|---|---|---|---|---|
+| all_reduce, graphs, symmetric | 20.2 / 6.1 | 28.4 / 15.2 | 58.1 / 30.2 | 118.8 / 76.9 | 328.2 / 260.7 |
+| all_reduce, graphs | 20.7 / 6.5 | 28.5 / 20.1 | 59.1 / 38.4 | 122.8 / 154.1 | 330.4 / 672.4 |
+| all_gather_into_tensor, graphs | 15.6 / 7.3 | 22.4 / 10.0 | 37.6 / - | 69.0 / - | 206.3 / - |
+| reduce_scatter_tensor, graphs, symmetric | 15.4 / 7.4 | 18.8 / 14.9 | 32.9 / 28.9 | 72.2 / 64.8 | 202.4 / 202.9 |
+
+The sizes are the full buffer, as in nccl-tests. A dash marks a size that
+has no NVLS kernel. Above the staging buffer, an all-reduce of a tensor that
+is not in symmetric memory runs in parts, so it is slower than in NCCL. In
+place, all-reduce gets to about 450 GB/s of bus bandwidth at 64 MiB, and
+NCCL gets to about 355 GB/s.
+
+In eager mode, all backends are host-bound below about 1 MiB. `nccl` uses
+about 30-45 us for each op, and `pyccl` uses about 80-100 us. Of this time,
+the c10d PyBackend dispatch uses about 22 us.
+
+## Testing
+
+Tests live in `tests/distributed/backends/pyccl/`. Each test starts its ranks
+with `mp.spawn` and a `@dist_worker` worker, and uses every visible GPU as a
+rank. The tests that need multicast memory have the `multicast` marker. They
+skip on GPUs without multicast memory.
+
+The collective tests of each op run in three modes from `_modes.py`:
+synchronous, asynchronous and in a CUDA graph. In the graph mode, a test
+captures its ops in one graph. Then it replays the graph four times back to
+back, with new inputs and no host synchronization, and checks each result.
