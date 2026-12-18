@@ -49,6 +49,7 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
     reduce_scatter,
     two_shot_all_reduce,
     two_shot_all_reduce_symmetric,
+    two_shot_reduce,
 )
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_all_gather,
@@ -1027,17 +1028,24 @@ class PyCCLBackend(BackendBase):
         if not nbytes:
             return self._nvls_empty("reduce", opts, tensor)
         found = self._reduction(tensor.dtype, opts.reduceOp, nbytes)
-        ws = None if found is None else self._ll_workspace(Op.REDUCE, nbytes)
-        if found is None or ws is None:
+        if found is None:
             raise self._no_kernel("reduce", tensor, reduce_op=opts.reduceOp)
         red: Reduction = found
+        ws = self._ws()
+        candidates = self._candidates(Op.REDUCE, nbytes, ws, red.multimem)
+        algo = self._model.choose(Op.REDUCE, nbytes, candidates)
+        if algo is None:
+            raise self._no_kernel("reduce", tensor, reduce_op=opts.reduceOp)
         root, timeout_ns = opts.rootRank, self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
             buf = _aligned(tensor)
             where = self._where(stream, timeout_ns)
             ptr = buf.data_ptr()
-            ll_reduce(ptr, ptr, nbytes, red, ws, root=root, **where)
+            if algo == Algo.LL:
+                ll_reduce(ptr, ptr, nbytes, red, ws, root=root, **where)
+            else:
+                two_shot_reduce(ptr, ptr, nbytes, red, ws, root=root, **where)
             if buf is not tensor and self.rank() == root:
                 tensor.copy_(buf)
 
@@ -1443,6 +1451,8 @@ class PyCCLBackend(BackendBase):
                 if op in _STAGED
                 else [Algo.P2P]
                 if op == Op.ALL_TO_ALL
+                else [Algo.TWO_SHOT]
+                if op == Op.REDUCE and multimem
                 else []
             )
             return [*ll, *more]
