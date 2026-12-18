@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import json
+from typing import TYPE_CHECKING
+
 import pytest
 
 from torchpyimpl.distributed.backends.pyccl._model import (
@@ -19,6 +22,10 @@ from torchpyimpl.distributed.backends.pyccl._model import (
     PerfModel,
     Point,
 )
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 _K, _M = 1 << 10, 1 << 20
@@ -106,3 +113,63 @@ def test_curve_does_not_fall_past_the_last_point() -> None:
     assert Curve([(1, 5.0), (2, 3.0)])(10) == 3.0
     assert Curve([(1, 1.0), (2, 2.0), (2, 3.0)])(5) == 3.0
     assert Curve([(1, 1.0), (2, 2.0)])(4) == 4.0
+
+
+def _measured(us: float, op: Op = Op.ALLREDUCE, world_size: int = 4) -> PerfModel:
+    curves = {op: {Algo.LL: Curve([(1, us), (100, us + 1)])}}
+    return PerfModel(curves, device="GPU A", world_size=world_size)
+
+
+def test_save_and_load(tmp_path: Path) -> None:
+    path = tmp_path / "model.json"
+    model = _measured(3.0)
+    model.save(path)
+    loaded = PerfModel.load(path, "GPU A", 4)
+    assert loaded is not None
+    assert loaded.curves[Op.ALLREDUCE][Algo.LL].points == [(1, 3.0), (100, 4.0)]
+    assert loaded.curves[Op.ALL_GATHER] == H100_X8[Op.ALL_GATHER]
+    assert (
+        loaded.curves[Op.ALLREDUCE][Algo.ONE_SHOT]
+        is H100_X8[Op.ALLREDUCE][Algo.ONE_SHOT]
+    )
+    assert loaded.digest() != PerfModel().digest()
+    assert PerfModel.load(path, "GPU A", 8) is None
+    assert PerfModel.load(path, "GPU B", 4) is None
+
+
+def test_save_merges(tmp_path: Path) -> None:
+    path = tmp_path / "model.json"
+    _measured(3.0).save(path)
+    _measured(5.0, Op.ALL_GATHER).save(path)
+    _measured(7.0, world_size=8).save(path)
+    four = PerfModel.load(path, "GPU A", 4)
+    assert four is not None
+    assert four.curves[Op.ALLREDUCE][Algo.LL](1) == 3.0
+    assert four.curves[Op.ALL_GATHER][Algo.LL](1) == 5.0
+    eight = PerfModel.load(path, "GPU A", 8)
+    assert eight is not None and eight.curves[Op.ALLREDUCE][Algo.LL](1) == 7.0
+    assert set(json.loads(path.read_text())["models"]["GPU A"]) == {"4", "8"}
+
+
+def test_save_needs_a_measured_model(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="GPU name"):
+        PerfModel().save(tmp_path / "model.json")
+
+
+def test_load_rejects_bad_files(tmp_path: Path) -> None:
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps({"format": 99, "models": {}}))
+    with pytest.raises(ValueError, match="not a pyccl cost model file"):
+        PerfModel.load(path, "GPU A", 4)
+    for op, algo in (("allgather", "ll"), ("allreduce", "p3")):
+        models = {"GPU A": {"4": {op: {algo: [[1, 1.0]]}}}}
+        path.write_text(json.dumps({"format": 1, "models": models}))
+        with pytest.raises(ValueError, match="unknown"):
+            PerfModel.load(path, "GPU A", 4)
+
+
+def test_digest_covers_curves_and_forced() -> None:
+    assert PerfModel().digest() == PerfModel().digest()
+    forced = PerfModel(forced={Op.ALLREDUCE: Algo.TWO_SHOT})
+    assert forced.digest() != PerfModel().digest()
+    assert _measured(3.0).digest() != _measured(3.5).digest()
