@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -18,6 +19,10 @@ from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
 from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
 from tests.distributed.backends.pyccl.test_allreduce import _kernel_calls, _ll_bytes
+
+
+if TYPE_CHECKING:
+    import contextlib
 
 
 pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
@@ -171,13 +176,85 @@ def _no_kernel(rank: int, ws: int) -> None:
         dist.all_to_all_single(out, _values(rank, sum(splits), 3), splits, splits)
     with no_kernel():
         dist.send(_values(rank, _N, 4), dst=(rank + 1) % ws)
-    with _kernel_calls() as calls:
-        t = _values(rank, _N, 7)
-        with dist._coalescing_manager(device=t.device, async_ops=True) as cm:
-            dist.broadcast(t, src=ws - 1)
+    t = _values(rank, _N, 7)
+    dist.broadcast(t, src=ws - 1)
+    assert torch.equal(t, _values(ws - 1, _N, 7))
+
+
+@dist_worker(backend="pyccl")
+def _coalesced(rank: int, ws: int) -> None:
+    group = dist.new_group(backend="pyccl")
+    device = torch.device("cuda")
+
+    def batch() -> contextlib.AbstractContextManager[dist._CoalescingManager]:
+        return dist._coalescing_manager(group=group, device=device, async_ops=True)
+
+    sums = [_values(rank, _N, i) for i in (1, 2)]
+    shard, gathered = _values(rank, _N, 3), torch.zeros(ws * _N, device="cuda")
+    rs_in, rs_out = _values(rank, ws * _N, 4), torch.zeros(_N, device="cuda")
+    bcast = _values(rank, _N, 5)
+    with _kernel_calls(group) as calls:
+        with batch() as cm:
+            for s in sums:
+                dist.all_reduce(s, group=group)
         cm.wait()
-        assert torch.equal(t, _values(ws - 1, _N, 7))
-    assert calls == ["ll_broadcast"]
+        with batch() as cm:
+            dist.all_gather_into_tensor(gathered, shard, group=group)
+        cm.wait()
+        with batch() as cm:
+            dist.reduce_scatter_tensor(rs_out, rs_in, group=group)
+        cm.wait()
+        with batch() as cm:
+            dist.broadcast(bcast, src=0, group=group)
+        cm.wait()
+    for i, s in zip((1, 2), sums, strict=True):
+        assert torch.equal(s, sum(_values(r, _N, i) for r in range(ws)))
+    assert torch.equal(gathered, torch.cat([_values(r, _N, 3) for r in range(ws)]))
+    full = sum(_values(r, ws * _N, 4) for r in range(ws))
+    assert torch.equal(rs_out, full[rank * _N : (rank + 1) * _N])
+    assert torch.equal(bcast, _values(0, _N, 5))
+    assert calls == [
+        "ll_all_reduce", "ll_all_reduce", "ll_all_gather", "ll_reduce_scatter",
+        "ll_broadcast",
+    ]  # fmt: skip
+    dist.destroy_process_group(group)
+
+
+@dist_worker(backend="pyccl")
+def _list_forms(rank: int, ws: int, mode: str) -> None:
+    outs = [torch.zeros(_N, device="cuda") for _ in range(ws)]
+    shard = torch.zeros(_N, device="cuda")
+    rs_in = torch.zeros(ws * _N, device="cuda")
+    rs_out = torch.zeros(_N, device="cuda")
+    targets = [shard, rs_in]
+
+    def inputs(seed: int) -> list[torch.Tensor]:
+        return [_values(rank, _N, seed), _values(rank, ws * _N, seed + 1)]
+
+    def ops(async_op: bool) -> list[dist.Work | None]:
+        parts = list(rs_in.chunk(ws))
+        return [
+            dist.all_gather(outs, shard, async_op=async_op),
+            dist.reduce_scatter(rs_out, parts, async_op=async_op),
+        ]
+
+    def check(seed: int, results: list[torch.Tensor]) -> None:
+        for r, out in enumerate(results[:ws]):
+            assert torch.equal(out, _values(r, _N, seed))
+        full = sum(_values(r, ws * _N, seed + 1) for r in range(ws))
+        assert torch.equal(results[ws], full[rank * _N : (rank + 1) * _N])
+
+    for target, source in zip(targets, inputs(0), strict=True):
+        target.copy_(source)
+    with _kernel_calls() as calls:
+        graph = run(mode, ops)
+    check(0, [*outs, rs_out])
+    assert calls == ["ll_all_gather", "ll_reduce_scatter"]
+    if graph is not None:
+        seeds = [10 * r for r in range(1, REPLAYS + 1)]
+        results = replay(graph, [inputs(s) for s in seeds], targets, [*outs, rs_out])
+        for seed, result in zip(seeds, results, strict=True):
+            check(seed, result)
 
 
 @dist_worker(backend="pyccl")
@@ -210,6 +287,15 @@ def test_all_to_all(mode: str) -> None:
 
 def test_raises_without_a_kernel() -> None:
     _spawn(_no_kernel)
+
+
+def test_coalesced_ops() -> None:
+    _spawn(_coalesced)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_list_forms(mode: str) -> None:
+    _spawn(_list_forms, mode)
 
 
 def test_barrier_waits_for_the_device_of_peers() -> None:

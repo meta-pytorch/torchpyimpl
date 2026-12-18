@@ -790,9 +790,28 @@ class PyCCLBackend(BackendBase):
     ) -> Work:
         inp = self._single(input_tensors, "allgather")
         outputs = self._per_rank_list(output_tensors, inp, "allgather", any_device=True)
+        nbytes = inp.numel() * inp.element_size()
         if not any(t.numel() for t in (inp, *outputs)):
             return self._nvls_empty("allgather", opts, inp, *outputs, result=outputs)
-        raise self._no_kernel("allgather", inp, *outputs)
+        ws = None
+        if all(o.device == self.device and o.numel() == inp.numel() for o in outputs):
+            ws = self._ll_workspace(Op.ALL_GATHER, nbytes)
+        if ws is None:
+            raise self._no_kernel("allgather", inp, *outputs)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            src = _aligned(inp)
+            flat = torch.empty(
+                self.size(), nbytes, dtype=torch.uint8, device=self.device
+            )
+            where = self._where(stream, timeout_ns)
+            ll_all_gather(src.data_ptr(), flat.data_ptr(), nbytes, ws, **where)
+            torch._foreach_copy_([_bytes(o) for o in outputs], list(flat))
+
+        return self._nvls_launch(
+            "allgather", opts, kernel, inp, *outputs, result=outputs
+        )
 
     @_batchable
     def reduce_scatter_single(
@@ -822,27 +841,10 @@ class PyCCLBackend(BackendBase):
         timeout_ns = self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
-            aligned_in = mc_ptr or input.data_ptr() % VEC_BYTES == 0
-            src = input if aligned_in else input.clone()
-            aligned = output.data_ptr() % VEC_BYTES == 0
-            dst = output if aligned else torch.empty_like(output)
-            kwargs = {
-                "rank": self.rank(),
-                "world_size": self.size(),
-                "device": self.device.index,
-                "stream": stream,
-                "timeout_ns": timeout_ns,
-            }
-            if algo == Algo.LL:
-                ll_reduce_scatter(
-                    src.data_ptr(), dst.data_ptr(), nbytes, red, ws, **kwargs
-                )
-            else:
-                reduce_scatter(
-                    src.data_ptr(), mc_ptr, dst.data_ptr(), nbytes, red, ws, **kwargs
-                )
-            if not aligned:
-                output.copy_(dst)
+            src = input if mc_ptr else _aligned(input)
+            self._reduce_scatter_kernel(
+                algo, src, mc_ptr, output, red, ws, stream, timeout_ns
+            )
 
         return self._nvls_launch("reduce_scatter_single", opts, kernel, input, output)
 
@@ -855,9 +857,50 @@ class PyCCLBackend(BackendBase):
     ) -> Work:
         out = self._single(output_tensors, "reduce_scatter")
         inputs = self._per_rank_list(input_tensors, out, "reduce_scatter")
-        if all(t.numel() == out.numel() for t in inputs) and not out.numel():
+        nbytes = out.numel() * out.element_size()
+        if all(t.numel() == out.numel() for t in inputs) and not nbytes:
             return self._nvls_empty("reduce_scatter", opts, *inputs, out)
-        raise self._no_kernel("reduce_scatter", *inputs, reduce_op=opts.reduceOp)
+        found = None
+        if all(t.numel() == out.numel() for t in inputs):
+            found = self._reduction(out.dtype, opts.reduceOp, nbytes)
+        if found is None:
+            raise self._no_kernel("reduce_scatter", *inputs, reduce_op=opts.reduceOp)
+        ws = self._ws()
+        red: Reduction = found
+        candidates = self._candidates(Op.REDUCE_SCATTER, nbytes, ws, red.multimem)
+        algo = self._model.choose(Op.REDUCE_SCATTER, nbytes, candidates)
+        if algo is None:
+            raise self._no_kernel("reduce_scatter", *inputs, reduce_op=opts.reduceOp)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            flat = torch.cat([_bytes(t) for t in inputs])
+            self._reduce_scatter_kernel(algo, flat, 0, out, red, ws, stream, timeout_ns)
+
+        return self._nvls_launch("reduce_scatter", opts, kernel, *inputs, out)
+
+    def _reduce_scatter_kernel(
+        self,
+        algo: Algo | None,
+        src: torch.Tensor,
+        mc_ptr: int,
+        output: torch.Tensor,
+        red: Reduction,
+        ws: Workspace,
+        stream: int,
+        timeout_ns: int,
+    ) -> None:
+        nbytes = output.numel() * output.element_size()
+        dst = _aligned(output, copy=False)
+        where = self._where(stream, timeout_ns)
+        if algo == Algo.LL:
+            ll_reduce_scatter(src.data_ptr(), dst.data_ptr(), nbytes, red, ws, **where)
+        else:
+            reduce_scatter(
+                src.data_ptr(), mc_ptr, dst.data_ptr(), nbytes, red, ws, **where
+            )
+        if dst is not output:
+            output.copy_(dst)
 
     @_batchable
     def broadcast(

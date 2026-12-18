@@ -117,23 +117,15 @@ def _symmetric_in_place(rank: int, ws: int, mode: str) -> None:
 def _no_kernel(rank: int, ws: int) -> None:
     too_large = _staged_numel(torch.float32) + 4
     cases = [
-        (3, torch.float32, dist.ReduceOp.SUM),
-        (too_large, torch.float32, dist.ReduceOp.SUM),
-        (_ll_bytes() // (4 * ws) + 4, torch.float32, dist.ReduceOp.MAX),
+        (3, dist.ReduceOp.SUM),
+        (too_large, dist.ReduceOp.SUM),
+        (_ll_bytes() // (4 * ws) + 4, dist.ReduceOp.MAX),
     ]
-    for seed, (n, dtype, op) in enumerate(cases):
-        inp = _input(rank, ws * n, dtype, seed).cuda()
-        out = torch.empty(n, dtype=dtype, device="cuda")
+    for seed, (n, op) in enumerate(cases):
+        inp = _input(rank, ws * n, torch.float32, seed).cuda()
+        out = torch.empty(n, device="cuda")
         with pytest.raises(NotImplementedError, match="no NVLS kernel"):
             dist.reduce_scatter_tensor(out, inp, op=op)
-    with _kernel_calls() as calls:
-        inp = _input(rank, ws * 1024, torch.float32, 9).cuda()
-        out = torch.empty(1024, device="cuda")
-        with dist._coalescing_manager(device=inp.device, async_ops=True) as cm:
-            dist.reduce_scatter_tensor(out, inp)
-        cm.wait()
-        _check(out, rank, ws, 9)
-    assert calls == [_LL_RS]
 
 
 @dist_worker(backend="pyccl")

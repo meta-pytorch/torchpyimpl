@@ -138,25 +138,17 @@ def _matches_nccl(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
 
 @dist_worker(backend="pyccl")
 def _no_kernel(rank: int, ws: int) -> None:
-    for seed, (numel, dtype, op) in enumerate(
-        [
-            (3, torch.float32, dist.ReduceOp.SUM),
-            (_ll_bytes() // 4 + 4, torch.float32, dist.ReduceOp.MAX),
-        ]
+    for seed, (numel, op) in enumerate(
+        [(3, dist.ReduceOp.SUM), (_ll_bytes() // 4 + 4, dist.ReduceOp.MAX)]
     ):
-        t = _input(rank, numel, dtype, seed).cuda()
+        t = _input(rank, numel, torch.float32, seed).cuda()
         with pytest.raises(NotImplementedError, match="no NVLS kernel"):
             dist.all_reduce(t, op=op)
     with _kernel_calls() as calls:
-        t = _input(rank, 1024, torch.float32, 10).cuda()
-        with dist._coalescing_manager(device=t.device, async_ops=True) as cm:
-            dist.all_reduce(t)
-        cm.wait()
-        _check(t, ws, 10)
         t = _input(rank, _staging_bytes() // 4 + 4, torch.float32, 7).cuda()
         dist.all_reduce(t)
         _check(t, ws, 7)
-    assert calls == ["ll_all_reduce", "two_shot_all_reduce"]
+    assert calls == ["two_shot_all_reduce"]
 
 
 @dist_worker(backend="pyccl")
