@@ -18,8 +18,7 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 import cutlass.cute as cute
-import torch
-from cutlass import AddressSpace, BFloat16, Float16, Float32, Int32, Int64, Vector
+from cutlass import AddressSpace, Float32, Int32, Int64, Vector
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import nvvm
 from cutlass.cutlass_dsl import T
@@ -31,8 +30,6 @@ if TYPE_CHECKING:
 
 GMEM = AddressSpace.gmem
 VEC_BYTES = 16
-
-DTYPES: dict[torch.dtype, int] = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 
 
 def gptr(addr: Int64, dtype: Any = Int32) -> Any:
@@ -94,63 +91,3 @@ def mc_st_release(addr: Int64, value: Int32) -> None:
         attr("#nvvm.mem_scope<sys>"),
         T.i32(),
     )
-
-
-def mc_ld_reduce_v4(addr: Int64, kind: int) -> list[Int32]:
-    """Load the sum over all ranks of 16 bytes at the multicast ``addr``.
-
-    One multimem.ld_reduce reads the 16 bytes at the same offset on every rank
-    and adds them in the NVLink switch. ``kind`` selects the data type: 0
-    float32 (4 values), 1 bfloat16 or 2 float16 (8 values that add in
-    float32). The result has the type of the input.
-    """
-    if kind == 0:
-        res = T.vector(4, element_type=T.f32())
-        dtype, acc = T.f32(), None
-    else:
-        res = T.vector(8, element_type=T.i16() if kind == 1 else T.f16())
-        dtype, acc = (T.bf16() if kind == 1 else T.f16()), T.f32()
-    out = nvvm.multimem_ld_reduce(
-        res,
-        gptr(addr).llvm_ptr,
-        attr("#nvvm.mem_order<weak>"),
-        attr("#nvvm.red_op<add>"),
-        dtype,
-        acc_prec=acc,
-    )
-    return words(Vector(out))
-
-
-_TYPES = (Float32, BFloat16, Float16)
-
-
-def unpack_v4(v: Sequence[Int32], kind: int) -> list[Int32]:
-    """Convert one 16-byte vector of type ``kind`` to float32 words.
-
-    The result has 4 words for float32 and 8 words for bfloat16 or float16.
-    """
-    if kind == 0:
-        return list(v)
-    return words(vec(v, _TYPES[kind]).to(Float32))
-
-
-def add_v4(acc: Sequence[Int32], v: Sequence[Int32], kind: int) -> list[Int32]:
-    """Add the vector ``v`` of type ``kind`` to the float32 words ``acc``.
-
-    Each add rounds to the nearest value and does not fuse with a multiply.
-    """
-    lhs = vec(acc, Float32).to_elements()
-    rhs = vec(unpack_v4(v, kind), Float32).to_elements()
-    rnd = nvvm.FPRoundingMode.RN
-    out = [
-        Float32(nvvm.addf(a.ir_value(), b.ir_value(), rnd=rnd))
-        for a, b in zip(lhs, rhs, strict=True)
-    ]
-    return words(Vector.from_elements(tuple(out), Float32))
-
-
-def pack_v4(acc: Sequence[Int32], kind: int) -> list[Int32]:
-    """Convert float32 words back to one 16-byte vector of type ``kind``."""
-    if kind == 0:
-        return list(acc)
-    return words(vec(acc, Float32).to(_TYPES[kind]))

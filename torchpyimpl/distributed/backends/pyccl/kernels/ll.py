@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
 
 import cutlass
 import cutlass.cute as cute
@@ -22,16 +21,22 @@ from torchpyimpl.distributed.backends.pyccl._buffers import (
 )
 from torchpyimpl.distributed.backends.pyccl.kernels._launch import Launcher
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import (
-    add_v4,
-    DTYPES,
     GMEM,
     ld_v4,
     mc_st_release,
     mc_st_v4,
-    pack_v4,
     st_v4,
-    unpack_v4,
     VEC_BYTES,
+)
+from torchpyimpl.distributed.backends.pyccl.kernels._reduce import (
+    combine_v4,
+    Kind,
+    load_factor,
+    pack_v4,
+    Reduction,
+    scale_in,
+    scale_out,
+    unpack_v4,
 )
 from torchpyimpl.distributed.backends.pyccl.kernels._sync import (
     deadline_after,
@@ -39,11 +44,14 @@ from torchpyimpl.distributed.backends.pyccl.kernels._sync import (
 )
 
 
-if TYPE_CHECKING:
-    import torch
-
-
 _THREADS = 512
+
+
+def _reduction(kind: Kind | None) -> Kind:
+    """Return ``kind`` for a mode with a reduction. Raise if it is None."""
+    if kind is None:
+        raise ValueError("An LL mode with a reduction must have a Kind.")
+    return kind
 
 
 @cute.kernel
@@ -62,11 +70,17 @@ def _ll_kernel(
     per_block: Int32,
     timeout_ns: Int64,
     out_stride: Int64,
+    scale: Int64,
+    scale_ptr: Int64,
     world_size: cutlass.Constexpr[int],
-    kind: cutlass.Constexpr[int],
+    kind: cutlass.Constexpr[Kind | None],
     gather: cutlass.Constexpr[bool],
+    scatter: cutlass.Constexpr[bool],
 ) -> None:
-    """LL all-reduce or all-gather: one flag round, with two buffers.
+    """LL all-reduce, reduce-scatter or all-gather: one flag round.
+
+    The LL kernel does all reduction kinds on the GPU, also the kinds that
+    multimem.ld_reduce can not do.
 
     Algorithm:
         1. Thread 0 increments the LL epoch of the block. The parity of the
@@ -75,15 +89,22 @@ def _ll_kernel(
            so that a later launch with more blocks starts from the same
            epoch.
         2. Each thread copies its vectors of ``inp`` to slot ``rank`` of the
-           selected buffer on every rank, with multicast stores.
+           selected buffer on every rank, with multicast stores. For a
+           reduce-scatter (``scatter``), ``inp`` has ``world_size`` parts of
+           ``n_vec`` vectors. The thread copies its vectors of each part, at
+           the same offsets in the slot. For a MUL scale, the copy
+           multiplies each value by the factor.
         3. Thread 0 writes the epoch to the flag row of the block on every
            rank (release) and waits for the flags of all peers (wait_row).
         4. Each thread reads its vectors from the slots of all ranks in the
-           local buffer. For an all-reduce (``gather`` false), it adds them
-           in float32 in rank order and stores the sum to ``out``. All ranks
-           add in the same order, so all ranks get the same result. For an
-           all-gather (``gather`` true), it copies the vector from the slot
-           of rank ``r`` to the same offset in ``out + r * out_stride``.
+           local buffer. For an all-reduce, it combines them in rank order
+           with combine_v4 (in float32 for 16-bit floats) and stores the
+           result to ``out``. All ranks combine in the same order, so all
+           ranks get the same result. For a DIV scale, it divides the
+           result by world_size. For a reduce-scatter, it does the same with
+           part ``rank`` of each slot. For an all-gather (``gather``), it
+           copies the vector from the slot of rank ``r`` to the same offset
+           in ``out + r * out_stride``.
         The kernel has no second barrier. The next op uses the other buffer,
         and a rank can start the op after the next only when all peers have
         ended this op. After an abort, the kernel does not do step 4. The
@@ -110,17 +131,23 @@ def _ll_kernel(
         per_block: number of vectors of each block.
         timeout_ns: time in ns after which the kernel traps, or 0.
         out_stride: bytes between the parts of the ranks in ``out``, for an
-            all-gather. 0 for an all-reduce.
+            all-gather. 0 for the other ops.
+        scale, scale_ptr: the factor of PREMUL_SUM or of a float AVG. If
+            ``scale_ptr`` is 0, ``scale`` holds the bits of the factor. Else
+            the kernel reads the factor from ``scale_ptr``. See load_factor.
         world_size: number of ranks in the group.
-        kind: data type: 0 float32, 1 bfloat16, 2 float16.
-        gather: true for an all-gather, false for an all-reduce.
+        kind: the Kind of the reduction: the data type, the op and the
+            scale.
+        gather: true for an all-gather.
+        scatter: true for a reduce-scatter.
 
     Topology:
         All GPUs of the group are in one NVLink domain with multicast
         (NVLS), for example H100 or GB200 with NVSwitch.
 
     Sizes:
-        Small messages, up to one slot (ll_slot_bytes) for each rank. Each op
+        Small messages, up to one slot (ll_slot_bytes) for each rank. For a
+        reduce-scatter, the full input of a rank must fit one slot. Each op
         has only one flag round, so this kernel has the lowest latency.
     """
     tidx, _, _ = cute.arch.thread_idx()
@@ -144,11 +171,15 @@ def _ll_kernel(
     if end > n_vec:
         end = n_vec
     mine = mc_bufs + buf + Int64(rank) * slot_bytes
-    i = start + tidx
-    while i < end:
-        offset = Int64(i) * Int64(VEC_BYTES)
-        mc_st_v4(mine + offset, ld_v4(inp + offset))
-        i = i + Int32(_THREADS)
+    factor = load_factor(scale, scale_ptr, kind)
+    chunk = Int64(n_vec) * Int64(VEC_BYTES)
+    for c in cutlass.range_constexpr(world_size):
+        if cutlass.const_expr(scatter or c == 0):
+            i = start + tidx
+            while i < end:
+                offset = Int64(c) * chunk + Int64(i) * Int64(VEC_BYTES)
+                mc_st_v4(mine + offset, scale_in(ld_v4(inp + offset), kind, factor))
+                i = i + Int32(_THREADS)
     cute.arch.sync_threads()
     row = Int64((Int32(BARRIER_ROWS) + bidx) * world_size)
     if tidx == 0:
@@ -168,11 +199,17 @@ def _ll_kernel(
                     peer_out = out + Int64(peer) * out_stride + offset
                     st_v4(peer_out, ld_v4(slot + Int64(peer) * slot_bytes))
             else:
-                acc = unpack_v4(ld_v4(slot), kind)
+                if cutlass.const_expr(scatter):
+                    slot = slot + Int64(rank) * chunk
+                red_kind = _reduction(kind)
+                acc = unpack_v4(ld_v4(slot), red_kind)
                 for peer in cutlass.range_constexpr(1, world_size):
                     peer_slot = slot + Int64(peer) * slot_bytes
-                    acc = add_v4(acc, ld_v4(peer_slot), kind)
-                st_v4(out + offset, pack_v4(acc, kind))
+                    acc = combine_v4(acc, ld_v4(peer_slot), red_kind)
+                total = scale_out(
+                    pack_v4(acc, red_kind), red_kind, factor, world_size, True
+                )
+                st_v4(out + offset, total)
             i = i + Int32(_THREADS)
 
 
@@ -192,22 +229,28 @@ def _launch_ll(
     per_block: Int32,
     timeout_ns: Int64,
     out_stride: Int64,
+    scale: Int64,
+    scale_ptr: Int64,
     blocks: Int32,
     world_size: cutlass.Constexpr[int],
-    kind: cutlass.Constexpr[int],
+    kind: cutlass.Constexpr[Kind | None],
     gather: cutlass.Constexpr[bool],
+    scatter: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     _ll_kernel(
         inp, out, bufs, mc_bufs, slot_bytes, pad, mc_pad, counters, abort_flag,
-        rank, n_vec, per_block, timeout_ns, out_stride, world_size, kind, gather,
+        rank, n_vec, per_block, timeout_ns, out_stride, scale, scale_ptr,
+        world_size, kind, gather, scatter,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
 @functools.cache
-def _ll(world_size: int, kind: int, gather: bool, device: int) -> Launcher:
-    types = (Int64,) * 9 + (Int32, Int32, Int32, Int64, Int64, Int32)
-    return Launcher(_launch_ll, types, world_size, kind, gather)
+def _ll(
+    world_size: int, kind: Kind | None, gather: bool, scatter: bool, device: int
+) -> Launcher:
+    types = (Int64,) * 9 + (Int32,) * 3 + (Int64,) * 4 + (Int32,)
+    return Launcher(_launch_ll, types, world_size, kind, gather, scatter)
 
 
 def _launch(
@@ -216,6 +259,7 @@ def _launch(
     out: int,
     nbytes: int,
     out_stride: int,
+    scale: tuple[int, int],
     ws: Workspace,
     rank: int,
     world_size: int,
@@ -229,7 +273,7 @@ def _launch(
     launch(
         stream, inp, out, ws.ll, ws.mc_ll, ll_slot_bytes(ws, world_size),
         ws.pad, ws.mc_pad, ws.counters.data_ptr(), ws.abort_flag.data_ptr(), rank,
-        n_vec, per_block, timeout_ns, out_stride, blocks,
+        n_vec, per_block, timeout_ns, out_stride, *scale, blocks,
     )  # fmt: skip
 
 
@@ -242,7 +286,7 @@ def ll_all_reduce(
     inp: int,
     out: int,
     nbytes: int,
-    dtype: torch.dtype,
+    red: Reduction,
     ws: Workspace,
     *,
     rank: int,
@@ -256,8 +300,38 @@ def ll_all_reduce(
     ``nbytes`` must be a multiple of 16 and at most ll_slot_bytes. All ranks of
     the group must call it with the same ``nbytes``.
     """
-    launch = _ll(world_size, DTYPES[dtype], False, device)
-    _launch(launch, inp, out, nbytes, 0, ws, rank, world_size, stream, timeout_ns)
+    launch = _ll(world_size, red.kind, False, False, device)
+    scale, scale_ptr, _keep = red.scale_args(device)
+    _launch(
+        launch, inp, out, nbytes, 0, (scale, scale_ptr), ws, rank, world_size,
+        stream, timeout_ns,
+    )  # fmt: skip
+
+
+def ll_reduce_scatter(
+    inp: int,
+    out: int,
+    nbytes: int,
+    red: Reduction,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Launch the LL kernel for a reduce-scatter.
+
+    ``inp`` holds ``world_size`` parts of ``nbytes``, and ``out`` gets the
+    reduction of part ``rank``. ``world_size * nbytes`` must fit one LL slot.
+    """
+    launch = _ll(world_size, red.kind, False, True, device)
+    scale, scale_ptr, _keep = red.scale_args(device)
+    _launch(
+        launch, inp, out, nbytes, 0, (scale, scale_ptr), ws, rank, world_size,
+        stream, timeout_ns,
+    )  # fmt: skip
 
 
 def ll_all_gather(
@@ -277,5 +351,8 @@ def ll_all_gather(
     ``out`` gets the part of rank ``r`` at ``out + r * nbytes``. ``nbytes`` must
     be a multiple of 16 and at most ll_slot_bytes.
     """
-    launch = _ll(world_size, 0, True, device)
-    _launch(launch, inp, out, nbytes, nbytes, ws, rank, world_size, stream, timeout_ns)
+    launch = _ll(world_size, None, True, False, device)
+    _launch(
+        launch, inp, out, nbytes, nbytes, (0, 0), ws, rank, world_size, stream,
+        timeout_ns,
+    )  # fmt: skip

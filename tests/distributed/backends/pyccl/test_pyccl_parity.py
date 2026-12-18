@@ -21,7 +21,7 @@ from tests.distributed.backends.nccl._world import world_size
 
 from torchpyimpl.distributed import symmetric_memory as symm_mem
 from torchpyimpl.distributed.backends.pyccl._model import Algo, ALGORITHMS, Op
-from torchpyimpl.distributed.backends.pyccl.kernels._ops import DTYPES, VEC_BYTES
+from torchpyimpl.distributed.backends.pyccl.kernels._ops import VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import ll_slot_bytes
 
 
@@ -36,9 +36,21 @@ pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
 _K, _M = 1 << 10, 1 << 20
 SIZES = (20, 48, 4 * _K, 64 * _K, 768 * _K, 3 * _M, 8 * _M)
 FLOATS = (torch.float32, torch.bfloat16, torch.float16, torch.float64)
-REDUCE_DTYPES = (*FLOATS, torch.int32, torch.int64, torch.uint8)
+INTS = (torch.int8, torch.uint8, torch.int32, torch.uint32, torch.int64, torch.uint64)
+REDUCE_DTYPES = (*FLOATS, *INTS, torch.bool, torch.complex64)
 MOVE_DTYPES = (torch.float32, torch.bfloat16, torch.uint8, torch.float64)
-OPS = ("sum", "avg", "min", "max", "product", "premul_sum")
+OPS = ("sum", "avg", "min", "max", "product", "premul_sum", "premul_tensor")
+SUMS = frozenset({"sum", "avg", "premul_sum", "premul_tensor"})
+SCALED = frozenset({"avg", "premul_sum", "premul_tensor"})
+MULTIMEM: dict[torch.dtype, frozenset[str]] = {
+    torch.float32: SUMS,
+    torch.float64: SUMS,
+    torch.complex64: SUMS,
+    torch.bfloat16: SUMS | {"min", "max"},
+    torch.float16: SUMS | {"min", "max"},
+    **{t: frozenset({"sum", "avg", "min", "max"}) for t in INTS[2:]},
+    torch.bool: frozenset({"sum", "min", "max", "product"}),
+}
 MODEL_KEY = {
     "all_reduce": Op.ALLREDUCE,
     "reduce_scatter_tensor": Op.REDUCE_SCATTER,
@@ -75,7 +87,9 @@ class Ctx:
     def values(self, case: Case, numel: int, seed: int, rank: int = -1) -> torch.Tensor:
         rank = self.rank if rank < 0 else rank
         g = torch.Generator().manual_seed(seed * 1009 + rank)
-        if case.reduce_op == "product":
+        if case.dtype == torch.bool:
+            t = torch.randint(0, 2, (numel,), generator=g)
+        elif case.reduce_op == "product":
             t = torch.randint(1, 3, (numel,), generator=g)
         elif case.dtype == torch.uint8:
             t = torch.randint(0, 4, (numel,), generator=g)
@@ -97,6 +111,8 @@ class Ctx:
 def _reduce_op(case: Case) -> dist.ReduceOp:
     if case.reduce_op == "premul_sum":
         return dist._make_nccl_premul_sum(0.5)
+    if case.reduce_op == "premul_tensor":
+        return dist._make_nccl_premul_sum(torch.tensor(0.5, device="cuda"))
     return getattr(dist.ReduceOp, (case.reduce_op or "sum").upper())
 
 
@@ -343,7 +359,7 @@ def _cases(spec: Spec) -> Iterator[Case]:
     ops = OPS if spec.reduces else (None,)
     for op in ops:
         for dtype in dtypes:
-            if op == "premul_sum" and dtype not in FLOATS:
+            if not _valid(op, dtype):
                 continue
             for nbytes in SIZES:
                 if nbytes % dtype.itemsize:
@@ -352,17 +368,32 @@ def _cases(spec: Spec) -> Iterator[Case]:
                     yield Case(spec.name, dtype, nbytes, symmetric, op)
 
 
+def _valid(op: str | None, dtype: torch.dtype) -> bool:
+    if op is None:
+        return True
+    if dtype.is_complex:
+        return op in SUMS
+    if dtype == torch.bool:
+        return op not in SUMS - {"sum"}
+    return dtype in FLOATS or not op.startswith("premul")
+
+
 def covered(ctx: Ctx, case: Case) -> bool:
     n = case.nbytes
-    whole = n > 0 and n % VEC_BYTES == 0
-    summed = case.reduce_op == "sum" and case.dtype in DTYPES
+    if n == 0 or n % VEC_BYTES:
+        return False
+    multimem = case.reduce_op in MULTIMEM.get(case.dtype, frozenset())
+    floating = case.dtype.is_floating_point or case.dtype.is_complex
+    in_place = multimem and not (floating and case.reduce_op in SCALED)
     name = case.op_name.removeprefix("coalesced ")
     if name == "all_reduce":
-        return summed and whole
+        return n <= ctx.ll_slot or multimem
     if name == "all_gather_into_tensor":
-        return whole and n <= ctx.ll_slot
+        return n <= ctx.ll_slot
     if name == "reduce_scatter_tensor":
-        return summed and whole and (ctx.ws * n <= ctx.staging or case.symmetric)
+        total = ctx.ws * n
+        fits = total <= ctx.staging or (case.symmetric and in_place)
+        return total <= ctx.ll_slot or (multimem and fits)
     return False
 
 

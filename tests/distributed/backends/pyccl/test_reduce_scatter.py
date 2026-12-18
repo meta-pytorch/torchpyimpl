@@ -20,6 +20,7 @@ from tests.distributed.backends.pyccl.test_allreduce import (
     _forced,
     _input,
     _kernel_calls,
+    _ll_bytes,
     _TOL,
 )
 
@@ -29,6 +30,7 @@ from torchpyimpl.distributed import symmetric_memory as symm_mem
 pytestmark = [pytest.mark.multi_gpu, pytest.mark.multicast]
 
 _RS = "reduce_scatter"
+_LL_RS = "ll_reduce_scatter"
 
 
 def _check(out: torch.Tensor, rank: int, ws: int, seed: int) -> None:
@@ -46,9 +48,13 @@ def _staged_numel(dtype: torch.dtype) -> int:
 
 
 @dist_worker(backend="pyccl")
-def _sums(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
+def _sums(rank: int, ws: int, dtype: torch.dtype, mode: str, algo: str) -> None:
     per_vec = 16 // dtype.itemsize
-    sizes = [per_vec, 1000 * per_vec, _staged_numel(dtype)]
+    if algo == "ll":
+        largest = _ll_bytes() // (ws * dtype.itemsize)
+        sizes = [per_vec, 64 * per_vec, largest - largest % per_vec]
+    else:
+        sizes = [per_vec, 1000 * per_vec, _staged_numel(dtype)]
     inps = [torch.empty(ws * n, dtype=dtype, device="cuda") for n in sizes]
     outs = [torch.empty(n, dtype=dtype, device="cuda") for n in sizes]
 
@@ -69,10 +75,10 @@ def _sums(rank: int, ws: int, dtype: torch.dtype, mode: str) -> None:
 
     for inp, source in zip(inps, inputs(0), strict=True):
         inp.copy_(source)
-    with _forced("reduce_scatter", "staged"), _kernel_calls() as calls:
+    with _forced("reduce_scatter", algo), _kernel_calls() as calls:
         graph = run(mode, ops)
     check(0, outs)
-    assert calls == [_RS] * len(sizes)
+    assert calls == [_LL_RS if algo == "ll" else _RS] * len(sizes)
     if graph is not None:
         bases = [len(sizes) * r for r in range(1, REPLAYS + 1)]
         results = replay(graph, [inputs(b) for b in bases], inps, outs)
@@ -113,8 +119,7 @@ def _no_kernel(rank: int, ws: int) -> None:
     cases = [
         (3, torch.float32, dist.ReduceOp.SUM),
         (too_large, torch.float32, dist.ReduceOp.SUM),
-        (1024, torch.float32, dist.ReduceOp.MAX),
-        (1024, torch.float64, dist.ReduceOp.SUM),
+        (_ll_bytes() // (4 * ws) + 4, torch.float32, dist.ReduceOp.MAX),
     ]
     for seed, (n, dtype, op) in enumerate(cases):
         inp = _input(rank, ws * n, dtype, seed).cuda()
@@ -128,7 +133,7 @@ def _no_kernel(rank: int, ws: int) -> None:
             dist.reduce_scatter_tensor(out, inp)
         cm.wait()
         _check(out, rank, ws, 9)
-    assert calls == [_RS]
+    assert calls == [_LL_RS]
 
 
 @dist_worker(backend="pyccl")
@@ -141,9 +146,12 @@ def _alignment_differs(rank: int, ws: int) -> None:
     out = out_base[1:] if misaligned else out_base[:n]
     inp.copy_(_input(rank, ws * n, torch.float32, 4))
     with _kernel_calls() as calls:
-        dist.reduce_scatter_tensor(out, inp)
-    _check(out, rank, ws, 4)
-    assert calls == [_RS]
+        for algo in ("ll", "staged"):
+            out.zero_()
+            with _forced("reduce_scatter", algo):
+                dist.reduce_scatter_tensor(out, inp)
+            _check(out, rank, ws, 4)
+    assert calls == [_LL_RS, _RS]
 
 
 @dist_worker(backend="pyccl")
@@ -185,13 +193,14 @@ def _back_to_back(rank: int, ws: int) -> None:
     assert not wrong, wrong
 
 
+@pytest.mark.parametrize("algo", ["ll", "staged"])
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str
 )
-def test_reduce_scatter(dtype: torch.dtype, mode: str) -> None:
+def test_reduce_scatter(dtype: torch.dtype, mode: str, algo: str) -> None:
     ws = world_size()
-    mp.spawn(_sums, args=(ws, store_path(), dtype, mode), nprocs=ws)
+    mp.spawn(_sums, args=(ws, store_path(), dtype, mode, algo), nprocs=ws)
 
 
 @pytest.mark.parametrize("mode", MODES)
