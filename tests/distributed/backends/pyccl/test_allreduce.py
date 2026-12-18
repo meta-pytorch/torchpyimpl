@@ -49,6 +49,7 @@ _KERNELS = (
     "reduce_scatter",
     "staged_all_gather",
     "staged_broadcast",
+    "staged_scatter",
     "symmetric_all_gather",
     "symmetric_broadcast",
     "two_shot_all_reduce",

@@ -63,6 +63,7 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
 from torchpyimpl.distributed.backends.pyccl.kernels.staged import (
     staged_all_gather,
     staged_broadcast,
+    staged_scatter,
     symmetric_all_gather,
     symmetric_broadcast,
 )
@@ -111,7 +112,7 @@ _MAX_VECS = 1 << 30
 
 _ROOTED = (Op.BROADCAST, Op.REDUCE, Op.GATHER)
 _CHUNKED = (Op.SCATTER, Op.ALL_TO_ALL)
-_STAGED = (Op.BROADCAST,)
+_STAGED = (Op.BROADCAST, Op.GATHER, Op.SCATTER)
 
 
 @contextlib.contextmanager
@@ -964,7 +965,7 @@ class PyCCLBackend(BackendBase):
         nbytes = inp.numel() * inp.element_size()
         if not nbytes:
             return self._nvls_empty("gather", opts, inp, *outputs, result=outputs)
-        ws = self._ll_workspace(Op.GATHER, nbytes)
+        algo, ws, _ = self._route(Op.GATHER, nbytes)
         if ws is None:
             raise self._no_kernel("gather", inp)
         timeout_ns = self._trap_after_ns(opts.timeout)
@@ -978,7 +979,8 @@ class PyCCLBackend(BackendBase):
                 )
             dst = 0 if flat is None else flat.data_ptr()
             where = self._where(stream, timeout_ns)
-            ll_gather(src.data_ptr(), dst, nbytes, ws, root=root, **where)
+            gather = ll_gather if algo == Algo.LL else staged_all_gather
+            gather(src.data_ptr(), dst, nbytes, ws, root=root, **where)
             if flat is not None:
                 torch._foreach_copy_([_bytes(o) for o in outputs], list(flat))
 
@@ -998,7 +1000,7 @@ class PyCCLBackend(BackendBase):
         nbytes = out.numel() * out.element_size()
         if not nbytes:
             return self._nvls_empty("scatter", opts, out, *inputs, result=[out])
-        ws = self._ll_workspace(Op.SCATTER, nbytes)
+        algo, ws, _ = self._route(Op.SCATTER, nbytes)
         if ws is None:
             raise self._no_kernel("scatter", out)
         timeout_ns = self._trap_after_ns(opts.timeout)
@@ -1008,7 +1010,8 @@ class PyCCLBackend(BackendBase):
             src = 0 if flat is None else flat.data_ptr()
             dst = _aligned(out, copy=False)
             where = self._where(stream, timeout_ns)
-            ll_scatter(src, dst.data_ptr(), nbytes, ws, root=root, **where)
+            send = ll_scatter if algo == Algo.LL else staged_scatter
+            send(src, dst.data_ptr(), nbytes, ws, root=root, **where)
             if dst is not out:
                 out.copy_(dst)
 

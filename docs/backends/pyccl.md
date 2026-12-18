@@ -104,7 +104,9 @@ all ranks raise.
 | | `symmetric` | The same, with a tensor in symmetric memory that has a rendezvous on the group. |
 | `reduce` | `ll` | A reduction of `pynccl`. The tensor has whole 16-byte vectors and fits an LL slot. |
 | `gather` | `ll` | Any dtype. The input has whole 16-byte vectors and fits an LL slot. |
+| | `staged` | The same, at any size. |
 | `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
+| | `staged` | The same, at any size. |
 | `all_to_all_single`, `all_to_all` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
 | `barrier` | | Always. |
 
@@ -209,15 +211,16 @@ of a CUDA graph increases them.
   receive buffers.
 - *Reduce-scatter*: the first half of two-shot. Rank r keeps the sums of
   slice r locally.
-- *Staged copies* (all-gather and broadcast): barrier, then the writers
-  send their data to all ranks with `multimem.st`, then barrier.
-  All-gather writes the slice of each rank, broadcast writes from the
-  root. Then each rank copies from the staging buffer to the output. The
-  first barrier makes sure that all peers have completed their previous
-  kernel, so the staging buffer is free. A larger tensor runs as a series
-  of kernels, one for each part that fits the staging buffer. With an
-  output (or, for broadcast, a tensor) in symmetric memory, the kernel
-  writes to its multicast address, and there is no copy.
+- *Staged copies* (all-gather, gather, broadcast and scatter): barrier,
+  then the writers send their data to all ranks with `multimem.st`, then
+  barrier. All-gather and gather write the slice of each rank, broadcast
+  and scatter write from the root. Then each rank (for gather, only the
+  root) copies from the staging buffer to the output. The first barrier
+  makes sure that all peers have completed their previous kernel, so the
+  staging buffer is free. A larger tensor runs as a series of kernels, one
+  for each part that fits the staging buffer. With an output (or, for
+  broadcast, a tensor) in symmetric memory, the kernel writes to its
+  multicast address, and there is no copy.
 - *Barrier*: one block does one barrier. The host then waits for the
   stream.
 
@@ -277,7 +280,7 @@ a capture.
 | `kernels/_reduce.py` | The reductions: `Reduction`, `multimem.ld_reduce` for each kind, local reductions, factors |
 | `kernels/_sync.py` | Barriers and flag waits |
 | `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
-| `kernels/staged.py` | Staged and symmetric all-gather and broadcast |
+| `kernels/staged.py` | Staged all-gather, gather, broadcast and scatter. Symmetric all-gather and broadcast |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
@@ -294,21 +297,27 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   example `all_gather_object`, send one int64 size, so they raise too.
 - A reduction that multimem can not do, on a tensor that does not fit an
   LL slot. Reductions of float8 dtypes have no kernel.
+- Reduce and all-to-all on a tensor that does not fit an LL slot. These ops
+  have only the LL kernel. An LL slot is the LL receive buffers divided by
+  two times the world size. In a one-shot reduce, only the root reads with
+  `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
+  16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
 - Reduce-scatter on an input that does not fit the staging buffer, unless
   the input is in symmetric memory with a rendezvous on the group.
-- Reduce, gather, scatter and all-to-all on a tensor that does not fit an
-  LL slot. These ops have only the LL kernel. An LL slot is the LL receive
-  buffers divided by two times the world size.
-- `all_to_all_single` with unequal splits, `send` and `recv`. These ops
-  have no NVLS kernel yet.
+- `all_to_all_single` with unequal splits. The splits are local to each
+  rank, so the ranks can not agree on an algorithm without one more
+  collective.
+- `send` and `recv`. NCCL keeps messages in flight between each pair of
+  ranks in its buffers. A kernel with less buffer space can stop a program
+  that runs on NCCL, for example when both ranks send first.
 
 Other limitations:
 
 - On 8 H100s, the multicast stores of one GPU reach about 90 GB/s in the
   staged kernels. More blocks, more loads in flight and weak stores did
-  not change this. Thus, above the LL range, broadcast is slower than in
-  NCCL. All-gather that is not in symmetric memory is slower than in NCCL
-  from shards of about 1 MiB.
+  not change this. Thus, above the LL range, broadcast, gather and scatter
+  are slower than in NCCL. All-gather that is not in symmetric memory is
+  slower than in NCCL from shards of about 1 MiB.
 - Launch overhead: if you install `apache-tvm-ffi`, the backend calls the
   kernels through TVM-FFI, at about 3 us. If not, it uses the default path
   of CuTeDSL, at 15-50 us.
@@ -350,8 +359,8 @@ scatter and all-to-all):
 | scatter | 11.8 / 8.6 | 12.2 / 9.0 | 12.9 / - | 17.2 / - |
 | all_to_all_single | 12.4 / 8.9 | 14.0 / 10.2 | 15.9 / - | 24.2 / - |
 
-A dash marks a size that does not fit an LL slot. There, the op raises
-`NotImplementedError`.
+A dash marks a size that does not fit an LL slot. There, scatter uses the
+staged kernel, and all-to-all raises `NotImplementedError`.
 
 With an output in symmetric memory, all-gather takes 37.3 us for a 1 MiB
 shard and 101.6 us for a 4 MiB shard. NCCL takes 48.6 us and 124.2 us.

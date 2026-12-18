@@ -37,52 +37,87 @@ def _sizes(ws: int) -> list[int]:
 def _staged(rank: int, ws: int, mode: str) -> None:
     odd = rank % 2 == 1
     sizes = _sizes(ws)
-    shards = [_place(torch.zeros(n, device="cuda"), odd) for n in sizes]
-    list_shards = [torch.zeros(n, device="cuda") for n in sizes]
-    outs = [_place(torch.zeros(ws * n, device="cuda"), odd) for n in sizes]
-    lists = [[torch.zeros(n, device="cuda") for _ in range(ws)] for n in sizes]
-    bcasts = [_place(torch.zeros(ws * n, device="cuda"), odd) for n in sizes]
-    targets = [*shards, *list_shards, *bcasts]
-    outputs = [*outs, *(o for os in lists for o in os), *bcasts]
     k = len(sizes)
+
+    def zeros(n: int, misaligned: bool = odd) -> torch.Tensor:
+        return _place(torch.zeros(n, device="cuda"), misaligned)
+
+    shards = [zeros(n) for n in sizes]
+    list_shards = [zeros(n, False) for n in sizes]
+    gather_shards = [zeros(n, False) for n in sizes]
+    scatter_parts = [[zeros(n, False) for _ in range(ws)] for n in sizes]
+    bcasts = [zeros(ws * n) for n in sizes]
+    outs = [zeros(ws * n) for n in sizes]
+    lists = [[zeros(n, False) for _ in range(ws)] for n in sizes]
+    gathered = [[zeros(n) for _ in range(ws)] for n in sizes]
+    scattered = [zeros(n) for n in sizes]
+    targets = [
+        *shards, *list_shards, *gather_shards, *bcasts,
+        *(p for ps in scatter_parts for p in ps),
+    ]  # fmt: skip
+    outputs = [
+        *outs, *bcasts, *scattered,
+        *(o for os in lists for o in os), *(g for gs in gathered for g in gs),
+    ]  # fmt: skip
 
     def inputs(seed: int) -> list[torch.Tensor]:
         mine = [_values(rank, n, seed + i) for i, n in enumerate(sizes)]
         full = [_values(rank, ws * n, seed + i) for i, n in enumerate(sizes)]
-        return [*mine, *mine, *full]
+        parts = [
+            _values(100 + r, n, seed + i)
+            for i, n in enumerate(sizes)
+            for r in range(ws)
+        ]
+        return [*mine, *mine, *mine, *full, *parts]
 
     def ops(async_op: bool) -> list[dist.Work | None]:
         works = []
         for i in range(k):
+            root = i % ws
+            mine = rank == root
             works.append(
                 dist.all_gather_into_tensor(outs[i], shards[i], async_op=async_op)
             )
             works.append(dist.all_gather(lists[i], list_shards[i], async_op=async_op))
-            works.append(dist.broadcast(bcasts[i], src=i % ws, async_op=async_op))
+            outs_i = gathered[i] if mine else None
+            works.append(
+                dist.gather(gather_shards[i], outs_i, dst=root, async_op=async_op)
+            )
+            works.append(dist.broadcast(bcasts[i], src=root, async_op=async_op))
+            ins = scatter_parts[i] if mine else None
+            works.append(dist.scatter(scattered[i], ins, src=root, async_op=async_op))
         return works
 
     def check(seed: int, results: list[torch.Tensor]) -> None:
-        flat, listed, bcast = (
-            results[:k],
-            results[k : k + k * ws],
-            results[k + k * ws :],
-        )
+        flat, bcast, scat = results[:k], results[k : 2 * k], results[2 * k : 3 * k]
+        listed = results[3 * k : 3 * k + k * ws]
+        gath = results[3 * k + k * ws :]
         for i, n in enumerate(sizes):
+            root = i % ws
             want = torch.cat([_values(r, n, seed + i) for r in range(ws)])
             assert torch.equal(flat[i], want)
             assert torch.equal(torch.cat(listed[i * ws : (i + 1) * ws]), want)
-            assert torch.equal(bcast[i], _values(i % ws, ws * n, seed + i))
+            if rank == root:
+                assert torch.equal(torch.cat(gath[i * ws : (i + 1) * ws]), want)
+            assert torch.equal(bcast[i], _values(root, ws * n, seed + i))
+            assert torch.equal(scat[i], _values(100 + rank, n, seed + i))
 
     for target, source in zip(targets, inputs(0), strict=True):
         target.copy_(source)
     with (
         _kernel_calls() as calls,
         _forced("all_gather", "staged"),
+        _forced("gather", "staged"),
         _forced("broadcast", "staged"),
+        _forced("scatter", "staged"),
     ):
         graph = run(mode, ops)
     check(0, outputs)
-    assert calls == ["staged_all_gather", "staged_all_gather", "staged_broadcast"] * k
+    names = [
+        "staged_all_gather", "staged_all_gather", "staged_all_gather",
+        "staged_broadcast", "staged_scatter",
+    ]  # fmt: skip
+    assert calls == names * k
     if graph is not None:
         seeds = [100 * r for r in range(1, REPLAYS + 1)]
         results = replay(graph, [inputs(s) for s in seeds], targets, outputs)
@@ -151,6 +186,7 @@ def _back_to_back(rank: int, ws: int) -> None:
     kinds = {
         "all_gather": ("all_gather", "staged"),
         "broadcast": ("broadcast", "staged"),
+        "scatter": ("scatter", "staged"),
         "one_shot": ("allreduce", "one_shot"),
         "two_shot": ("allreduce", "two_shot"),
         "reduce_scatter": ("reduce_scatter", "staged"),
@@ -170,6 +206,11 @@ def _back_to_back(rank: int, ws: int) -> None:
                 out = _values(rank, n, i)
                 dist.broadcast(out, src=i % ws)
                 want = _values(i % ws, n, i)
+            elif kind == "scatter":
+                out = torch.empty(n, device="cuda")
+                ins = [_values(100 + r, n, i) for r in range(ws)]
+                dist.scatter(out, ins if rank == i % ws else None, src=i % ws)
+                want = _values(100 + rank, n, i)
             elif kind == "reduce_scatter":
                 out = torch.empty(n, device="cuda")
                 dist.reduce_scatter_tensor(out, _values(rank, ws * n, i))

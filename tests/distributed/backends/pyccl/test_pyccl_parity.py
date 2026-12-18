@@ -396,11 +396,11 @@ def covered(ctx: Ctx, case: Case) -> bool:
         return True
     if n == 0 or n % VEC_BYTES:
         return False
-    if case.op_name == "broadcast":
+    if case.op_name in ("broadcast", "gather", "scatter"):
         return True
-    if case.op_name in ("reduce", "gather"):
+    if case.op_name == "reduce":
         return n <= ctx.ll_slot
-    if case.op_name in ("scatter", "all_to_all_single", "all_to_all"):
+    if case.op_name in ("all_to_all_single", "all_to_all"):
         return ctx.ws * n <= ctx.ll_slot
     multimem = case.reduce_op in MULTIMEM.get(case.dtype, frozenset())
     floating = case.dtype.is_floating_point or case.dtype.is_complex
