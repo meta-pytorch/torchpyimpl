@@ -43,6 +43,11 @@ class Op(StrEnum):
     ALLREDUCE = "allreduce"
     ALL_GATHER = "all_gather"
     REDUCE_SCATTER = "reduce_scatter"
+    BROADCAST = "broadcast"
+    REDUCE = "reduce"
+    GATHER = "gather"
+    SCATTER = "scatter"
+    ALL_TO_ALL = "all_to_all"
 
 
 class Algo(StrEnum):
@@ -73,6 +78,11 @@ ALGORITHMS: dict[Op, tuple[Algo, ...]] = {
     Op.ALLREDUCE: (Algo.LL, Algo.ONE_SHOT, Algo.TWO_SHOT, Algo.TWO_SHOT_SYMMETRIC),
     Op.ALL_GATHER: (Algo.LL,),
     Op.REDUCE_SCATTER: (Algo.LL, Algo.STAGED, Algo.SYMMETRIC),
+    Op.BROADCAST: (Algo.LL,),
+    Op.REDUCE: (Algo.LL,),
+    Op.GATHER: (Algo.LL,),
+    Op.SCATTER: (Algo.LL,),
+    Op.ALL_TO_ALL: (Algo.LL,),
 }
 
 IN_PLACE: dict[Op, Algo] = {
@@ -148,6 +158,21 @@ H100_X8: dict[Op, dict[Algo, Curve]] = {
         Algo.SYMMETRIC: Curve([(4 * _K, 9.6), (16 * _K, 10.2), (64 * _K, 12.1),
                                (256 * _K, 20.6), (512 * _K, 28.7), (2 * _M, 64.4),
                                (8 * _M, 200.8)]),
+    },
+    Op.BROADCAST: {
+        Algo.LL: Curve([(_K, 6.0), (16 * _K, 5.8), (64 * _K, 6.0), (256 * _K, 9.8)]),
+    },
+    Op.REDUCE: {
+        Algo.LL: Curve([(_K, 6.3), (16 * _K, 6.4), (64 * _K, 7.1), (256 * _K, 11.0)]),
+    },
+    Op.GATHER: {
+        Algo.LL: Curve([(_K, 9.8), (16 * _K, 10.2), (64 * _K, 15.0), (256 * _K, 20.0)]),
+    },
+    Op.SCATTER: {
+        Algo.LL: Curve([(_K, 8.7), (4 * _K, 8.9), (16 * _K, 9.3), (32 * _K, 9.7)]),
+    },
+    Op.ALL_TO_ALL: {
+        Algo.LL: Curve([(_K, 8.9), (4 * _K, 9.2), (16 * _K, 10.0), (32 * _K, 12.9)]),
     },
 }  # fmt: skip
 

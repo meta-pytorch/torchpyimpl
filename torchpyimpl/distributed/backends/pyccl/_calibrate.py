@@ -44,8 +44,15 @@ SIZES: dict[Op, list[int]] = {
     Op.ALLREDUCE: [4 * _K, 64 * _K, 256 * _K, _M, 4 * _M, 16 * _M],
     Op.ALL_GATHER: [_K, 16 * _K, 64 * _K, 256 * _K, _M],
     Op.REDUCE_SCATTER: [_K, 4 * _K, 16 * _K, 32 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
+    Op.BROADCAST: [_K, 16 * _K, 64 * _K, 256 * _K],
+    Op.REDUCE: [_K, 16 * _K, 64 * _K, 256 * _K],
+    Op.GATHER: [_K, 16 * _K, 64 * _K, 256 * _K],
+    Op.SCATTER: [_K, 4 * _K, 16 * _K, 32 * _K],
+    Op.ALL_TO_ALL: [_K, 4 * _K, 16 * _K, 32 * _K],
 }
-_SCALED = frozenset({Op.ALL_GATHER, Op.REDUCE_SCATTER})
+_SCALED = frozenset(
+    {Op.ALL_GATHER, Op.REDUCE_SCATTER, Op.GATHER, Op.SCATTER, Op.ALL_TO_ALL}
+)
 _ITERS = 20
 _REPLAYS = 3
 
@@ -154,8 +161,27 @@ def _op(
         return lambda: dist.all_gather_into_tensor(
             floats(out, n * nbytes), floats(src, nbytes), group=group
         )
-    return lambda: dist.reduce_scatter_tensor(
-        floats(out, nbytes), floats(src, n * nbytes), group=group
+    if op == Op.REDUCE_SCATTER:
+        return lambda: dist.reduce_scatter_tensor(
+            floats(out, nbytes), floats(src, n * nbytes), group=group
+        )
+    if op == Op.BROADCAST:
+        return lambda: dist.broadcast(floats(src, nbytes), group=group, group_src=0)
+    if op == Op.REDUCE:
+        return lambda: dist.reduce(floats(src, nbytes), group=group, group_dst=0)
+    root = group.rank() == 0
+    chunks = list(floats(out, n * nbytes).chunk(n))
+    if op == Op.GATHER:
+        return lambda: dist.gather(
+            floats(src, nbytes), chunks if root else None, group=group, group_dst=0
+        )
+    if op == Op.SCATTER:
+        parts = list(floats(src, n * nbytes).chunk(n))
+        return lambda: dist.scatter(
+            floats(out, nbytes), parts if root else None, group=group, group_src=0
+        )
+    return lambda: dist.all_to_all_single(
+        floats(out, n * nbytes), floats(src, n * nbytes), group=group
     )
 
 

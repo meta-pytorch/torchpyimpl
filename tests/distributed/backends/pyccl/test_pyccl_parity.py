@@ -55,6 +55,13 @@ MODEL_KEY = {
     "all_reduce": Op.ALLREDUCE,
     "reduce_scatter_tensor": Op.REDUCE_SCATTER,
     "all_gather_into_tensor": Op.ALL_GATHER,
+    "broadcast": Op.BROADCAST,
+    "reduce": Op.REDUCE,
+    "gather": Op.GATHER,
+    "scatter": Op.SCATTER,
+    "all_to_all_single": Op.ALL_TO_ALL,
+    "all_to_all_single uneven": Op.ALL_TO_ALL,
+    "all_to_all": Op.ALL_TO_ALL,
 }
 
 
@@ -380,8 +387,14 @@ def _valid(op: str | None, dtype: torch.dtype) -> bool:
 
 def covered(ctx: Ctx, case: Case) -> bool:
     n = case.nbytes
+    if case.op_name == "barrier":
+        return True
     if n == 0 or n % VEC_BYTES:
         return False
+    if case.op_name in ("broadcast", "reduce", "gather"):
+        return n <= ctx.ll_slot
+    if case.op_name in ("scatter", "all_to_all_single", "all_to_all"):
+        return ctx.ws * n <= ctx.ll_slot
     multimem = case.reduce_op in MULTIMEM.get(case.dtype, frozenset())
     floating = case.dtype.is_floating_point or case.dtype.is_complex
     in_place = multimem and not (floating and case.reduce_op in SCALED)

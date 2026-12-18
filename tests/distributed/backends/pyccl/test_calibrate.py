@@ -116,6 +116,15 @@ def _different_models_raise(rank: int, ws: int, path: str) -> None:
         dist.new_group(backend="pyccl")
 
 
+@dist_worker(backend="pyccl")
+def _calibrates_a_subgroup(rank: int, ws: int) -> None:
+    ranks = list(range(ws // 2, ws))
+    pg = dist.new_group(ranks, backend="pyccl")
+    if rank in ranks:
+        assert calibrate(pg) is dist.get_backend_impl(pg)._model
+        dist.destroy_process_group(pg)
+
+
 def test_calibrate() -> None:
     ws = world_size()
     mp.spawn(_calibrates, args=(ws, store_path()), nprocs=ws)
@@ -138,3 +147,8 @@ def test_ranks_with_different_models_raise(tmp_path: Path) -> None:
     ws = world_size()
     path = str(tmp_path / "model.json")
     mp.spawn(_different_models_raise, args=(ws, store_path(), path), nprocs=ws)
+
+
+def test_calibrate_a_subgroup_without_rank_0() -> None:
+    ws = world_size()
+    mp.spawn(_calibrates_a_subgroup, args=(ws, store_path()), nprocs=ws)

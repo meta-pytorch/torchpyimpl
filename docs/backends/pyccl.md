@@ -3,9 +3,10 @@
 `torchpyimpl.distributed.backends.pyccl` is a process group backend for GPUs
 that share multicast memory (NVLink SHARP), for example H100 or B200
 NVSwitch systems. Its collectives are CuTeDSL kernels on memory from
-`torchpyimpl.distributed.symmetric_memory`: all-reduce, all-gather and
-reduce-scatter. An op that has no NVLS kernel for its arguments raises
-`NotImplementedError` (see [Limitations](#limitations)).
+`torchpyimpl.distributed.symmetric_memory`: all-reduce, all-gather,
+reduce-scatter, broadcast, reduce, gather, scatter, all-to-all and barrier.
+An op that has no NVLS kernel for its arguments raises `NotImplementedError`
+(see [Limitations](#limitations)).
 
 ## Usage
 
@@ -77,11 +78,12 @@ dist.init_process_group("pyccl", pg_options=opts, device_id=device)
 
 To force an algorithm, set `TORCHPYIMPL_PYCCL_ALGOS` to the same value on
 every rank, for example `allreduce=two_shot,reduce_scatter=staged`. The keys
-are `allreduce`, `all_gather` and `reduce_scatter`. The backend uses a
-forced algorithm only when the op can use it. All ranks of a group must
-select the same algorithms. When a group starts, its ranks compare their
-curves and forced algorithms. If they are not the same, or if a rank can not
-read the file, all ranks raise.
+are `allreduce`, `all_gather`, `reduce_scatter`, `broadcast`, `reduce`,
+`gather`, `scatter` and `all_to_all`. The backend uses a forced algorithm
+only when the op can use it. All ranks of a group must select the same
+algorithms. When a group starts, its ranks compare their curves and forced
+algorithms. If they are not the same, or if a rank can not read the file,
+all ranks raise.
 
 ## Ops on NVLS
 
@@ -95,6 +97,12 @@ read the file, all ranks raise.
 | `reduce_scatter_tensor` | `ll` | A reduction of `pynccl`. The shard has whole 16-byte vectors, and the full input fits an LL slot. |
 | | `staged` | A reduction that multimem can do. The input fits the staging buffer. |
 | | `symmetric` | A reduction that multimem can do, with an input in symmetric memory that has a rendezvous on the group, at any size. |
+| `broadcast` | `ll` | Any dtype. The tensor has whole 16-byte vectors and fits an LL slot. |
+| `reduce` | `ll` | A reduction of `pynccl`. The tensor has whole 16-byte vectors and fits an LL slot. |
+| `gather` | `ll` | Any dtype. The input has whole 16-byte vectors and fits an LL slot. |
+| `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
+| `all_to_all_single`, `all_to_all` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
+| `barrier` | | Always. |
 
 An op with empty tensors does not start a kernel. It gives a completed
 work. It does not synchronize the ranks, thus it is not a barrier. NCCL does
@@ -165,12 +173,24 @@ not race with a fast peer. The epochs are in device memory, so each replay
 of a CUDA graph increases them.
 
 **Kernels.**
-- *LL* (all-reduce, all-gather and reduce-scatter): Each block writes its
-  part of the input with `multimem.st`. The data goes into the slot of its
-  rank in the LL receive buffer of all ranks. Then it sets one flag, waits
-  for the flags of all ranks, and reduces (or copies) the slots locally. For
-  reduce-scatter, the block writes its part of each slice, and reduces only
-  the slice of its rank. This is one round of synchronization. The op parity
+- *LL*: Each block writes its part of the input with `multimem.st`. The data
+  goes into the slot of its rank in the LL receive buffer of all ranks. Then
+  it sets one flag, waits for the flags of all ranks, and reduces (or
+  copies) the slots locally. This is one round of synchronization. A mode
+  selects the op:
+  - all-reduce and reduce: all ranks write, and each rank (or only the
+    root) reduces all slots;
+  - reduce-scatter: all ranks write all slices, and each rank reduces
+    only its slice;
+  - all-gather and gather: all ranks write, and each rank (or only the
+    root) copies all slots;
+  - broadcast and scatter: only the root writes, and each rank copies the
+    slot of the root (for scatter, only its slice);
+  - all-to-all: all ranks write all slices, and each rank copies its
+    slice from the slot of each rank.
+
+  The output of gather and the inputs of scatter and `all_to_all` are lists
+  of tensors. The backend copies them through one flat buffer. The op parity
   selects one of two receive buffers, so the kernel needs no closing
   barrier. A rank writes op e only after all peers set the flag of op e-1,
   so all peers have completed op e-2.
@@ -185,6 +205,8 @@ of a CUDA graph increases them.
   receive buffers.
 - *Reduce-scatter*: the first half of two-shot. Rank r keeps the sums of
   slice r locally.
+- *Barrier*: one block does one barrier. The host then waits for the
+  stream.
 
 **Routing.** Each op makes a list of the algorithms that it can use, and
 the cost model selects the fastest. If the list is empty, the op raises
@@ -262,9 +284,11 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   receive buffers divided by two times the world size.
 - Reduce-scatter on an input that does not fit the staging buffer, unless
   the input is in symmetric memory with a rendezvous on the group.
-- These ops have no NVLS kernel yet: `broadcast`, `reduce`, `gather`,
-  `scatter`, `all_to_all`, `all_to_all_single`, `send`, `recv`, `barrier`,
-  and the list forms of `all_gather` and `reduce_scatter`.
+- Broadcast, reduce, gather, scatter and all-to-all on a tensor that does
+  not fit an LL slot. These ops have only the LL kernel.
+- `all_to_all_single` with unequal splits, `send`, `recv`, and the list
+  forms of `all_gather` and `reduce_scatter`. These ops have no NVLS kernel
+  yet.
 
 Other limitations:
 
@@ -296,6 +320,21 @@ NCCL gets to about 355 GB/s.
 In eager mode, all backends are host-bound below about 1 MiB. `nccl` uses
 about 30-45 us for each op, and `pyccl` uses about 80-100 us. Of this time,
 the c10d PyBackend dispatch uses about 22 us.
+
+For the LL ops, CUDA graph replays give these device times in us, `nccl` /
+`pyccl`. The size is the size of the tensor of one rank (one split for
+scatter and all-to-all):
+
+| Op | 1 KiB | 16 KiB | 64 KiB | 256 KiB |
+|---|---|---|---|---|
+| broadcast | 11.5 / 5.7 | 13.6 / 5.7 | 15.0 / 5.8 | 15.3 / 8.7 |
+| reduce | 10.7 / 6.4 | 13.1 / 6.3 | 13.8 / 6.5 | 13.9 / 10.6 |
+| gather | 11.7 / 8.8 | 11.6 / 9.2 | 12.2 / 9.3 | 16.6 / 12.0 |
+| scatter | 11.8 / 8.6 | 12.2 / 9.0 | 12.9 / - | 17.2 / - |
+| all_to_all_single | 12.4 / 8.9 | 14.0 / 10.2 | 15.9 / - | 24.2 / - |
+
+A dash marks a size that does not fit an LL slot. There, the op raises
+`NotImplementedError`.
 
 ## Testing
 

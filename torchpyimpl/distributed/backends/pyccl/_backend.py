@@ -26,7 +26,11 @@ from torchpyimpl.distributed.backends._compat import BackendBase
 from torchpyimpl.distributed.backends._watchdog import Failure, OpWatch
 from torchpyimpl.distributed.backends._work import Work
 from torchpyimpl.distributed.backends.nccl._bootstrap import resolve_device
-from torchpyimpl.distributed.backends.nccl._types import check_tensor, single_tensor
+from torchpyimpl.distributed.backends.nccl._types import (
+    check_tensor,
+    nccl_view,
+    single_tensor,
+)
 from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Workspace
 from torchpyimpl.distributed.backends.pyccl._model import (
     Algo,
@@ -38,6 +42,7 @@ from torchpyimpl.distributed.backends.pyccl._model import (
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels._reduce import Reduction, reduction
+from torchpyimpl.distributed.backends.pyccl.kernels._sync import barrier
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
 from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
     reduce_scatter,
@@ -47,7 +52,12 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_all_gather,
     ll_all_reduce,
+    ll_all_to_all,
+    ll_broadcast,
+    ll_gather,
+    ll_reduce,
     ll_reduce_scatter,
+    ll_scatter,
     ll_slot_bytes,
 )
 from torchpyimpl.distributed.symmetric_memory import _symm_mem
@@ -92,6 +102,9 @@ _SHRINK_ABORT = 0x01
 
 _WORKSPACE_BYTES = 4 << 20
 _MAX_VECS = 1 << 30
+
+_ROOTED = (Op.BROADCAST, Op.REDUCE, Op.GATHER)
+_CHUNKED = (Op.SCATTER, Op.ALL_TO_ALL)
 
 
 @contextlib.contextmanager
@@ -711,11 +724,7 @@ class PyCCLBackend(BackendBase):
         }[algo]
 
         def kernel(stream: int) -> None:
-            # The kernel needs 16-byte aligned addresses. Only a view at an
-            # unaligned offset gets the two extra copies. clone() keeps the
-            # dense layout, and the kernel reads the elements in storage order.
-            aligned = tensor.data_ptr() % VEC_BYTES == 0
-            buf = tensor if aligned else tensor.clone()
+            buf = _aligned(tensor)
             all_reduce(
                 buf.data_ptr(),
                 buf.data_ptr(),
@@ -728,7 +737,7 @@ class PyCCLBackend(BackendBase):
                 stream=stream,
                 timeout_ns=timeout_ns,
             )
-            if not aligned:
+            if buf is not tensor:
                 tensor.copy_(buf)
 
         return self._nvls_launch("allreduce", opts, kernel, tensor)
@@ -855,18 +864,47 @@ class PyCCLBackend(BackendBase):
         self, tensors: Sequence[torch.Tensor], opts: BroadcastOptions
     ) -> Work:
         tensor = self._single(tensors, "broadcast")
+        nbytes = tensor.numel() * tensor.element_size()
         self._check_root(opts.rootRank, "broadcast")
-        if not tensor.numel():
+        if not nbytes:
             return self._nvls_empty("broadcast", opts, tensor)
-        raise self._no_kernel("broadcast", tensor)
+        ws = self._ll_workspace(Op.BROADCAST, nbytes)
+        if ws is None:
+            raise self._no_kernel("broadcast", tensor)
+        root, timeout_ns = opts.rootRank, self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            buf = _aligned(tensor)
+            where = self._where(stream, timeout_ns)
+            ll_broadcast(buf.data_ptr(), nbytes, ws, root=root, **where)
+            if buf is not tensor:
+                tensor.copy_(buf)
+
+        return self._nvls_launch("broadcast", opts, kernel, tensor)
 
     @_batchable
     def reduce(self, tensors: Sequence[torch.Tensor], opts: ReduceOptions) -> Work:
         tensor = self._single(tensors, "reduce")
+        nbytes = tensor.numel() * tensor.element_size()
         self._check_root(opts.rootRank, "reduce")
-        if not tensor.numel():
+        if not nbytes:
             return self._nvls_empty("reduce", opts, tensor)
-        raise self._no_kernel("reduce", tensor, reduce_op=opts.reduceOp)
+        found = self._reduction(tensor.dtype, opts.reduceOp, nbytes)
+        ws = None if found is None else self._ll_workspace(Op.REDUCE, nbytes)
+        if found is None or ws is None:
+            raise self._no_kernel("reduce", tensor, reduce_op=opts.reduceOp)
+        red: Reduction = found
+        root, timeout_ns = opts.rootRank, self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            buf = _aligned(tensor)
+            where = self._where(stream, timeout_ns)
+            ptr = buf.data_ptr()
+            ll_reduce(ptr, ptr, nbytes, red, ws, root=root, **where)
+            if buf is not tensor and self.rank() == root:
+                tensor.copy_(buf)
+
+        return self._nvls_launch("reduce", opts, kernel, tensor)
 
     @_batchable
     def gather(
@@ -879,9 +917,28 @@ class PyCCLBackend(BackendBase):
         root = opts.rootRank
         self._check_root(root, "gather")
         outputs = self._root_tensors(output_tensors, inp, root, "gather")
-        if not inp.numel():
+        nbytes = inp.numel() * inp.element_size()
+        if not nbytes:
             return self._nvls_empty("gather", opts, inp, *outputs, result=outputs)
-        raise self._no_kernel("gather", inp)
+        ws = self._ll_workspace(Op.GATHER, nbytes)
+        if ws is None:
+            raise self._no_kernel("gather", inp)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            src = _aligned(inp)
+            flat = None
+            if outputs:
+                flat = torch.empty(
+                    self.size(), nbytes, dtype=torch.uint8, device=self.device
+                )
+            dst = 0 if flat is None else flat.data_ptr()
+            where = self._where(stream, timeout_ns)
+            ll_gather(src.data_ptr(), dst, nbytes, ws, root=root, **where)
+            if flat is not None:
+                torch._foreach_copy_([_bytes(o) for o in outputs], list(flat))
+
+        return self._nvls_launch("gather", opts, kernel, inp, *outputs, result=outputs)
 
     @_batchable
     def scatter(
@@ -894,9 +951,24 @@ class PyCCLBackend(BackendBase):
         root = opts.rootRank
         self._check_root(root, "scatter")
         inputs = self._root_tensors(input_tensors, out, root, "scatter")
-        if not out.numel():
+        nbytes = out.numel() * out.element_size()
+        if not nbytes:
             return self._nvls_empty("scatter", opts, out, *inputs, result=[out])
-        raise self._no_kernel("scatter", out)
+        ws = self._ll_workspace(Op.SCATTER, nbytes)
+        if ws is None:
+            raise self._no_kernel("scatter", out)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            flat = torch.cat([_bytes(t) for t in inputs]) if inputs else None
+            src = 0 if flat is None else flat.data_ptr()
+            dst = _aligned(out, copy=False)
+            where = self._where(stream, timeout_ns)
+            ll_scatter(src, dst.data_ptr(), nbytes, ws, root=root, **where)
+            if dst is not out:
+                out.copy_(dst)
+
+        return self._nvls_launch("scatter", opts, kernel, out, *inputs, result=[out])
 
     @_batchable
     def alltoall(
@@ -914,14 +986,34 @@ class PyCCLBackend(BackendBase):
         for t in tensors:
             check_tensor(t, self.device)
         first = input_tensors[0]
-        same = all(
-            t.dtype == first.dtype and t.numel() == first.numel() for t in tensors
+        ws = None
+        if all(t.dtype == first.dtype and t.numel() == first.numel() for t in tensors):
+            nbytes = first.numel() * first.element_size()
+            if not nbytes:
+                return self._nvls_empty(
+                    "alltoall", opts, *tensors, result=list(output_tensors)
+                )
+            ws = self._ll_workspace(Op.ALL_TO_ALL, nbytes)
+        if ws is None:
+            raise self._no_kernel("alltoall", *input_tensors)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            flat_in = torch.cat([_bytes(t) for t in input_tensors])
+            flat_out = torch.empty_like(flat_in)
+            where = self._where(stream, timeout_ns)
+            ll_all_to_all(flat_in.data_ptr(), flat_out.data_ptr(), nbytes, ws, **where)
+            rows = list(flat_out.view(self.size(), -1))
+            torch._foreach_copy_([_bytes(o) for o in output_tensors], rows)
+
+        return self._nvls_launch(
+            "alltoall",
+            opts,
+            kernel,
+            *input_tensors,
+            *output_tensors,
+            result=list(output_tensors),
         )
-        if same and not first.numel():
-            return self._nvls_empty(
-                "alltoall", opts, *tensors, result=list(output_tensors)
-            )
-        raise self._no_kernel("alltoall", *input_tensors)
 
     @_batchable
     def all_to_all_single(
@@ -934,6 +1026,7 @@ class PyCCLBackend(BackendBase):
     ) -> Work:
         check_tensor(input, self.device)
         check_tensor(output, self.device)
+        ws = None
         if not output_split_sizes and not input_split_sizes:
             rows = input.size(0) if input.dim() else 1
             out_rows = output.size(0) if output.dim() else 1
@@ -948,13 +1041,43 @@ class PyCCLBackend(BackendBase):
                     f"pyccl all_to_all_single: dim 0 ({rows} and {out_rows}) does "
                     f"not divide equally across group size {self.size()}"
                 )
-            if not input.numel():
+            nbytes = input.numel() * input.element_size() // self.size()
+            if not nbytes:
                 return self._nvls_empty("all_to_all_single", opts, input, output)
-        raise self._no_kernel("all_to_all_single", input)
+            ws = self._ll_workspace(Op.ALL_TO_ALL, nbytes)
+        if ws is None:
+            raise self._no_kernel("all_to_all_single", input)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            src = _aligned(input)
+            dst = _aligned(output, copy=False)
+            where = self._where(stream, timeout_ns)
+            ll_all_to_all(src.data_ptr(), dst.data_ptr(), nbytes, ws, **where)
+            if dst is not output:
+                output.copy_(dst)
+
+        return self._nvls_launch("all_to_all_single", opts, kernel, input, output)
 
     @_batchable
     def barrier(self, opts: BarrierOptions) -> Work:
-        raise self._no_kernel("barrier")
+        ws = self._ws()
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            barrier(
+                ws.counters.data_ptr(),
+                ws.mc_pad,
+                ws.pad,
+                ws.abort_flag.data_ptr(),
+                self.rank(),
+                self.size(),
+                self.device.index,
+                stream,
+                timeout_ns,
+            )
+
+        return self._nvls_launch("barrier", opts, kernel, sync_host=True)
 
     def _nvls_launch(
         self,
@@ -1054,10 +1177,29 @@ class PyCCLBackend(BackendBase):
             return None
         return reduction(dtype, op, self.size())
 
+    def _where(self, stream: int, timeout_ns: int) -> dict[str, int]:
+        return {
+            "rank": self.rank(),
+            "world_size": self.size(),
+            "device": self.device.index,
+            "stream": stream,
+            "timeout_ns": timeout_ns,
+        }
+
+    def _ll_workspace(self, op: Op, nbytes: int) -> Workspace | None:
+        ws = self._ws()
+        if nbytes <= 0 or nbytes % VEC_BYTES:
+            return None
+        algo = self._model.choose(op, nbytes, self._candidates(op, nbytes, ws))
+        return ws if algo == Algo.LL else None
+
     def _candidates(
         self, op: Op, nbytes: int, ws: Workspace, multimem: bool = True
     ) -> list[Algo]:
         slot = ll_slot_bytes(ws, self.size())
+        if op in _ROOTED or op in _CHUNKED:
+            used = nbytes if op in _ROOTED else self.size() * nbytes
+            return [Algo.LL] if used <= slot else []
         if op == Op.ALLREDUCE:
             one_shot = [Algo.ONE_SHOT] if nbytes <= ws.nbytes else []
             ll = [Algo.LL] if nbytes <= slot else []
@@ -1114,6 +1256,21 @@ class PyCCLBackend(BackendBase):
             if backend is self:
                 return group
         raise RuntimeError("pyccl: this backend belongs to no process group")
+
+
+def _aligned(tensor: torch.Tensor, copy: bool = True) -> torch.Tensor:
+    # The kernels need 16-byte aligned addresses. Only a view at an unaligned
+    # offset gets a copy. clone() keeps the dense layout, and the kernels read
+    # the elements in storage order. For an output, copy=False gives an empty
+    # buffer of the same layout.
+    if tensor.data_ptr() % VEC_BYTES == 0:
+        return tensor
+    return tensor.clone() if copy else torch.empty_like(tensor)
+
+
+def _bytes(tensor: torch.Tensor) -> torch.Tensor:
+    view = nccl_view(tensor)
+    return view.as_strided((view.numel(),), (1,)).view(torch.uint8)
 
 
 def _backend_options(
