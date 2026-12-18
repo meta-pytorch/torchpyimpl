@@ -163,7 +163,7 @@ def _no_kernel(rank: int, ws: int) -> None:
     with no_kernel():
         dist.scatter(torch.zeros(3, device="cuda"), ins if rank == 0 else None, src=0)
     with no_kernel():
-        dist.reduce(_values(rank, large, 5), dst=0)
+        dist.reduce(_values(rank, large, 5), dst=0, op=dist.ReduceOp.PRODUCT)
     t = _values(rank, _N, 7)
     dist.broadcast(t, src=ws - 1)
     assert torch.equal(t, _values(ws - 1, _N, 7))

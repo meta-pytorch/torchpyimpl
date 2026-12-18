@@ -408,9 +408,9 @@ def covered(ctx: Ctx, case: Case) -> bool:
         return False
     if case.op_name in ("broadcast", "gather", "scatter"):
         return True
-    if case.op_name == "reduce":
-        return n <= ctx.ll_slot
     multimem = case.reduce_op in MULTIMEM.get(case.dtype, frozenset())
+    if case.op_name == "reduce":
+        return n <= ctx.ll_slot or multimem
     name = case.op_name.removeprefix("coalesced ")
     if name == "all_reduce":
         return n <= ctx.ll_slot or multimem
