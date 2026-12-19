@@ -19,6 +19,7 @@ from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
 from tests.distributed.backends.pyccl.test_allreduce import (
     _forced,
     _kernel_calls,
+    _ll_bytes,
     _staging_bytes,
 )
 from tests.distributed.backends.pyccl.test_ll_collectives import _place, _values
@@ -121,6 +122,65 @@ def _staged(rank: int, ws: int, mode: str) -> None:
     if graph is not None:
         seeds = [100 * r for r in range(1, REPLAYS + 1)]
         results = replay(graph, [inputs(s) for s in seeds], targets, outputs)
+        for seed, result in zip(seeds, results, strict=True):
+            check(seed, result)
+
+
+_REDUCTIONS = [
+    (dist.ReduceOp.SUM, torch.float32),
+    (dist.ReduceOp.AVG, torch.float32),
+    (dist.ReduceOp.MAX, torch.bfloat16),
+    (dist.ReduceOp.SUM, torch.int32),
+]
+
+
+@dist_worker(backend="pyccl")
+def _reduce(rank: int, ws: int, mode: str) -> None:
+    sizes = [4096, _ll_bytes() + 16, _staging_bytes() + 16]
+    cases = [
+        (nbytes // dtype.itemsize, op, dtype, (i * len(_REDUCTIONS) + j) % ws)
+        for i, nbytes in enumerate(sizes)
+        for j, (op, dtype) in enumerate(_REDUCTIONS)
+    ]
+    tensors = [
+        _place(torch.zeros(n, dtype=dtype, device="cuda"), rank % 2 == c % 2)
+        for c, (n, _, dtype, _) in enumerate(cases)
+    ]
+
+    def inputs(seed: int) -> list[torch.Tensor]:
+        return [
+            _values(rank, n, seed + c).to(dtype)
+            for c, (n, _, dtype, _) in enumerate(cases)
+        ]
+
+    def ops(async_op: bool) -> list[dist.Work | None]:
+        return [
+            dist.reduce(t, dst=root, op=op, async_op=async_op)
+            for t, (_, op, _, root) in zip(tensors, cases, strict=True)
+        ]
+
+    def check(seed: int, results: list[torch.Tensor]) -> None:
+        for c, (n, op, dtype, root) in enumerate(cases):
+            if rank != root:
+                assert torch.equal(results[c], _values(rank, n, seed + c).to(dtype))
+                continue
+            every = torch.stack([_values(r, n, seed + c).to(dtype) for r in range(ws)])
+            if op == dist.ReduceOp.MAX:
+                assert torch.equal(results[c], every.amax(0))
+            elif op == dist.ReduceOp.AVG:
+                torch.testing.assert_close(results[c], every.sum(0) / ws)
+            else:
+                assert torch.equal(results[c], every.sum(0).to(dtype))
+
+    for target, source in zip(tensors, inputs(0), strict=True):
+        target.copy_(source)
+    with _kernel_calls() as calls, _forced("reduce", "two_shot"):
+        graph = run(mode, ops)
+    check(0, tensors)
+    assert calls == ["two_shot_reduce"] * len(cases)
+    if graph is not None:
+        seeds = [100 * r for r in range(1, REPLAYS + 1)]
+        results = replay(graph, [inputs(s) for s in seeds], tensors, tensors)
         for seed, result in zip(seeds, results, strict=True):
             check(seed, result)
 
@@ -234,6 +294,11 @@ def _spawn(fn: object, *args: object) -> None:
 @pytest.mark.parametrize("mode", MODES)
 def test_staged_ops(mode: str) -> None:
     _spawn(_staged, mode)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_staged_reduce(mode: str) -> None:
+    _spawn(_reduce, mode)
 
 
 @pytest.mark.parametrize("mode", MODES)

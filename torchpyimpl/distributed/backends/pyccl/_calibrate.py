@@ -45,7 +45,7 @@ SIZES: dict[Op, list[int]] = {
     Op.ALL_GATHER: [_K, 16 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
     Op.REDUCE_SCATTER: [_K, 4 * _K, 16 * _K, 32 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
     Op.BROADCAST: [_K, 16 * _K, 64 * _K, 256 * _K, _M, 4 * _M, 16 * _M],
-    Op.REDUCE: [_K, 16 * _K, 64 * _K, 256 * _K],
+    Op.REDUCE: [_K, 16 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
     Op.GATHER: [_K, 16 * _K, 64 * _K, 256 * _K, _M, 4 * _M],
     Op.SCATTER: [_K, 4 * _K, 16 * _K, 32 * _K, 256 * _K, _M],
     Op.ALL_TO_ALL: [_K, 4 * _K, 16 * _K, 32 * _K, 256 * _K, _M, 4 * _M],
