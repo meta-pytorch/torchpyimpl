@@ -69,6 +69,16 @@ MODEL_KEY = {
 }
 
 
+P2P = (
+    "barrier",
+    "send_recv",
+    "batch_isend_irecv",
+    "all_to_all_single",
+    "all_to_all_single uneven",
+    "all_to_all",
+)
+
+
 @dataclass(frozen=True)
 class Case:
     op_name: str
@@ -390,7 +400,7 @@ def _valid(op: str | None, dtype: torch.dtype) -> bool:
 
 def covered(ctx: Ctx, case: Case) -> bool:
     n = case.nbytes
-    if case.op_name in ("barrier", "send_recv", "batch_isend_irecv"):
+    if case.op_name in P2P:
         return True
     if n == 0 or n % VEC_BYTES:
         return False
@@ -398,8 +408,6 @@ def covered(ctx: Ctx, case: Case) -> bool:
         return True
     if case.op_name == "reduce":
         return n <= ctx.ll_slot
-    if case.op_name in ("all_to_all_single", "all_to_all"):
-        return ctx.ws * n <= ctx.ll_slot
     multimem = case.reduce_op in MULTIMEM.get(case.dtype, frozenset())
     name = case.op_name.removeprefix("coalesced ")
     if name == "all_reduce":

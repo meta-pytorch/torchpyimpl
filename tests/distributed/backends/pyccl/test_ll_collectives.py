@@ -141,7 +141,7 @@ def _all_to_all(rank: int, ws: int, mode: str) -> None:
     with _kernel_calls() as calls:
         graph = run(mode, ops)
     check(0, [*outs, *list_outs])
-    assert calls == ["ll_all_to_all"] * 3
+    assert calls == ["ll_all_to_all", "ll_all_to_all", "p2p_table"]
     if graph is not None:
         seeds = list(range(1, REPLAYS + 1))
         results = replay(
@@ -154,7 +154,6 @@ def _all_to_all(rank: int, ws: int, mode: str) -> None:
 @dist_worker(backend="pyccl")
 def _no_kernel(rank: int, ws: int) -> None:
     large = _ll_bytes() // 4 + 4
-    per_rank = _ll_bytes() // (4 * ws) + 4
     no_kernel = functools.partial(
         pytest.raises, NotImplementedError, match="no NVLS kernel"
     )
@@ -165,13 +164,6 @@ def _no_kernel(rank: int, ws: int) -> None:
         dist.scatter(torch.zeros(3, device="cuda"), ins if rank == 0 else None, src=0)
     with no_kernel():
         dist.reduce(_values(rank, large, 5), dst=0)
-    out = torch.zeros(ws * per_rank, device="cuda")
-    with no_kernel():
-        dist.all_to_all_single(out, _values(rank, ws * per_rank, 6))
-    splits = [_N + 4 * ((rank + p) % 2) for p in range(ws)]
-    out = torch.zeros(sum(splits), device="cuda")
-    with no_kernel():
-        dist.all_to_all_single(out, _values(rank, sum(splits), 3), splits, splits)
     t = _values(rank, _N, 7)
     dist.broadcast(t, src=ws - 1)
     assert torch.equal(t, _values(ws - 1, _N, 7))

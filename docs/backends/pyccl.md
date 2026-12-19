@@ -107,7 +107,9 @@ all ranks raise.
 | | `staged` | The same, at any size. |
 | `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
 | | `staged` | The same, at any size. |
-| `all_to_all_single`, `all_to_all` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
+| `all_to_all_single` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
+| | `p2p` | Any dtype, splits and size. With unequal splits, the op always uses this algorithm. |
+| `all_to_all` | `p2p` | Any dtype and sizes. |
 | `send`, `recv` | `p2p` | Any dtype and size. |
 | `barrier` | | Always. |
 
@@ -196,11 +198,11 @@ of a CUDA graph increases them.
   - all-to-all: all ranks write all slices, and each rank copies its
     slice from the slot of each rank.
 
-  The output of gather and the inputs of scatter and `all_to_all` are lists
-  of tensors. The backend copies them through one flat buffer. The op parity
-  selects one of two receive buffers, so the kernel needs no closing
-  barrier. A rank writes op e only after all peers set the flag of op e-1,
-  so all peers have completed op e-2.
+  The output of gather and the inputs of scatter are lists of tensors. The
+  backend copies them through one flat buffer. The op parity selects one of
+  two receive buffers, so the kernel needs no closing barrier. A rank writes
+  op e only after all peers set the flag of op e-1, so all peers have
+  completed op e-2.
 - *One-shot*: copy into the staging buffer, barrier, `multimem.ld_reduce`
   of the full input, barrier.
 - *Two-shot* (HT): copy into the staging buffer, barrier. Rank r reads the
@@ -224,20 +226,22 @@ of a CUDA graph increases them.
   for each part that fits the staging buffer. With an output (or, for
   broadcast, a tensor) in symmetric memory, the kernel writes to its
   multicast address, and there is no copy.
-- *P2P* (send and recv): in its symmetric memory, each rank has receive
-  slots for each peer: 16 channels of 2 slots of 128 KiB. A message moves
-  in pieces of one slot, and piece i uses channel i modulo 16. The sender
-  writes a piece into the next slot of the channel on the receiver, with
-  normal stores over NVLink. Then it increases a ready counter on the
-  receiver. The receiver waits for this counter, copies the piece out and
-  increases an ack counter on the sender. The sender writes into a slot
-  only after the receiver has copied the previous piece in that slot. The
-  sequence numbers of the channels are in device memory, so each replay
-  of a CUDA graph continues them. The kernel moves whole 16-byte vectors
-  if the tensor is aligned, and single bytes for the remainder. The
-  kernel has at most one block for each SM, so that all its blocks run at
-  the same time. With fewer blocks than channels, a block serves its
-  channels one after the other.
+- *P2P* (send, recv and all-to-all): in its symmetric memory, each rank
+  has receive slots for each peer: 16 channels of 2 slots of 128 KiB. A
+  message moves in pieces of one slot, and piece i uses channel i modulo
+  16. The sender writes a piece into the next slot of the channel on the
+  receiver, with normal stores over NVLink. Then it increases a ready
+  counter on the receiver. The receiver waits for this counter, copies the
+  piece out and increases an ack counter on the sender. The sender writes
+  into a slot only after the receiver has copied the previous piece in
+  that slot. The sequence numbers of the channels are in device memory, so
+  each replay of a CUDA graph continues them. The kernel moves whole
+  16-byte vectors if the tensor is aligned, and single bytes for the
+  remainder. The kernel has at most one block for each SM, so that all its
+  blocks run at the same time. With fewer blocks than channels, a block
+  serves its channels one after the other. For all-to-all, the kernel has
+  one group of blocks for each peer and direction, and one group that
+  copies the split of the rank locally.
 - *Barrier*: one block does one barrier. The host then waits for the
   stream.
 
@@ -245,7 +249,9 @@ of a CUDA graph increases them.
 the cost model selects the fastest. If the list is empty, the op raises
 `NotImplementedError`. The decision uses only arguments that are the same
 on all ranks, and the symmetric-memory promise. It does not use local state
-such as alignment. Thus all ranks raise, or no rank raises. The backend
+such as alignment. Thus all ranks raise, or no rank raises. The sizes of
+the list form of all-to-all and of unequal splits can be different on
+each rank. Thus these ops always use the P2P kernel. The backend
 copies a misaligned tensor through an aligned buffer.
 
 **Cost model.** For each op and algorithm, a curve gives the device time of
@@ -304,7 +310,7 @@ a capture.
 | `kernels/_sync.py` | Barriers and flag waits |
 | `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
 | `kernels/staged.py` | Staged all-gather, gather, broadcast and scatter. Symmetric all-gather and broadcast |
-| `kernels/p2p.py` | P2P kernel for send and recv |
+| `kernels/p2p.py` | P2P kernel for send, recv and all-to-all |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
@@ -349,7 +355,7 @@ scatter and all-to-all):
 | all_to_all_single | 12.4 / 8.9 | 14.0 / 10.2 | 15.9 / - | 24.2 / - |
 
 A dash marks a size that does not fit an LL slot. There, scatter uses the
-staged kernel, and all-to-all raises `NotImplementedError`.
+staged kernel, and all-to-all uses the P2P kernel.
 
 For send and recv, CUDA graph replays give these times in us, `nccl` /
 `pyccl`. In *pair*, each even rank sends to the next rank. In *ring*, each
@@ -362,6 +368,16 @@ rank sends to the next rank and receives from the previous rank in one
 | ring | 13.6 / 13.8 | 30.7 / 21.8 | 65.6 / 37.3 | 226.2 / 108.7 | 826.8 / 403.6 |
 
 At 64 MiB, one pair moves 206 GB/s, and NCCL moves 131 GB/s.
+
+For `all_to_all_single`, CUDA graph replays give these times in us,
+`nccl` / `pyccl`, at the size of the input of one rank. The unequal splits
+are different from the equal splits by up to 16 bytes. Up to splits of
+32 KiB, equal splits use the LL kernel:
+
+| Splits | 64 KiB | 1 MiB | 4 MiB | 16 MiB | 64 MiB |
+|---|---|---|---|---|---|
+| equal | 14.0 / 9.7 | 20.0 / 18.0 | 32.4 / 29.9 | 79.1 / 80.7 | 220.5 / 251.6 |
+| unequal | 13.8 / 16.0 | 20.9 / 21.7 | 33.9 / 31.7 | 82.4 / 84.5 | 220.7 / 254.0 |
 
 With an output in symmetric memory, all-gather takes 37.3 us for a 1 MiB
 shard and 101.6 us for a 4 MiB shard. NCCL takes 48.6 us and 124.2 us.
@@ -378,14 +394,11 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   example `all_gather_object`, send one int64 size, so they raise too.
 - A reduction that multimem can not do, on a tensor that does not fit an
   LL slot. Reductions of float8 dtypes have no kernel.
-- Reduce and all-to-all on a tensor that does not fit an LL slot. These ops
-  have only the LL kernel. An LL slot is the LL receive buffers divided by
-  two times the world size. In a one-shot reduce, only the root reads with
+- Reduce on a tensor that does not fit an LL slot. This op has only the
+  LL kernel. An LL slot is the LL receive buffers divided by two times the
+  world size. In a one-shot reduce, only the root reads with
   `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
   16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
-- `all_to_all_single` with unequal splits. The splits are local to each
-  rank, so the ranks can not agree on an algorithm without one more
-  collective.
 
 Other limitations:
 
@@ -399,6 +412,8 @@ Other limitations:
   shard, 512 KiB on 8 ranks. For a 4 MiB shard on 8 H100s, it takes
   241.5 us. NCCL takes 118.1 us, and pyccl in symmetric memory takes
   107.1 us.
+- All-to-all is slower than in NCCL from about 16 MiB for each rank. At
+  64 MiB on 8 H100s, it takes 251.6 us, and NCCL takes 220.5 us.
 - A send completes before the matching recv starts only if the message
   fits the free receive slots of the pair, 4 MiB. A larger send waits for
   the recv. NCCL can keep more data in flight. Thus a program that sends
