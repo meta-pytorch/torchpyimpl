@@ -4,9 +4,9 @@
 that share multicast memory (NVLink SHARP), for example H100 or B200
 NVSwitch systems. Its collectives are CuTeDSL kernels on memory from
 `torchpyimpl.distributed.symmetric_memory`: all-reduce, all-gather,
-reduce-scatter, broadcast, reduce, gather, scatter, all-to-all and barrier.
-An op that has no NVLS kernel for its arguments raises `NotImplementedError`
-(see [Limitations](#limitations)).
+reduce-scatter, broadcast, reduce, gather, scatter, all-to-all, send, recv
+and barrier. An op that has no NVLS kernel for its arguments raises
+`NotImplementedError` (see [Limitations](#limitations)).
 
 ## Usage
 
@@ -108,6 +108,7 @@ all ranks raise.
 | `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
 | | `staged` | The same, at any size. |
 | `all_to_all_single`, `all_to_all` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
+| `send`, `recv` | `p2p` | Any dtype and size. |
 | `barrier` | | Always. |
 
 An op with empty tensors does not start a kernel. It gives a completed
@@ -223,6 +224,20 @@ of a CUDA graph increases them.
   for each part that fits the staging buffer. With an output (or, for
   broadcast, a tensor) in symmetric memory, the kernel writes to its
   multicast address, and there is no copy.
+- *P2P* (send and recv): in its symmetric memory, each rank has receive
+  slots for each peer: 16 channels of 2 slots of 128 KiB. A message moves
+  in pieces of one slot, and piece i uses channel i modulo 16. The sender
+  writes a piece into the next slot of the channel on the receiver, with
+  normal stores over NVLink. Then it increases a ready counter on the
+  receiver. The receiver waits for this counter, copies the piece out and
+  increases an ack counter on the sender. The sender writes into a slot
+  only after the receiver has copied the previous piece in that slot. The
+  sequence numbers of the channels are in device memory, so each replay
+  of a CUDA graph continues them. The kernel moves whole 16-byte vectors
+  if the tensor is aligned, and single bytes for the remainder. The
+  kernel has at most one block for each SM, so that all its blocks run at
+  the same time. With fewer blocks than channels, a block serves its
+  channels one after the other.
 - *Barrier*: one block does one barrier. The host then waits for the
   stream.
 
@@ -263,6 +278,12 @@ order, so all ranks run the kernels in the same order. If an op in a batch
 raises, for example because it has no kernel, the backend keeps the error.
 It raises the error at `end_coalescing`, as `pynccl` does.
 
+Send and recv in a batch do not start immediately. The backend keeps them
+until `end_coalescing` or the next collective of the batch. Then it starts
+one P2P kernel for all of them. In this kernel, each group of blocks serves
+one peer in one direction. All sends and recvs of the batch move at the same
+time. Thus a ring of large messages in `batch_isend_irecv` does not stop.
+
 **Streams and graphs.** NVLS kernels use the same workspace. Thus a kernel
 on a different stream from the previous kernel first waits for the previous
 kernel. During a CUDA graph capture, the kernel does not wait. Thus a graph
@@ -276,56 +297,17 @@ a capture.
 | Module | Contents |
 |---|---|
 | `_options.py` | `PyCCLOptions` |
-| `_buffers.py` | `Workspace`: signal pad, staging buffer, LL receive buffers, counters, abort flag |
+| `_buffers.py` | `Workspace`: signal pad, staging buffer, LL receive buffers, P2P receive slots, counters, abort flag |
 | `kernels/_launch.py` | `Launcher`: compiles one time, calls through TVM-FFI if it is installed |
-| `kernels/_ops.py` | Helpers for 16-byte vectors from CuTeDSL and NVVM operations: loads, stores, multimem stores |
+| `kernels/_ops.py` | Helpers for 16-byte vectors from CuTeDSL and NVVM operations: loads, stores, multimem stores, block-wide OR |
 | `kernels/_reduce.py` | The reductions: `Reduction`, `multimem.ld_reduce` for each kind, local reductions, factors |
 | `kernels/_sync.py` | Barriers and flag waits |
 | `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
 | `kernels/staged.py` | Staged all-gather, gather, broadcast and scatter. Symmetric all-gather and broadcast |
+| `kernels/p2p.py` | P2P kernel for send and recv |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
-
-## Limitations
-
-The ops in this list raise `NotImplementedError`. Use the `pynccl` or
-`nccl` backend for them, on a second group with the same ranks.
-
-- All ops on GPUs without multicast memory (NVLink SHARP). On these GPUs,
-  the creation of the group raises `RuntimeError`.
-- Tensors that are not a whole number of 16-byte vectors, for example 3
-  float32 elements. The object collectives of `torch.distributed`, for
-  example `all_gather_object`, send one int64 size, so they raise too.
-- A reduction that multimem can not do, on a tensor that does not fit an
-  LL slot. Reductions of float8 dtypes have no kernel.
-- Reduce and all-to-all on a tensor that does not fit an LL slot. These ops
-  have only the LL kernel. An LL slot is the LL receive buffers divided by
-  two times the world size. In a one-shot reduce, only the root reads with
-  `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
-  16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
-- `all_to_all_single` with unequal splits. The splits are local to each
-  rank, so the ranks can not agree on an algorithm without one more
-  collective.
-- `send` and `recv`. NCCL keeps messages in flight between each pair of
-  ranks in its buffers. A kernel with less buffer space can stop a program
-  that runs on NCCL, for example when both ranks send first.
-
-Other limitations:
-
-- On 8 H100s, the multicast stores of one GPU reach about 90 GB/s in the
-  staged kernels. More blocks, more loads in flight and weak stores did
-  not change this. Thus, above the LL range, broadcast, gather and scatter
-  are slower than in NCCL. All-gather that is not in symmetric memory is
-  slower than in NCCL from shards of about 1 MiB.
-- Reduce-scatter that is not in symmetric memory is slower than in NCCL
-  from shards of about 1 MiB. Each kernel reduces only one part of each
-  shard, 512 KiB on 8 ranks. For a 4 MiB shard on 8 H100s, it takes
-  241.5 us. NCCL takes 118.1 us, and pyccl in symmetric memory takes
-  107.1 us.
-- Launch overhead: if you install `apache-tvm-ffi`, the backend calls the
-  kernels through TVM-FFI, at about 3 us. If not, it uses the default path
-  of CuTeDSL, at 15-50 us.
 
 ## Performance
 
@@ -369,8 +351,62 @@ scatter and all-to-all):
 A dash marks a size that does not fit an LL slot. There, scatter uses the
 staged kernel, and all-to-all raises `NotImplementedError`.
 
+For send and recv, CUDA graph replays give these times in us, `nccl` /
+`pyccl`. In *pair*, each even rank sends to the next rank. In *ring*, each
+rank sends to the next rank and receives from the previous rank in one
+`batch_isend_irecv`:
+
+| Pattern | 4 KiB | 1 MiB | 4 MiB | 16 MiB | 64 MiB |
+|---|---|---|---|---|---|
+| pair | 18.6 / 6.5 | 22.7 / 10.1 | 42.9 / 23.9 | 130.1 / 83.2 | 511.4 / 325.3 |
+| ring | 13.6 / 13.8 | 30.7 / 21.8 | 65.6 / 37.3 | 226.2 / 108.7 | 826.8 / 403.6 |
+
+At 64 MiB, one pair moves 206 GB/s, and NCCL moves 131 GB/s.
+
 With an output in symmetric memory, all-gather takes 37.3 us for a 1 MiB
 shard and 101.6 us for a 4 MiB shard. NCCL takes 48.6 us and 124.2 us.
+
+## Limitations
+
+The ops in this list raise `NotImplementedError`. Use the `pynccl` or
+`nccl` backend for them, on a second group with the same ranks.
+
+- All ops on GPUs without multicast memory (NVLink SHARP). On these GPUs,
+  the creation of the group raises `RuntimeError`.
+- Tensors that are not a whole number of 16-byte vectors, for example 3
+  float32 elements. The object collectives of `torch.distributed`, for
+  example `all_gather_object`, send one int64 size, so they raise too.
+- A reduction that multimem can not do, on a tensor that does not fit an
+  LL slot. Reductions of float8 dtypes have no kernel.
+- Reduce and all-to-all on a tensor that does not fit an LL slot. These ops
+  have only the LL kernel. An LL slot is the LL receive buffers divided by
+  two times the world size. In a one-shot reduce, only the root reads with
+  `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
+  16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
+- `all_to_all_single` with unequal splits. The splits are local to each
+  rank, so the ranks can not agree on an algorithm without one more
+  collective.
+
+Other limitations:
+
+- On 8 H100s, the multicast stores of one GPU reach about 90 GB/s in the
+  staged kernels. More blocks, more loads in flight and weak stores did
+  not change this. Thus, above the LL range, broadcast, gather and scatter
+  are slower than in NCCL. All-gather that is not in symmetric memory is
+  slower than in NCCL from shards of about 1 MiB.
+- Reduce-scatter that is not in symmetric memory is slower than in NCCL
+  from shards of about 1 MiB. Each kernel reduces only one part of each
+  shard, 512 KiB on 8 ranks. For a 4 MiB shard on 8 H100s, it takes
+  241.5 us. NCCL takes 118.1 us, and pyccl in symmetric memory takes
+  107.1 us.
+- A send completes before the matching recv starts only if the message
+  fits the free receive slots of the pair, 4 MiB. A larger send waits for
+  the recv. NCCL can keep more data in flight. Thus a program that sends
+  large messages on two ranks before they receive can stop on pyccl, but
+  not on NCCL. Put such exchanges in `batch_isend_irecv`.
+- Launch overhead: if you install `apache-tvm-ffi`, the backend calls the
+  kernels through TVM-FFI, at about 3 us. If not, it uses the default path
+  of CuTeDSL, at 15-50 us.
 
 ## Testing
 

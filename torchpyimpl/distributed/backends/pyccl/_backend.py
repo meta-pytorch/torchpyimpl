@@ -15,6 +15,7 @@ import os
 import time
 import weakref
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import cast, TYPE_CHECKING
 
 import torch
@@ -60,6 +61,12 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_scatter,
     ll_slot_bytes,
 )
+from torchpyimpl.distributed.backends.pyccl.kernels.p2p import (
+    p2p_single,
+    p2p_table,
+    RECV,
+    SEND,
+)
 from torchpyimpl.distributed.backends.pyccl.kernels.staged import (
     staged_all_gather,
     staged_broadcast,
@@ -73,7 +80,6 @@ from torchpyimpl.distributed.symmetric_memory._api import find_rendezvous
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
-    from datetime import timedelta
     from typing import Self
 
     from torch._C._distributed_c10d import (
@@ -115,6 +121,15 @@ _CHUNKED = (Op.SCATTER, Op.ALL_TO_ALL)
 _STAGED = (Op.BROADCAST, Op.GATHER, Op.SCATTER)
 
 
+@dataclass(frozen=True)
+class _P2POptions:
+    asyncOp: bool = True
+    timeout: timedelta = timedelta(0)
+
+
+_P2P = _P2POptions()
+
+
 @contextlib.contextmanager
 def _on_stream(device: int, stream: torch.cuda.Stream) -> Iterator[None]:
     prev_device = torch.cuda.current_device()
@@ -147,6 +162,7 @@ class _Batch:
     tensors: list[torch.Tensor] = field(default_factory=list)
     works: list[Work] = field(default_factory=list)
     error: Exception | None = None
+    p2p: list[tuple[int, int, torch.Tensor]] = field(default_factory=list)
 
 
 def _batchable[F: Callable[..., Work]](fn: F) -> F:
@@ -460,6 +476,7 @@ class PyCCLBackend(BackendBase):
         batch = self._batch
         if batch is None:
             raise RuntimeError("pyccl: end_coalescing without start_coalescing")
+        self._flush_p2p(batch)
         self._batch = None
         seq = self._next_seq()
         if len(batch.streams) == 1:
@@ -500,6 +517,7 @@ class PyCCLBackend(BackendBase):
         tensors: Sequence[torch.Tensor],
         result: list[torch.Tensor] | None,
     ) -> Work:
+        self._flush_p2p(batch)
         if batch.error is not None:
             return self._defer(batch, None)
         stream = self._op_stream(async_op)
@@ -621,11 +639,88 @@ class PyCCLBackend(BackendBase):
 
     @_batchable
     def send(self, tensors: Sequence[torch.Tensor], dstRank: int, tag: int) -> Work:
-        raise self._no_kernel("send", self._single(tensors, "send"))
+        tensor = self._single(tensors, "send")
+        return self._p2p(SEND, self._peer(dstRank, "send"), tensor, "send", [])
 
     @_batchable
     def recv(self, tensors: Sequence[torch.Tensor], srcRank: int, tag: int) -> Work:
-        raise self._no_kernel("recv", self._single(tensors, "recv"))
+        tensor = self._single(tensors, "recv")
+        peer = self._peer(srcRank, "recv")
+        return self._p2p(RECV, peer, tensor, "recv", [tensor])
+
+    def _peer(self, peer: int, op: str) -> int:
+        if not 0 <= peer < self.size() or peer == self.rank():
+            raise ValueError(
+                f"pyccl {op}: the peer must be another rank in [0, {self.size()}), "
+                f"got {peer}"
+            )
+        return peer
+
+    def _p2p(
+        self,
+        kind: int,
+        peer: int,
+        tensor: torch.Tensor,
+        op: str,
+        result: list[torch.Tensor],
+    ) -> Work:
+        batch = self._batch
+        if batch is not None:
+            self._failure.check()
+            if batch.error is not None:
+                return self._defer(batch, None)
+            batch.p2p.append((kind, peer, tensor))
+            batch.ops.append(op)
+            batch.tensors.append(tensor)
+            work = Work(
+                self._device,
+                self._stream,
+                None,
+                result,
+                self._failure.check,
+                stream_ordered=False,
+            )
+            batch.works.append(work)
+            return work
+        nbytes = tensor.numel() * tensor.element_size()
+        if not nbytes:
+            return self._nvls_empty(op, _P2P, tensor, result=result)
+        ws, timeout_ns = self._ws(), self._trap_after_ns(_P2P.timeout)
+
+        def kernel(stream: int) -> None:
+            where = self._where(stream, timeout_ns)
+            p2p_single(kind, peer, tensor.data_ptr(), nbytes, ws, **where)
+
+        return self._nvls_launch(op, _P2P, kernel, tensor, result=result)
+
+    def _flush_p2p(self, batch: _Batch) -> None:
+        pending, batch.p2p = batch.p2p, []
+        entries = [
+            (kind, peer, t.data_ptr(), t.numel() * t.element_size())
+            for kind, peer, t in pending
+            if t.numel()
+        ]
+        if batch.error is not None or not entries:
+            return
+        stream = self._op_stream(True)
+        try:
+            ws, timeout_ns = self._ws(), self._trap_after_ns(_P2P.timeout)
+
+            def kernel(s: int) -> None:
+                where = self._where(s, timeout_ns)
+                if len(entries) == 1:
+                    kind, peer, ptr, nbytes = entries[0]
+                    p2p_single(kind, peer, ptr, nbytes, ws, **where)
+                else:
+                    p2p_table(entries, ws, **where)
+
+            with _on_stream(self._device.index, stream):
+                self._nvls_enqueue(kernel)(stream.cuda_stream)
+        except Exception as e:
+            batch.error = e
+            return
+        if stream not in batch.streams:
+            batch.streams.append(stream)
 
     @property
     def supports_splitting(self) -> bool:
@@ -1129,12 +1224,25 @@ class PyCCLBackend(BackendBase):
     def _nvls_launch(
         self,
         op: str,
-        opts: _Options,
+        opts: _Options | _P2POptions,
         kernel: Callable[[int], None],
         *tensors: torch.Tensor,
         result: list[torch.Tensor] | None = None,
         sync_host: bool = False,
     ) -> Work:
+        if result is None:
+            result = [tensors[-1]] if tensors else []
+        return self._launch(
+            op,
+            opts.asyncOp,
+            self._nvls_enqueue(kernel),
+            tensors,
+            result=result,
+            sync_host=sync_host,
+            timeout=opts.timeout,
+        )
+
+    def _nvls_enqueue(self, kernel: Callable[[int], None]) -> Callable[[int], None]:
         def enqueue(stream: int) -> None:
             if torch.cuda.is_current_stream_capturing():
                 kernel(stream)
@@ -1147,22 +1255,12 @@ class PyCCLBackend(BackendBase):
             kernel(stream)
             self._nvls_done.record(current)
 
-        if result is None:
-            result = [tensors[-1]] if tensors else []
-        return self._launch(
-            op,
-            opts.asyncOp,
-            enqueue,
-            tensors,
-            result=result,
-            sync_host=sync_host,
-            timeout=opts.timeout,
-        )
+        return enqueue
 
     def _nvls_empty(
         self,
         op: str,
-        opts: _Options,
+        opts: _Options | _P2POptions,
         *tensors: torch.Tensor,
         result: list[torch.Tensor] | None = None,
     ) -> Work:

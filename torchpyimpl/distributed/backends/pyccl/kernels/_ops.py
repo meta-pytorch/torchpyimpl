@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 import cutlass.cute as cute
-from cutlass import AddressSpace, Float32, Int32, Int64, Vector
+from cutlass import AddressSpace, Float32, Int32, Int64, Uint8, Vector
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import nvvm
 from cutlass.cutlass_dsl import T
@@ -91,3 +91,26 @@ def mc_st_release(addr: Int64, value: Int32) -> None:
         attr("#nvvm.mem_scope<sys>"),
         T.i32(),
     )
+
+
+def ld_u8(addr: Int64) -> Int32:
+    """Load one byte from ``addr`` as a 32-bit integer."""
+    return Int32(cute.arch.load(gptr(addr, Uint8), Uint8))
+
+
+def st_u8(addr: Int64, v: Int32) -> None:
+    """Store the low byte of ``v`` to ``addr``."""
+    cute.arch.store(gptr(addr, Uint8), Uint8(v))
+
+
+def block_any(pred: Int32) -> Int32:
+    """Synchronize the threads of the block, and reduce ``pred`` with OR.
+
+    The result is not 0 if ``pred`` is not 0 in one or more threads.
+    """
+    op = nvvm.BarrierOp(
+        results=[T.i32()],
+        reductionOp=nvvm.BarrierReduction.OR,
+        reductionPredicate=pred.ir_value(),
+    )
+    return Int32(op.results[0])
