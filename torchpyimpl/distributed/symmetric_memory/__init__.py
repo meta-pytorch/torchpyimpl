@@ -16,11 +16,15 @@ from torchpyimpl.distributed.symmetric_memory._api import (
     set_backend,
     set_signal_pad_size,
 )
+from torchpyimpl.distributed.symmetric_memory._net import connect, NetSpec, PeerTable
 from torchpyimpl.distributed.symmetric_memory._symm_mem import SymmMemHandle
 
 
 __all__ = [
+    "NetSpec",
+    "PeerTable",
     "SymmMemHandle",
+    "connect",
     "empty",
     "free_pool",
     "get_buffer",
