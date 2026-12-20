@@ -359,10 +359,18 @@ domain. For each part:
 
 A domain of one rank copies the part in place of the NVLS kernels.
 
-The steps of a part run one after the other on the stream of the op. The
-network buffer has four send slots and eight sets of receive slots.
-Counters in device memory select the slot and the set of each part, so
-the slots continue across ops and across graph replays.
+The post and wait kernels run on a second stream. The post kernels go up
+to three parts ahead of the wait kernels, so that the network always has
+data to send. The steps of the other parts run on the stream of the op at
+the same time. The network buffer has four send slots and eight sets of
+receive slots. Counters in device memory select the slot and the set of
+each part, so the slots continue across ops and across graph replays.
+
+A peer writes part q into the set q modulo 8 only after it received part
+q - 4 from this rank. This rank sends part q - 4 only after it added part
+q - 8. Thus a write never changes a set that this rank still reads. A
+stage kernel writes a send slot only after the sends of the part four
+parts earlier are complete.
 
 **Reductions.** SUM, MIN, MAX, PRODUCT and the bool reductions run. AVG
 and PREMUL_SUM raise `NotImplementedError`. The steps do not apply a
