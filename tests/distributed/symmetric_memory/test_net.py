@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import os
 
+import cutlass
+import cutlass.cute as cute
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from cuda.bindings import driver as cuda_driver
+from cutlass import Int64
 
 from tests.distributed._dist_worker import dist_worker, store_path
 
 from torchpyimpl.distributed import symmetric_memory as symm_mem
-from torchpyimpl.distributed.symmetric_memory import _net
+from torchpyimpl.distributed.symmetric_memory import _net, _net_device as nd
 
 
 def _net_ready() -> str:
@@ -108,3 +112,114 @@ def test_connect_makes_a_queue_pair_for_each_rail_peer() -> None:
         pytest.skip(reason)
     world_size = min(torch.cuda.device_count(), 4)
     mp.spawn(_connect_worker, args=(world_size, store_path()), nprocs=world_size)
+
+
+def _exchange_launcher(num_peers: int, queues_per_peer: int) -> object:
+    @cute.kernel
+    def kernel(
+        table: Int64,
+        state: Int64,
+        slot: Int64,
+        own: Int64,
+        nbytes: Int64,
+        iters: Int64,
+        abort_flag: Int64,
+        error: Int64,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx == 0:
+            for _ in cutlass.range(iters):
+                for p in cutlass.range_constexpr(num_peers):
+                    row = Int64(p * queues_per_peer)
+                    nd.put(
+                        table,
+                        state,
+                        row,
+                        own * slot,
+                        Int64(0),
+                        nbytes,
+                        abort_flag,
+                        Int64(0),
+                        error,
+                        True,
+                    )
+                for p in cutlass.range_constexpr(num_peers):
+                    row = Int64(p * queues_per_peer)
+                    nd.wait_signal(table, state, row, abort_flag, Int64(0), error)
+            for p in cutlass.range_constexpr(num_peers):
+                row = Int64(p * queues_per_peer)
+                nd.flush(table, state, row, abort_flag, Int64(0), error)
+
+    @cute.jit
+    def launch(
+        table: Int64,
+        state: Int64,
+        slot: Int64,
+        own: Int64,
+        nbytes: Int64,
+        iters: Int64,
+        abort_flag: Int64,
+        error: Int64,
+        stream: cuda_driver.CUstream,
+    ) -> None:
+        kernel(table, state, slot, own, nbytes, iters, abort_flag, error).launch(
+            grid=[1, 1, 1], block=[32, 1, 1], stream=stream
+        )
+
+    example = [Int64(0)] * 8
+    return cute.compile(launch, *example, cuda_driver.CUstream(0))
+
+
+@dist_worker
+def _put_worker(rank: int, world_size: int, sizes: list[int], iters: int) -> None:
+    group = dist.group.WORLD
+    assert group is not None
+    slot = max(*sizes, 16)
+    buf = symm_mem.empty((world_size + 1) * slot, dtype=torch.uint8, device="cuda")
+    hdl = symm_mem.rendezvous(buf, group)
+    table = symm_mem.connect(hdl, group, _spec())
+    abort_flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+    error = torch.zeros(4, dtype=torch.int64, pin_memory=True)
+    run = _exchange_launcher(world_size - 1, table.queues_per_peer)
+    stream = torch.cuda.current_stream()
+    for nbytes in sizes:
+        buf.zero_()
+        pattern = torch.arange(nbytes, device="cuda", dtype=torch.int32)
+        buf[:nbytes] = ((pattern * 7 + rank * 31) % 251).to(torch.uint8)
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        args = (
+            table.ptr,
+            table.state_ptr,
+            slot,
+            rank + 1,
+            nbytes,
+            iters,
+            abort_flag.data_ptr(),
+            error.data_ptr(),
+        )
+        run(*(Int64(a) for a in args), cuda_driver.CUstream(stream.cuda_stream))  # type: ignore[operator]
+        torch.cuda.synchronize()
+        assert int(error[0]) == 0, error.tolist()
+        for peer in range(world_size):
+            if peer == rank:
+                continue
+            got = buf[(peer + 1) * slot : (peer + 1) * slot + nbytes]
+            want = ((pattern * 7 + peer * 31) % 251).to(torch.uint8)
+            assert torch.equal(got, want), (rank, peer, nbytes)
+        dist.barrier(group=group)
+    table.close()
+
+
+@pytest.mark.multi_gpu
+@pytest.mark.parametrize(
+    ("sizes", "iters"), [([0, 64, 4096, (1 << 20) + 3], 1), ([256], 600), ([0], 300)]
+)
+def test_put_with_signal_reaches_each_rail_peer(sizes: list[int], iters: int) -> None:
+    reason = _net_ready()
+    if reason:
+        pytest.skip(reason)
+    world_size = min(torch.cuda.device_count(), 4)
+    mp.spawn(
+        _put_worker, args=(world_size, store_path(), sizes, iters), nprocs=world_size
+    )

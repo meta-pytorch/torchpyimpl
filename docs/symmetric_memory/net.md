@@ -2,6 +2,7 @@
 
 `torchpyimpl/distributed/symmetric_memory/_net.py`, with `connect`,
 `NetSpec` and `PeerTable` exported from `torchpyimpl.distributed.symmetric_memory`.
+The device functions are in `_net_device.py`.
 
 A rendezvous maps the memory of the ranks in one NVLink domain. A kernel
 can not get to the memory of a GPU in a different domain through these
@@ -110,6 +111,59 @@ consumer indexes of the rings. Only the kernels change them after
 The rings, the doorbell records and the completions are in host memory
 that the GPU can get to. The rings must have 64-byte work requests and
 64-byte completions. If not, `connect` raises.
+
+## Device functions
+
+`_net_device.py` has CuTe DSL functions that a kernel calls with the
+pointers of `PeerTable.table` and `PeerTable.state` and a row:
+
+| Function | Effect |
+|---|---|
+| `put(table, state, row, remote_off, local_off, nbytes, ..., signal, keep=0)` | Writes `nbytes` from `local_off` of this allocation to `remote_off` of the allocation of the peer |
+| `wait_signal(table, state, row, ...)` | Waits for the next signal from the peer of the row |
+| `flush(table, state, row, ...)` | Waits until the NIC completed all writes of the row |
+| `drain(table, state, row, need, keep, ...)` | Waits until the send ring has space for `need` work requests and at most `keep` puts are not complete |
+
+`put` writes one RDMA WRITE work request for each 1 GiB. With
+`signal=True`, the last work request is an RDMA WRITE with immediate data.
+The peer gets one receive completion for it, and `wait_signal` on the
+peer returns after that completion. On an RC queue pair, this completion
+comes after the data of all earlier writes on the queue pair. Thus the
+data is in the memory of the peer when `wait_signal` returns.
+
+A `put` of 0 bytes writes a work request with no data segment, because
+mlx5 reads a byte count of 0 as 2 GiB. With `signal=True`, it is only a
+signal. Then `put` writes the doorbell record and the doorbell register,
+with a system fence before each one.
+
+Each `put` asks for one send completion. Before it writes, `put` polls
+send completions until the send ring has space and at most `keep` earlier
+puts of the row are not complete. Thus the send completion ring can not
+overflow. A kernel that sends ahead of its peers sets `keep` to the
+number of puts that it lets stay in flight.
+
+`wait_signal` gives each receive back to the NIC with an increment of the
+receive doorbell record. `map_queues` posts a full receive ring at setup,
+so a peer can send up to one ring of signals before this rank waits.
+
+`PeerTable.state` has these words for each row:
+
+| Word | Meaning |
+|---|---|
+| `PI` | The send work requests that this rank wrote |
+| `SQ_DONE` | The send work requests that the NIC completed |
+| `CQ_PI`, `CQ_CI` | The send completions that this rank asked for, and that it polled |
+| `RQ_PI` | The receives that this rank gave to the NIC |
+| `RCQ_CI` | The receive completions that this rank polled |
+
+**Abort and timeout.** A poll reads the abort flag every 256 polls. After
+an abort, `put` does not ring the doorbell and the functions return 0.
+They return 1 if they did their work. A poll traps after the deadline, as
+the pyccl kernels do. A deadline of 0 disables the trap.
+
+**Errors.** A completion with an error writes `[1, cq, opcode, syndrome]`
+to the error record in pinned host memory, and the kernel traps. The host
+can read the record after the trap.
 
 ## Close
 
