@@ -309,6 +309,78 @@ on the stream of the eager ops, or synchronize the two streams. A CUDA graph
 can capture the kernels. The kernels compile on their first use, also during
 a capture.
 
+## Groups that span NVLink domains
+
+A group can have ranks on more than one host, for example two hosts with
+two GB200 GPUs each. The ranks on one host form an NVLink domain. On such
+a group, only `all_reduce` and `barrier` run. The other ops raise
+`NotImplementedError`.
+
+The network part uses `torch.distributed._ibverbs`. It needs a PyTorch with
+this module, mlx5 NICs (ConnectX) and DMA-BUF. The GPU drives the NIC: it
+writes the work requests, rings the doorbell and polls the completions. No
+CPU thread takes part after the group starts.
+
+Each host must have the same number of ranks, in consecutive order. Set
+the network options in `PyCCLOptions(net=NetSpec(...))`:
+
+```python
+from torchpyimpl.distributed.backends.pyccl import PyCCLOptions
+from torchpyimpl.distributed.symmetric_memory import NetSpec
+
+net = NetSpec(traffic_class=tc)
+dist.init_process_group("pyccl", pg_options=PyCCLOptions(net=net), device_id=device)
+```
+
+`tc` is the traffic class of the RDMA traffic on your network. `NetSpec`
+has these fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `queues` | 1 | Queue pairs for each peer and NIC |
+| `traffic_class` | 0 | The traffic class of the queue pairs |
+| `gid_index` | the best RoCE v2 GID | The GID index of the port |
+| `devices` | the NICs nearest to the GPU | The names of the RDMA devices |
+| `domain_size` | the ranks of one host | The ranks of one domain. 1 makes each rank a domain, so that two GPUs of one host use the network |
+
+**All-reduce.** The tensor runs in parts of 2 MiB for each rank of a
+domain. For each part:
+
+1. Reduce-scatter in the domain, with the NVLS kernels. Rank r of the
+   domain gets the sums of slice r of the domain. A stage kernel copies
+   the slice into the next send slot.
+2. All-reduce of slice r between the domains, on the rail of rank r. The
+   rail of a rank is its index in its domain. A post kernel writes the
+   slice to a receive slot of each rail peer with RDMA writes, and the
+   last write on each queue pair carries a signal. A wait kernel waits for
+   the signals of the peers. Then a reduce kernel adds the slices of all
+   domains, in the order of the domains.
+3. All-gather in the domain, with the NVLS kernels.
+
+A domain of one rank copies the part in place of the NVLS kernels.
+
+The steps of a part run one after the other on the stream of the op. The
+network buffer has four send slots and eight sets of receive slots.
+Counters in device memory select the slot and the set of each part, so
+the slots continue across ops and across graph replays.
+
+**Reductions.** SUM, MIN, MAX, PRODUCT and the bool reductions run. AVG
+and PREMUL_SUM raise `NotImplementedError`. The steps do not apply a
+factor yet. The size of the tensor must be a multiple of 16 bytes times
+the ranks of one domain.
+
+**Numerics.** All ranks get the same bits. Step 2 adds 16-bit floats in
+float32 and rounds one time. Step 1 uses the LL kernel when the part fits
+an LL slot, and a multicast kernel when it does not. On 2 GB200 GPUs, a
+multicast sum of bfloat16 or float16 is not always the float32 sum
+rounded to the nearest value. In a test with random values, about 19% of
+the values were the other neighbor. The NVSwitch gives the same bits each
+time. NCCL with its ring algorithm rounds to the nearest value on the same
+GPUs.
+
+**CUDA graphs.** The queue indexes and the part counter are in device
+memory, so a graph can capture the steps and replay them.
+
 ## Layout
 
 | Module | Contents |
@@ -324,7 +396,9 @@ a capture.
 | `kernels/p2p.py` | P2P kernel for send, recv and all-to-all |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
+| `_hybrid.py` | `Hybrid`: the domain workspace, the network buffer and the steps of an all-reduce on a group that spans domains |
 | `kernels/net.py` | The network step: exchange of slices with the rail peers, and the sum of the domains |
+| `../../symmetric_memory/_net.py`, `_net_device.py` | `connect`, `NetSpec` and `PeerTable`, and the device functions for RDMA writes |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
 
 ## Performance
