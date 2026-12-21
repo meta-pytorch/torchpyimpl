@@ -8,17 +8,23 @@
 from __future__ import annotations
 
 import importlib.util
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import cutlass.cute as cute
 from cuda.bindings import driver as cuda_driver
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 _TVM_FFI: bool = importlib.util.find_spec("tvm_ffi") is not None
 
 
 class Launcher:
-    def __init__(self, fn: Any, types: tuple[type, ...], *constexprs: Any) -> None:
+    def __init__(
+        self, fn: Any, types: tuple[Callable[[Any], Any], ...], *constexprs: Any
+    ) -> None:
         self._types = types
         example = [t(0) for t in types]
         stream = cuda_driver.CUstream(0)
@@ -29,7 +35,7 @@ class Launcher:
         else:
             self._fn = cute.compile(fn, *example, *constexprs, stream)
 
-    def __call__(self, stream: int, *args: int) -> None:
+    def __call__(self, stream: int, *args: int | tuple[int, ...]) -> None:
         if _TVM_FFI:
             self._fn(*args, stream)
         else:

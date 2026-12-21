@@ -172,8 +172,6 @@ def _no_kernel(rank: int, ws: int) -> None:
     out = torch.zeros(sum(splits), device="cuda")
     with no_kernel():
         dist.all_to_all_single(out, _values(rank, sum(splits), 3), splits, splits)
-    with no_kernel():
-        dist.send(_values(rank, _N, 4), dst=(rank + 1) % ws)
     t = _values(rank, _N, 7)
     dist.broadcast(t, src=ws - 1)
     assert torch.equal(t, _values(ws - 1, _N, 7))
