@@ -64,6 +64,8 @@ class Algo(StrEnum):
     STAGED: a kernel that copies the data through the staging buffer.
     SYMMETRIC: a kernel that reads or writes a tensor in symmetric memory
         directly, without the staging buffer.
+    P2P: the point-to-point kernel: each pair of ranks copies through
+        the receive slots.
     """
 
     LL = "ll"
@@ -72,6 +74,7 @@ class Algo(StrEnum):
     TWO_SHOT_SYMMETRIC = "two_shot_symmetric"
     STAGED = "staged"
     SYMMETRIC = "symmetric"
+    P2P = "p2p"
 
 
 ALGORITHMS: dict[Op, tuple[Algo, ...]] = {
@@ -82,7 +85,7 @@ ALGORITHMS: dict[Op, tuple[Algo, ...]] = {
     Op.REDUCE: (Algo.LL,),
     Op.GATHER: (Algo.LL, Algo.STAGED),
     Op.SCATTER: (Algo.LL, Algo.STAGED),
-    Op.ALL_TO_ALL: (Algo.LL,),
+    Op.ALL_TO_ALL: (Algo.LL, Algo.P2P),
 }
 
 IN_PLACE: dict[Op, Algo] = {
@@ -188,6 +191,9 @@ H100_X8: dict[Op, dict[Algo, Curve]] = {
     },
     Op.ALL_TO_ALL: {
         Algo.LL: Curve([(_K, 8.9), (4 * _K, 9.2), (16 * _K, 10.0), (32 * _K, 12.9)]),
+        Algo.P2P: Curve([(_K, 12.5), (4 * _K, 12.2), (16 * _K, 12.6), (32 * _K, 13.0),
+                         (128 * _K, 18.0), (512 * _K, 29.9), (2 * _M, 80.7),
+                         (8 * _M, 251.6)]),
     },
 }  # fmt: skip
 
