@@ -28,6 +28,7 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
 from torchpyimpl.distributed.backends.pyccl.kernels.net import (
     COUNTERS,
     Layout,
+    LOOKAHEAD,
     NetStep,
     queue_count,
 )
@@ -105,6 +106,7 @@ class Hybrid:
                 )
             self._handle = rendezvous(self._buf, rdzv_backend=node)
             self.counters = torch.zeros(COUNTERS, dtype=torch.int64, device=device)
+            self._side = torch.cuda.Stream(device=device)
         except Exception as e:
             logger.exception("pyccl: the node setup failed")
             error = f"{type(e).__name__}: {e}"
@@ -157,6 +159,8 @@ class Hybrid:
         topo, ws, handle = self.topology, self.workspace, self._handle
         if self.table is None or handle is None:
             raise dist.DistBackendError("pyccl: the network part is closed")
+        main = torch.cuda.current_stream(self.device)
+        side = self._side
         base = handle.buffer_ptr
         staging, result = base + self.layout.staging, base + self.layout.result
         node = {
@@ -168,10 +172,12 @@ class Hybrid:
         }
         slot = self.node_ll_bytes()
         step = self.chunks()
-        count = queue_count(min(step, nbytes) // topo.domain_size, self.step.queues)
-        for off in range(0, nbytes, step):
-            src = ptr + off
-            shard = min(step, nbytes - off) // topo.domain_size
+        offsets = list(range(0, nbytes, step))
+        shards = [min(step, nbytes - off) // topo.domain_size for off in offsets]
+        count = queue_count(shards[0], self.step.queues)
+
+        def scatter(i: int) -> torch.cuda.Event:
+            src, shard = ptr + offsets[i], shards[i]
             if ws is None:
                 _copy(staging, src, shard, stream)
             elif shard * topo.domain_size <= slot:
@@ -179,15 +185,37 @@ class Hybrid:
             else:
                 reduce_scatter(src, 0, staging, shard, red, ws, **node)
             self.step.stage(shard, stream)
-            self.step.post(shard, count, stream, timeout_ns)
-            self.step.wait(count, 0, stream, timeout_ns)
+            staged = torch.cuda.Event()
+            staged.record(main)
+            return staged
+
+        def gather(i: int, received: torch.cuda.Event) -> None:
+            dst, shard = ptr + offsets[i], shards[i]
+            main.wait_event(received)
             self.step.reduce(shard, red.kind, stream)
             if ws is None:
-                _copy(src, result, shard, stream)
+                _copy(dst, result, shard, stream)
             elif shard <= slot:
-                ll_all_gather(result, src, shard, ws, **node)
+                ll_all_gather(result, dst, shard, ws, **node)
             else:
-                staged_all_gather(result, src, shard, ws, **node)
+                staged_all_gather(result, dst, shard, ws, **node)
+
+        def receive(i: int, keep: int) -> torch.cuda.Event:
+            self.step.wait(count, keep, side.cuda_stream, timeout_ns)
+            received = torch.cuda.Event()
+            received.record(side)
+            return received
+
+        parts = len(offsets)
+        side.wait_stream(main)
+        for i in range(parts):
+            side.wait_event(scatter(i))
+            self.step.post(shards[i], count, side.cuda_stream, timeout_ns)
+            if i >= LOOKAHEAD:
+                gather(i - LOOKAHEAD, receive(i - LOOKAHEAD, LOOKAHEAD))
+        for i in range(max(0, parts - LOOKAHEAD), parts):
+            gather(i, receive(i, parts - 1 - i))
+        main.wait_stream(side)
 
     def close(self) -> None:
         table, self.table = self.table, None
