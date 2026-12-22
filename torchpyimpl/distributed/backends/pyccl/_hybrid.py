@@ -19,6 +19,7 @@ from torchpyimpl.distributed.backends.pyccl._buffers import (
     _release_rendezvous,
     create_workspace,
 )
+from torchpyimpl.distributed.backends.pyccl.kernels._ops import VEC_BYTES
 from torchpyimpl.distributed.backends.pyccl.kernels.ht import reduce_scatter
 from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_all_gather,
@@ -55,11 +56,19 @@ if TYPE_CHECKING:
 logger: logging.Logger = logging.getLogger(__name__)
 
 SHARD_BYTES = 2 << 20
+UNICAST_DOMAIN = 2
 
 
 def find_topology(cpu: dist.ProcessGroupGloo, rank: int, net: NetSpec) -> Topology:
     hosts = [str(h) for h in _rdzv.all_gather_object(cpu, socket.gethostname())]
     return topology(hosts, rank, net.domain_size)
+
+
+def _node_bytes(size: int, workspace_bytes: int) -> int:
+    if size != UNICAST_DOMAIN:
+        return workspace_bytes
+    # An LL slot has nbytes // (2 * size) bytes, and it must hold a full part.
+    return max(workspace_bytes, 2 * size * size * SHARD_BYTES)
 
 
 def _copy(dst: int, src: int, nbytes: int, stream: int) -> None:
@@ -96,7 +105,9 @@ class Hybrid:
                 timeout,
             )
             if topo.domain_size > 1:
-                self.workspace = create_workspace(node, device, workspace_bytes)
+                self.workspace = create_workspace(
+                    node, device, _node_bytes(topo.domain_size, workspace_bytes)
+                )
             allocator = _symm_mem.get_allocator("CUDA")
             pool = _mempool.get_mem_pool(device, allocator)
             self.layout = Layout(SHARD_BYTES, topo.num_domains)
@@ -147,7 +158,13 @@ class Hybrid:
         self.abort_flag.fill_(1)
 
     def chunks(self) -> int:
-        return self.topology.domain_size * SHARD_BYTES
+        size = self.topology.domain_size
+        if size != UNICAST_DOMAIN:
+            return size * SHARD_BYTES
+        # NCCL reduces with unicast kernels on 2 GPUs. The LL kernel is
+        # unicast and adds in rank order, so each part must fit an LL slot.
+        unit = size * VEC_BYTES
+        return min(size * SHARD_BYTES, self.node_ll_bytes() // unit * unit)
 
     def node_ll_bytes(self) -> int:
         ws = self.workspace

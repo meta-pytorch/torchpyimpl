@@ -61,6 +61,7 @@ def main() -> None:
     side = dist.new_group(backend="gloo")
     backend = dist.group.WORLD._get_backend(device)  # type: ignore[union-attr]
     ll_bytes = backend._hybrid.node_ll_bytes()
+    chunk = backend._hybrid.chunks()
     cases, bad, sums = 0, [], []
     for dtype, exact in [
         (torch.float32, False),
@@ -101,7 +102,7 @@ def main() -> None:
                 got = t.cpu()
                 sums.append(int(got.view(torch.uint8).sum()))
                 cases += 1
-                switch = min(t.nbytes, local * _hybrid.SHARD_BYTES) > ll_bytes
+                switch = min(t.nbytes, chunk) > ll_bytes
                 if not exact and switch and dtype in (torch.bfloat16, torch.float16):
                     bound = 2 * torch.finfo(dtype).eps * magnitude
                     err = (got.double() - want.double()).abs()
@@ -119,7 +120,7 @@ def main() -> None:
     dist.barrier()
     print(
         f"rank {rank}: {cases - len(bad)} of {cases} cases pass {bad}, "
-        f"same bits on all ranks: {same}"
+        f"same bits on all ranks: {same}, part {chunk} B, LL slot {ll_bytes} B"
     )
     dist.destroy_process_group()
 

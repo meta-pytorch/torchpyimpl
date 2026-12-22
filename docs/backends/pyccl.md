@@ -344,7 +344,8 @@ has these fields:
 | `domain_size` | the ranks of one host | The ranks of one domain. 1 makes each rank a domain, so that two GPUs of one host use the network |
 
 **All-reduce.** The tensor runs in parts of 2 MiB for each rank of a
-domain. For each part:
+domain. On a domain of 2 ranks, the domain workspace has 16 MiB, so that
+one LL slot holds a full part (see Numerics). For each part:
 
 1. Reduce-scatter in the domain, with the NVLS kernels. Rank r of the
    domain gets the sums of slice r of the domain. A stage kernel copies
@@ -375,16 +376,45 @@ parts earlier are complete.
 **Reductions.** SUM, MIN, MAX, PRODUCT and the bool reductions run. AVG
 and PREMUL_SUM raise `NotImplementedError`. The steps do not apply a
 factor yet. The size of the tensor must be a multiple of 16 bytes times
-the ranks of one domain.
+the ranks of one domain. On a domain of more than 2 ranks, a part that
+does not fit an LL slot uses the multicast kernel. Thus the combinations
+that `multimem.ld_reduce` can not do (see Reductions) raise
+`NotImplementedError` for such a part.
 
-**Numerics.** All ranks get the same bits. Step 2 adds 16-bit floats in
-float32 and rounds one time. Step 1 uses the LL kernel when the part fits
-an LL slot, and a multicast kernel when it does not. On 2 GB200 GPUs, a
-multicast sum of bfloat16 or float16 is not always the float32 sum
-rounded to the nearest value. In a test with random values, about 19% of
-the values were the other neighbor. The NVSwitch gives the same bits each
-time. NCCL with its ring algorithm rounds to the nearest value on the same
-GPUs.
+**Numerics.** The steps follow the numerics of NCCL. All ranks get the
+same bits, and each run gives the same bits.
+
+| Step | Kernel | Numerics |
+|---|---|---|
+| 1. Reduce-scatter in the domain | Domain of 2 ranks: the LL kernel for all parts. Larger domain: the LL kernel if the part fits an LL slot, else the multicast kernel | LL: adds in rank order in float32 and rounds one time. Multicast: the NVSwitch adds |
+| 2. Sum between the domains | The reduce kernel of the network step | Adds in float32 in the order of the domains and rounds one time |
+| 3. All-gather in the domain | The LL kernel or the multicast kernel | Copies the bits |
+
+The choice in step 1 is the choice of NCCL. On 2 GPUs, NCCL adds with
+unicast kernels, and the LL kernel is a unicast kernel. From 4 GPUs, NCCL
+selects multicast kernels for these sums when NVLS is on. As in NCCL,
+16-bit floats stay 16-bit between the steps. NCCL rounds after each step
+of its ring.
+
+Thus, on domains of 2 ranks, the result has a fixed form. Let x[d][r] be
+the input of rank r of domain d. Then the result is:
+
+```
+p[d]   = round(x[d][0] + x[d][1])
+result = round(p[0] + p[1] + ... + p[D - 1])
+```
+
+The additions are in float32, in this order, and round() rounds to the
+dtype of the tensor. A CPU computation in the same order gives the same
+bits. The result does not change with the size
+of the tensor or the number of parts. The bits are not always the bits
+of NCCL, because NCCL adds in the order of its ring.
+
+On a domain of more than 2 ranks, a part that does not fit an LL slot
+uses the multicast kernel. A multicast sum of bfloat16 or float16 is not
+always the float32 sum rounded to the nearest value. On 2 GB200 GPUs,
+about 19% of random values were the other neighbor. The NVSwitch gives
+the same bits each time.
 
 **CUDA graphs.** The queue indexes and the part counter are in device
 memory, so a graph can capture the steps and replay them.
