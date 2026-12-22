@@ -324,6 +324,7 @@ a capture.
 | `kernels/p2p.py` | P2P kernel for send, recv and all-to-all |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
+| `kernels/net.py` | The network step: exchange of slices with the rail peers, and the sum of the domains |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
 
 ## Performance
