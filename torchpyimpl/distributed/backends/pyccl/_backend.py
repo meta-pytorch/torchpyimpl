@@ -33,6 +33,7 @@ from torchpyimpl.distributed.backends.nccl._types import (
     single_tensor,
 )
 from torchpyimpl.distributed.backends.pyccl._buffers import create_workspace, Workspace
+from torchpyimpl.distributed.backends.pyccl._hybrid import find_topology, Hybrid
 from torchpyimpl.distributed.backends.pyccl._model import (
     Algo,
     COST_MODEL_ENV,
@@ -42,7 +43,12 @@ from torchpyimpl.distributed.backends.pyccl._model import (
 )
 from torchpyimpl.distributed.backends.pyccl._options import BACKEND_NAME, PyCCLOptions
 from torchpyimpl.distributed.backends.pyccl.kernels._ops import VEC_BYTES
-from torchpyimpl.distributed.backends.pyccl.kernels._reduce import Reduction, reduction
+from torchpyimpl.distributed.backends.pyccl.kernels._reduce import (
+    Reduction,
+    reduction,
+    Scale,
+    sum_reduction,
+)
 from torchpyimpl.distributed.backends.pyccl.kernels._sync import barrier
 from torchpyimpl.distributed.backends.pyccl.kernels.allreduce import one_shot_all_reduce
 from torchpyimpl.distributed.backends.pyccl.kernels.ht import (
@@ -114,6 +120,10 @@ logger = logging.getLogger(__name__)
 _SHRINK_ABORT = 0x01
 
 _WORKSPACE_BYTES = 4 << 20
+_SPANS_DOMAINS = (
+    "pyccl: on a group that spans NVLink domains, only all_reduce and barrier "
+    "run. See docs/backends/pyccl.md."
+)
 _MAX_VECS = 1 << 30
 
 _ROOTED = (Op.BROADCAST, Op.REDUCE, Op.GATHER)
@@ -203,6 +213,8 @@ class PyCCLBackend(BackendBase):
         self._batch: _Batch | None = None
         self._group: weakref.ref[dist.ProcessGroup] | None = None
         self._workspace: Workspace | None = None
+        self._hybrid: Hybrid | None = None
+        self._token: torch.Tensor | None = None
         self._nvls_stream: torch.cuda.Stream | None = None
         self._nvls_done = torch.cuda.Event()
         try:
@@ -212,7 +224,22 @@ class PyCCLBackend(BackendBase):
             self._model = self._agreed_model(
                 options.cost_model or os.environ.get(COST_MODEL_ENV)
             )
-            self._workspace = create_workspace(self._cpu, device, _WORKSPACE_BYTES)
+            topo = find_topology(self._cpu, rank, options.net)
+            if topo.num_domains > 1:
+                self._hybrid = Hybrid(
+                    store,
+                    topo,
+                    device,
+                    self._cpu,
+                    _WORKSPACE_BYTES,
+                    options.net,
+                    options._timeout,
+                )
+                self._token = torch.zeros(
+                    topo.domain_size * VEC_BYTES, dtype=torch.uint8, device=device
+                )
+            else:
+                self._workspace = create_workspace(self._cpu, device, _WORKSPACE_BYTES)
         except BaseException:
             self._watch.close()
             raise
@@ -269,6 +296,8 @@ class PyCCLBackend(BackendBase):
         return model
 
     def _ws(self) -> Workspace:
+        if self._hybrid is not None:
+            raise NotImplementedError(_SPANS_DOMAINS)
         ws = self._workspace
         if ws is None:
             raise dist.DistBackendError(f"pyccl: {self} is shut down")
@@ -307,6 +336,9 @@ class PyCCLBackend(BackendBase):
             ws, self._workspace = self._workspace, None
             if ws is not None:
                 ws.close()
+            hybrid, self._hybrid = self._hybrid, None
+            if hybrid is not None:
+                hybrid.close()
         finally:
             self._watch.close()
 
@@ -779,6 +811,8 @@ class PyCCLBackend(BackendBase):
         nbytes = tensor.numel() * tensor.element_size()
         if not nbytes:
             return self._nvls_empty("allreduce", opts, tensor)
+        if self._hybrid is not None:
+            return self._hybrid_all_reduce(tensor, nbytes, opts)
         found = self._reduction(tensor.dtype, opts.reduceOp, nbytes)
         if found is None:
             raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
@@ -1279,7 +1313,49 @@ class PyCCLBackend(BackendBase):
         return self._nvls_launch(op, opts, kernel, *tensors, result=result)
 
     @_batchable
+    def _hybrid_all_reduce(
+        self, tensor: torch.Tensor, nbytes: int, opts: AllreduceOptions
+    ) -> Work:
+        hybrid = self._hybrid
+        if hybrid is None:
+            raise dist.DistBackendError(f"pyccl: {self} is shut down")
+        found = reduction(tensor.dtype, opts.reduceOp, self.size())
+        # The steps do not apply a factor yet, so AVG and PREMUL_SUM raise.
+        unit = hybrid.topology.domain_size * VEC_BYTES
+        first = min(nbytes, hybrid.chunks())
+        if (
+            found is None
+            or found.kind.scale != Scale.NONE
+            or nbytes % unit
+            or (not found.multimem and first > hybrid.node_ll_bytes() > 0)
+        ):
+            raise self._no_kernel("allreduce", tensor, reduce_op=opts.reduceOp)
+        red: Reduction = found
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            buf = _aligned(tensor)
+            hybrid.all_reduce(buf.data_ptr(), nbytes, red, stream, timeout_ns)
+            if buf is not tensor:
+                tensor.copy_(buf)
+
+        return self._nvls_launch("allreduce", opts, kernel, tensor)
+
+    def _hybrid_barrier(self, hybrid: Hybrid, opts: BarrierOptions) -> Work:
+        token = self._token
+        if token is None:
+            raise dist.DistBackendError(f"pyccl: {self} is shut down")
+        red = sum_reduction(torch.uint8)
+        timeout_ns = self._trap_after_ns(opts.timeout)
+
+        def kernel(stream: int) -> None:
+            hybrid.all_reduce(token.data_ptr(), token.numel(), red, stream, timeout_ns)
+
+        return self._nvls_launch("barrier", opts, kernel, sync_host=True)
+
     def barrier(self, opts: BarrierOptions) -> Work:
+        if self._hybrid is not None:
+            return self._hybrid_barrier(self._hybrid, opts)
         ws = self._ws()
         timeout_ns = self._trap_after_ns(opts.timeout)
 
@@ -1367,10 +1443,13 @@ class PyCCLBackend(BackendBase):
         return int((2 * timeout.total_seconds() + 60) * 1e9)
 
     def _release_kernels(self) -> None:
-        ws = self._workspace
-        if ws is None:
+        ws, hybrid = self._workspace, self._hybrid
+        if ws is None and hybrid is None:
             return
-        ws.abort()
+        if ws is not None:
+            ws.abort()
+        if hybrid is not None:
+            hybrid.abort()
         self._wait_kernels(limit=10.0)
 
     def _wait_device(self) -> None:
@@ -1523,6 +1602,7 @@ def _backend_options(
         is_high_priority_stream=getattr(pg_options, "is_high_priority_stream", False),
         timeout=dist_opts.timeout,
         cost_model=getattr(pg_options, "cost_model", None),
+        net=getattr(pg_options, "net", None),
     )
     options.global_ranks_in_group = dist_opts.global_ranks_in_group
     options.group_name = dist_opts.group_id
