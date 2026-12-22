@@ -237,7 +237,10 @@ of a CUDA graph increases them.
   if the tensor is aligned, and single bytes for the remainder. The
   kernel has at most one block for each SM, so that all its blocks run at
   the same time. With fewer blocks than channels, a block serves its
-  channels one after the other.
+  channels one after the other. A batch can have more than one message for
+  a peer. Then each block moves these messages one after the other, and the
+  channels of each message from the first to the last. Thus a batch on one
+  rank can match separate ops on the peer.
 - *Barrier*: one block does one barrier. The host then waits for the
   stream.
 
@@ -356,12 +359,15 @@ For send and recv, CUDA graph replays give these times in us, `nccl` /
 rank sends to the next rank and receives from the previous rank in one
 `batch_isend_irecv`:
 
-| Pattern | 4 KiB | 1 MiB | 4 MiB | 16 MiB | 64 MiB |
-|---|---|---|---|---|---|
-| pair | 18.6 / 6.5 | 22.7 / 10.1 | 42.9 / 23.9 | 130.1 / 83.2 | 511.4 / 325.3 |
-| ring | 13.6 / 13.8 | 30.7 / 21.8 | 65.6 / 37.3 | 226.2 / 108.7 | 826.8 / 403.6 |
+| Pattern | 4 KiB | 1 MiB | 64 MiB |
+|---|---|---|---|
+| pair | 5.7 / 6.3 | 15.6 / 10.3 | 505 / 330 |
+| ring | 6.7 / 13.5 | 24.4 / 21.7 | 820 / 391 |
 
-At 64 MiB, one pair moves 206 GB/s, and NCCL moves 131 GB/s.
+At 64 MiB, one pair moves 204 GB/s, and NCCL moves 133 GB/s. For this
+table, NCCL ran with `NCCL_GRAPH_MIXING_SUPPORT=0`. With the default value,
+NCCL adds an event node after each op in a CUDA graph. Then each op takes
+6 to 8 us more.
 
 With an output in symmetric memory, all-gather takes 37.3 us for a 1 MiB
 shard and 101.6 us for a 4 MiB shard. NCCL takes 48.6 us and 124.2 us.
