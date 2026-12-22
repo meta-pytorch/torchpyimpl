@@ -107,7 +107,9 @@ all ranks raise.
 | | `staged` | The same, at any size. |
 | `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
 | | `staged` | The same, at any size. |
-| `all_to_all_single`, `all_to_all` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
+| `all_to_all_single` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
+| | `p2p` | Any dtype and size, with equal splits. |
+| `all_to_all` | `ll` | Any dtype, with equal sizes. Each tensor has whole 16-byte vectors, and the full input fits an LL slot. |
 | `send`, `recv` | `p2p` | Any dtype and size. |
 | `barrier` | | Always. |
 
@@ -224,23 +226,25 @@ of a CUDA graph increases them.
   for each part that fits the staging buffer. With an output (or, for
   broadcast, a tensor) in symmetric memory, the kernel writes to its
   multicast address, and there is no copy.
-- *P2P* (send and recv): in its symmetric memory, each rank has receive
-  slots for each peer: 16 channels of 2 slots of 128 KiB. A message moves
-  in pieces of one slot, and piece i uses channel i modulo 16. The sender
-  writes a piece into the next slot of the channel on the receiver, with
-  normal stores over NVLink. Then it increases a ready counter on the
-  receiver. The receiver waits for this counter, copies the piece out and
-  increases an ack counter on the sender. The sender writes into a slot
-  only after the receiver has copied the previous piece in that slot. The
-  sequence numbers of the channels are in device memory, so each replay
-  of a CUDA graph continues them. The kernel moves whole 16-byte vectors
-  if the tensor is aligned, and single bytes for the remainder. The
-  kernel has at most one block for each SM, so that all its blocks run at
-  the same time. With fewer blocks than channels, a block serves its
-  channels one after the other. A batch can have more than one message for
-  a peer. Then each block moves these messages one after the other, and the
-  channels of each message from the first to the last. Thus a batch on one
-  rank can match separate ops on the peer.
+- *P2P* (send, recv and all-to-all): in its symmetric memory, each rank
+  has receive slots for each peer: 16 channels of 2 slots of 128 KiB. A
+  message moves in pieces of one slot, and piece i uses channel i modulo
+  16. The sender writes a piece into the next slot of the channel on the
+  receiver, with normal stores over NVLink. Then it increases a ready
+  counter on the receiver. The receiver waits for this counter, copies the
+  piece out and increases an ack counter on the sender. The sender writes
+  into a slot only after the receiver has copied the previous piece in
+  that slot. The sequence numbers of the channels are in device memory, so
+  each replay of a CUDA graph continues them. The kernel moves whole
+  16-byte vectors if the tensor is aligned, and single bytes for the
+  remainder. The kernel has at most one block for each SM, so that all its
+  blocks run at the same time. With fewer blocks than channels, a block
+  serves its channels one after the other. A batch can have more than one
+  message for a peer. Then each block moves these messages one after the
+  other, and the channels of each message from the first to the last. Thus
+  a batch on one rank can match separate ops on the peer. For all-to-all, the
+  kernel has one group of blocks for each peer and direction, and one group
+  that copies the split of the rank locally.
 - *Barrier*: one block does one barrier. The host then waits for the
   stream.
 
@@ -307,7 +311,7 @@ a capture.
 | `kernels/_sync.py` | Barriers and flag waits |
 | `kernels/ll.py`, `allreduce.py`, `ht.py` | LL, one-shot, two-shot and reduce-scatter kernels |
 | `kernels/staged.py` | Staged all-gather, gather, broadcast and scatter. Symmetric all-gather and broadcast |
-| `kernels/p2p.py` | P2P kernel for send and recv |
+| `kernels/p2p.py` | P2P kernel for send, recv and all-to-all |
 | `_model.py`, `_calibrate.py` | Cost model and calibration |
 | `_backend.py` | `PyCCLBackend` and registration |
 | `../_work.py`, `../_watchdog.py` | Work and watchdog, shared with `pynccl` |
@@ -352,7 +356,7 @@ scatter and all-to-all):
 | all_to_all_single | 12.4 / 8.9 | 14.0 / 10.2 | 15.9 / - | 24.2 / - |
 
 A dash marks a size that does not fit an LL slot. There, scatter uses the
-staged kernel, and all-to-all raises `NotImplementedError`.
+staged kernel, and all-to-all uses the P2P kernel.
 
 For send and recv, CUDA graph replays give these times in us, `nccl` /
 `pyccl`. In *pair*, each even rank sends to the next rank. In *ring*, each
@@ -364,10 +368,20 @@ rank sends to the next rank and receives from the previous rank in one
 | pair | 5.7 / 6.3 | 15.6 / 10.3 | 505 / 330 |
 | ring | 6.7 / 13.5 | 24.4 / 21.7 | 820 / 391 |
 
-At 64 MiB, one pair moves 204 GB/s, and NCCL moves 133 GB/s. For this
-table, NCCL ran with `NCCL_GRAPH_MIXING_SUPPORT=0`. With the default value,
-NCCL adds an event node after each op in a CUDA graph. Then each op takes
-6 to 8 us more.
+At 64 MiB, one pair moves 204 GB/s, and NCCL moves 133 GB/s.
+
+For `all_to_all_single`, CUDA graph replays give these times in us,
+`nccl` / `pyccl`, at the size of the input of one rank, with equal
+splits. At 64 KiB, the op uses the LL kernel:
+
+| Splits | 64 KiB | 1 MiB | 4 MiB | 16 MiB | 64 MiB |
+|---|---|---|---|---|---|
+| equal | 7.0 / 9.5 | 13.7 / 18.1 | 24.5 / 28.4 | 70.6 / 78.3 | 212 / 257 |
+
+For the send, recv and all-to-all tables, NCCL ran with
+`NCCL_GRAPH_MIXING_SUPPORT=0`. With the default value, NCCL adds an
+event node after each op in a CUDA graph. Then each op takes 6 to 8 us
+more.
 
 With an output in symmetric memory, all-gather takes 37.3 us for a 1 MiB
 shard and 101.6 us for a 4 MiB shard. NCCL takes 48.6 us and 124.2 us.
@@ -384,9 +398,9 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   example `all_gather_object`, send one int64 size, so they raise too.
 - A reduction that multimem can not do, on a tensor that does not fit an
   LL slot. Reductions of float8 dtypes have no kernel.
-- Reduce and all-to-all on a tensor that does not fit an LL slot. These ops
-  have only the LL kernel. An LL slot is the LL receive buffers divided by
-  two times the world size. In a one-shot reduce, only the root reads with
+- Reduce, and the list form of all-to-all, on a tensor that does not fit
+  an LL slot. These ops have only the LL kernel. An LL slot is the LL receive buffers divided by two times the
+  world size. In a one-shot reduce, only the root reads with
   `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
   16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
 - `all_to_all_single` with unequal splits. The splits are local to each
@@ -405,6 +419,8 @@ Other limitations:
   shard, 512 KiB on 8 ranks. For a 4 MiB shard on 8 H100s, it takes
   241.5 us. NCCL takes 118.1 us, and pyccl in symmetric memory takes
   107.1 us.
+- All-to-all is slower than in NCCL at each size in the table. On 8
+  H100s, NCCL is 1.1 to 1.4 times faster with equal splits.
 - A send completes before the matching recv starts only if the message
   fits the free receive slots of the pair, 4 MiB. A larger send waits for
   the recv. NCCL can keep more data in flight. Thus a program that sends

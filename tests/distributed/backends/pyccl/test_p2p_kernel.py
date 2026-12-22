@@ -16,7 +16,7 @@ import torch.multiprocessing as mp
 from tests.distributed._dist_worker import dist_worker, store_path
 from tests.distributed.backends.nccl._world import world_size
 from tests.distributed.backends.pyccl._modes import MODES, replay, REPLAYS, run
-from tests.distributed.backends.pyccl.test_allreduce import _kernel_calls
+from tests.distributed.backends.pyccl.test_allreduce import _kernel_calls, _ll_bytes
 
 from torchpyimpl.distributed.backends.pyccl._buffers import CHANNELS, SLOT_BYTES, SLOTS
 from torchpyimpl.distributed.backends.pyccl.kernels import p2p
@@ -189,6 +189,55 @@ def test_abort_releases_recv() -> None:
     mp.spawn(_abort_releases_recv, args=(ws, store_path()), nprocs=ws)
 
 
+def _expected_all_to_all(
+    rank: int, ws: int, splits: list[list[int]], seed: int
+) -> torch.Tensor:
+    parts = []
+    for src in range(ws):
+        data = _bytes(src, sum(splits[src]), seed)
+        start = sum(splits[src][:rank])
+        parts.append(data[start : start + splits[src][rank]])
+    return torch.cat(parts)
+
+
+@dist_worker(backend="pyccl")
+def _all_to_all_even(rank: int, ws: int, mode: str) -> None:
+    splits = [20, _ll_bytes() // ws + 16, 2 * _M]
+    ins = [torch.empty(ws * n, dtype=torch.uint8, device="cuda") for n in splits]
+    outs = [torch.empty_like(t) for t in ins]
+
+    def inputs(base: int) -> list[torch.Tensor]:
+        return [_bytes(rank, ws * n, s) for s, n in enumerate(splits, base)]
+
+    def ops(async_op: bool) -> list[dist.Work | None]:
+        return [
+            dist.all_to_all_single(out, inp, async_op=async_op)
+            for inp, out in zip(ins, outs, strict=True)
+        ]
+
+    def check(base: int, results: list[torch.Tensor]) -> None:
+        for s, (n, out) in enumerate(zip(splits, results, strict=True), base):
+            assert torch.equal(out, _expected_all_to_all(rank, ws, [[n] * ws] * ws, s))
+
+    for inp, source in zip(ins, inputs(0), strict=True):
+        inp.copy_(source)
+    with _kernel_calls() as calls:
+        graph = run(mode, ops)
+    check(0, outs)
+    assert calls == ["p2p_all_to_all"] * len(splits)
+    if graph is not None:
+        bases = [len(splits) * r for r in range(1, REPLAYS + 1)]
+        results = replay(graph, [inputs(b) for b in bases], ins, outs)
+        for base, result in zip(bases, results, strict=True):
+            check(base, result)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_all_to_all_even(mode: str) -> None:
+    ws = world_size()
+    mp.spawn(_all_to_all_even, args=(ws, store_path(), mode), nprocs=ws)
+
+
 @dist_worker(backend="pyccl")
 def _batch_few_blocks(rank: int, ws: int) -> None:
     p2p._sm_count = lambda device: 2
@@ -236,3 +285,20 @@ def _batch_to_separate_ops(rank: int, ws: int, batched: int) -> None:
 def test_batch_with_few_blocks_to_separate_ops(batched: int) -> None:
     ws = world_size()
     mp.spawn(_batch_to_separate_ops, args=(ws, store_path(), batched), nprocs=ws)
+
+
+@dist_worker(backend="pyccl")
+def _all_to_all_few_blocks(rank: int, ws: int) -> None:
+    p2p._sm_count = lambda device: 2
+    split = 3 * _M + 16
+    even_in = _bytes(rank, ws * split, 14)
+    even_out = torch.empty_like(even_in)
+    dist.all_to_all_single(even_out, even_in)
+    assert torch.equal(
+        even_out, _expected_all_to_all(rank, ws, [[split] * ws] * ws, 14)
+    )
+
+
+def test_all_to_all_with_few_blocks() -> None:
+    ws = world_size()
+    mp.spawn(_all_to_all_few_blocks, args=(ws, store_path()), nprocs=ws)

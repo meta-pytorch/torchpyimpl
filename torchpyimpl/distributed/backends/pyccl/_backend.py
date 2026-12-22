@@ -61,7 +61,11 @@ from torchpyimpl.distributed.backends.pyccl.kernels.ll import (
     ll_scatter,
     ll_slot_bytes,
 )
-from torchpyimpl.distributed.backends.pyccl.kernels.p2p import Message, p2p_messages
+from torchpyimpl.distributed.backends.pyccl.kernels.p2p import (
+    Message,
+    p2p_all_to_all,
+    p2p_messages,
+)
 from torchpyimpl.distributed.backends.pyccl.kernels.staged import (
     staged_all_gather,
     staged_broadcast,
@@ -1119,7 +1123,10 @@ class PyCCLBackend(BackendBase):
                 return self._nvls_empty(
                     "alltoall", opts, *tensors, result=list(output_tensors)
                 )
-            ws = self._ll_workspace(Op.ALL_TO_ALL, nbytes)
+            ws = self._ws()
+            slot = ll_slot_bytes(ws, self.size())
+            if nbytes % VEC_BYTES or self.size() * nbytes > slot:
+                ws = None
         if ws is None:
             raise self._no_kernel("alltoall", *input_tensors)
         timeout_ns = self._trap_after_ns(opts.timeout)
@@ -1152,33 +1159,42 @@ class PyCCLBackend(BackendBase):
     ) -> Work:
         check_tensor(input, self.device)
         check_tensor(output, self.device)
-        ws = None
-        if not output_split_sizes and not input_split_sizes:
-            rows = input.size(0) if input.dim() else 1
-            out_rows = output.size(0) if output.dim() else 1
-            if input.dtype != output.dtype or input.numel() != output.numel():
-                raise ValueError(
-                    "pyccl all_to_all_single: the input and the output must have "
-                    f"the same type and size, got {input.dtype} {input.numel()} and "
-                    f"{output.dtype} {output.numel()}"
-                )
-            if rows % self.size() or out_rows % self.size():
-                raise RuntimeError(
-                    f"pyccl all_to_all_single: dim 0 ({rows} and {out_rows}) does "
-                    f"not divide equally across group size {self.size()}"
-                )
-            nbytes = input.numel() * input.element_size() // self.size()
-            if not nbytes:
-                return self._nvls_empty("all_to_all_single", opts, input, output)
-            ws = self._ll_workspace(Op.ALL_TO_ALL, nbytes)
-        if ws is None:
+        if input.dtype != output.dtype:
+            raise ValueError(
+                "pyccl all_to_all_single: the input and the output must have the "
+                f"same type, got {input.dtype} and {output.dtype}"
+            )
+        if output_split_sizes or input_split_sizes:
             raise self._no_kernel("all_to_all_single", input)
+        rows = input.size(0) if input.dim() else 1
+        out_rows = output.size(0) if output.dim() else 1
+        if input.numel() != output.numel():
+            raise ValueError(
+                "pyccl all_to_all_single: the input and the output must have the "
+                f"same size, got {input.numel()} and {output.numel()}"
+            )
+        if rows % self.size() or out_rows % self.size():
+            raise RuntimeError(
+                f"pyccl all_to_all_single: dim 0 ({rows} and {out_rows}) does "
+                f"not divide equally across group size {self.size()}"
+            )
+        nbytes = input.numel() * input.element_size() // self.size()
+        if not nbytes:
+            return self._nvls_empty("all_to_all_single", opts, input, output)
+        ws = self._ws()
+        candidates = [Algo.P2P]
+        if nbytes % VEC_BYTES == 0:
+            candidates = self._candidates(Op.ALL_TO_ALL, nbytes, ws)
+        algo = self._model.choose(Op.ALL_TO_ALL, nbytes, candidates)
         timeout_ns = self._trap_after_ns(opts.timeout)
 
         def kernel(stream: int) -> None:
+            where = self._where(stream, timeout_ns)
+            if algo == Algo.P2P:
+                p2p_all_to_all(input.data_ptr(), output.data_ptr(), nbytes, ws, **where)
+                return
             src = _aligned(input)
             dst = _aligned(output, copy=False)
-            where = self._where(stream, timeout_ns)
             ll_all_to_all(src.data_ptr(), dst.data_ptr(), nbytes, ws, **where)
             if dst is not output:
                 output.copy_(dst)
@@ -1357,8 +1373,12 @@ class PyCCLBackend(BackendBase):
         slot = ll_slot_bytes(ws, self.size())
         if op in _ROOTED or op in _CHUNKED:
             used = nbytes if op in _ROOTED else self.size() * nbytes
-            ll = [Algo.LL] if used <= slot else []
-            return [*ll, *([Algo.STAGED] if op in _STAGED else [])]
+            algos = [Algo.LL] if used <= slot else []
+            if op in _STAGED:
+                algos.append(Algo.STAGED)
+            if op == Op.ALL_TO_ALL:
+                algos.append(Algo.P2P)
+            return algos
         if op == Op.ALLREDUCE:
             one_shot = [Algo.ONE_SHOT] if nbytes <= ws.nbytes else []
             ll = [Algo.LL] if nbytes <= slot else []

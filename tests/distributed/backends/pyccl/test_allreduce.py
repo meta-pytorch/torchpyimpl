@@ -46,6 +46,7 @@ _KERNELS = (
     "ll_reduce_scatter",
     "ll_scatter",
     "one_shot_all_reduce",
+    "p2p_all_to_all",
     "p2p_messages",
     "reduce_scatter",
     "staged_all_gather",

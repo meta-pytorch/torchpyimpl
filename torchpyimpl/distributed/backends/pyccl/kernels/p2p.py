@@ -4,14 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Point-to-point kernels for send and recv in pyccl.
+"""Point-to-point kernels for send, recv and all-to-all in pyccl.
 
 The kernels move data with normal stores over NVLink, through receive slots in
 the workspace of each rank. A message moves in pieces of SLOT_BYTES. Piece
 ``i`` uses channel ``i % CHANNELS``. For each pair of ranks, each channel has
 SLOTS slots on the receiver, a ready counter on the receiver and an ack counter
 on the sender. A sender writes a piece only after the receiver has copied the
-earlier piece in the same slot.
+earlier piece in the same slot. All-to-all uses the same kernel. Each rank
+sends to and receives from all peers at the same time, and copies its own part
+locally.
 """
 
 from __future__ import annotations
@@ -67,6 +69,8 @@ class Role(IntEnum):
 
     SEND = 0
     RECV = 1
+    COPY = 2
+    IDLE = 3
 
 
 class _Mode(IntEnum):
@@ -74,10 +78,13 @@ class _Mode(IntEnum):
 
     SINGLE: one message, in the kernel arguments.
     TABLE: a table in device memory.
+    EVEN: an all-to-all with equal parts. Each group finds its role and peer
+        from its index.
     """
 
     SINGLE = 0
     TABLE = 1
+    EVEN = 2
 
 
 class Message(NamedTuple):
@@ -196,7 +203,7 @@ def _move(
 
     The pieces of the channel are ``channel``, ``channel + CHANNELS`` and so
     on. ``seq`` is the number of pieces that this channel moved before, for
-    this peer and role. Each piece increases it by one.
+    this peer and role. Each piece of SEND or RECV increases it by one.
 
     - SEND: wait until the ack counter of the peer on this rank reaches
       ``seq - SLOTS + 1``. Then write the piece into slot ``seq % SLOTS`` on
@@ -205,6 +212,8 @@ def _move(
     - RECV: wait until the ready counter of the peer on this rank reaches
       ``seq + 1``. Then copy the piece out of slot ``seq % SLOTS``, and set the
       ack counter of this rank on the peer to ``seq + 1``.
+    - COPY: copy the piece from ``src`` to ``dst``. COPY does not use a slot
+      and does not change ``seq``.
 
     ``local`` and ``remote`` are the workspaces of this rank and of the peer.
     The signal pad is at their start, and the receive slots are at offset
@@ -213,7 +222,9 @@ def _move(
     """
     ready_flags = Int64(PAD_ROWS * world_size * 4)
     ack_flags = ready_flags + Int64(CHANNELS * world_size * 4)
-    used = src
+    used = src | dst
+    if role == Int32(Role.SEND):
+        used = src
     if role == Int32(Role.RECV):
         used = dst
     vec = Int32((used & Int64(VEC_BYTES - 1)) == Int64(0))
@@ -225,6 +236,8 @@ def _move(
         if length > Int64(SLOT_BYTES):
             length = Int64(SLOT_BYTES)
         slot = Int64(seq & Int32(SLOTS - 1))
+        if role == Int32(Role.COPY):
+            _copy(dst + offset, src + offset, length, vec)
         if role == Int32(Role.SEND):
             ack = local + ack_flags + Int64((channel * world_size + peer) * 4)
             status = _wait(ack, seq - Int32(SLOTS - 1), abort_flag, deadline)
@@ -243,7 +256,8 @@ def _move(
                 _copy(dst + offset, out_of, length, vec)
                 ack = remote + ack_flags + Int64((channel * world_size + rank) * 4)
                 _signal(ack, seq + Int32(1))
-        seq = seq + Int32(1)
+        if role != Int32(Role.COPY):
+            seq = seq + Int32(1)
         j = j + Int64(CHANNELS)
     return seq, status
 
@@ -253,6 +267,29 @@ def _word(table: Int64, index: Int32) -> Int64:
     """Load the 64-bit word ``index`` of the table at ``table``."""
     ptr = cute.make_ptr(Int64, table, GMEM) + index
     return cute.arch.load(ptr.llvm_ptr, Int64)
+
+
+@cute.jit
+def _even_role(
+    group: Int32, rank: Int32, world_size: cutlass.Constexpr[int]
+) -> tuple[Int32, Int32]:
+    """Return the role and the peer of ``group`` in an all-to-all.
+
+    Groups 0 to ``world_size - 1`` send to rank ``group``, and the other
+    groups receive from rank ``group - world_size``. The send group of this
+    rank copies its own part, and the recv group of this rank is idle.
+    """
+    role = Int32(Role.IDLE)
+    peer = group - Int32(world_size)
+    if group < Int32(world_size):
+        peer = group
+        role = Int32(Role.SEND)
+        if peer == rank:
+            role = Int32(Role.COPY)
+    else:
+        if peer != rank:
+            role = Int32(Role.RECV)
+    return role, peer
 
 
 @cute.kernel
@@ -283,6 +320,9 @@ def _p2p_kernel(
            - SINGLE: one message: ``role``, ``peer``, ``src``, ``dst`` and
              ``nbytes``.
            - TABLE: the record of the group in ``table``.
+           - EVEN: part ``peer`` of an all-to-all (_even_role). The part is at
+             ``src + peer * nbytes`` in the input and at
+             ``dst + peer * nbytes`` in the output.
 
         2. The block moves the messages of the group one after the other. For
            each message, it moves the pieces of the channels ``c``,
@@ -301,7 +341,9 @@ def _p2p_kernel(
         both GPUs.
 
     Args:
-        role, peer, src, dst, nbytes: the message, for SINGLE.
+        role, peer, src, dst, nbytes: the message, for SINGLE. For EVEN,
+            ``src`` is the input, ``dst`` is the output and ``nbytes`` is the
+            size of each part.
         table: device address of the table, for TABLE. Word 0 is the number of
             groups G. Then G records of four words: the role, the peer, the
             index of the first message of the group and the number of messages.
@@ -333,6 +375,10 @@ def _p2p_kernel(
     first = Int32(0)
     count = Int32(1)
     messages = Int32(0)
+    if cutlass.const_expr(mode == _Mode.EVEN):
+        role, peer = _even_role(group, rank, world_size)
+        src = src + Int64(peer) * nbytes
+        dst = dst + Int64(peer) * nbytes
     if cutlass.const_expr(mode == _Mode.TABLE):
         record = Int32(1) + Int32(_GROUP_WORDS) * group
         role = Int32(_word(table, record))
@@ -340,7 +386,12 @@ def _p2p_kernel(
         first = Int32(_word(table, record + Int32(2)))
         count = Int32(_word(table, record + Int32(3)))
         messages = Int32(1) + Int32(_GROUP_WORDS) * Int32(_word(table, Int32(0)))
-    remote = _word(peers, peer)
+    if role == Int32(Role.IDLE):
+        count = Int32(0)
+    pair = (role == Int32(Role.SEND)) | (role == Int32(Role.RECV))
+    remote = Int64(0)
+    if pair:
+        remote = _word(peers, peer)
     status = Int32(0)
     e = first
     while (e < first + count) & (status == Int32(0)):
@@ -352,13 +403,16 @@ def _p2p_kernel(
         channel = first_channel
         while (channel < Int32(CHANNELS)) & (status == Int32(0)):
             index = (role * Int32(CHANNELS) + channel) * Int32(world_size) + peer
-            counter = cute.make_ptr(Int32, counters, GMEM) + index
-            seq = cute.arch.load(counter.llvm_ptr, Int32)
+            seq = Int32(0)
+            if pair:
+                counter = cute.make_ptr(Int32, counters, GMEM) + index
+                seq = cute.arch.load(counter.llvm_ptr, Int32)
             seq, status = _move(
                 role, peer, src, dst, nbytes, seq, channel, rank, local, remote, p2p,
                 abort_flag, deadline, world_size,
             )  # fmt: skip
-            if (tidx == Int32(0)) & (status == Int32(0)):
+            if pair & (tidx == Int32(0)) & (status == Int32(0)):
+                counter = cute.make_ptr(Int32, counters, GMEM) + index
                 cute.arch.store(counter.llvm_ptr, seq)
             channel = channel + per_group
         if cutlass.const_expr(mode == _Mode.TABLE):
@@ -525,5 +579,29 @@ def p2p_messages(
     table = _write_table(words, device, stream)
     _launch(
         _Mode.TABLE, groups, ws, table=table.data_ptr(), rank=rank,
+        world_size=world_size, device=device, stream=stream, timeout_ns=timeout_ns,
+    )  # fmt: skip
+
+
+def p2p_all_to_all(
+    src: int,
+    dst: int,
+    nbytes: int,
+    ws: Workspace,
+    *,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """All-to-all with equal parts of ``nbytes``, in one launch.
+
+    This rank sends part ``p`` of ``src`` to rank ``p``, and receives part
+    ``p`` of ``dst`` from rank ``p``. Its own part moves with a local copy.
+    All addresses are kernel arguments, so a CUDA graph can capture the launch.
+    """
+    _launch(
+        _Mode.EVEN, 2 * world_size, ws, src=src, dst=dst, nbytes=nbytes, rank=rank,
         world_size=world_size, device=device, stream=stream, timeout_ns=timeout_ns,
     )  # fmt: skip
