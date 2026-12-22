@@ -108,8 +108,8 @@ all ranks raise.
 | `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
 | | `staged` | The same, at any size. |
 | `all_to_all_single` | `ll` | Any dtype, with equal splits. Each split has whole 16-byte vectors, and the full input fits an LL slot. |
-| | `p2p` | Any dtype and size, with equal splits. |
-| `all_to_all` | `ll` | Any dtype, with equal sizes. Each tensor has whole 16-byte vectors, and the full input fits an LL slot. |
+| | `p2p` | Any dtype, splits and size. With split lists, the op always uses this algorithm. |
+| `all_to_all` | `p2p` | Any dtype and sizes. |
 | `send`, `recv` | `p2p` | Any dtype and size. |
 | `barrier` | | Always. |
 
@@ -198,11 +198,11 @@ of a CUDA graph increases them.
   - all-to-all: all ranks write all slices, and each rank copies its
     slice from the slot of each rank.
 
-  The output of gather and the inputs of scatter and `all_to_all` are lists
-  of tensors. The backend copies them through one flat buffer. The op parity
-  selects one of two receive buffers, so the kernel needs no closing
-  barrier. A rank writes op e only after all peers set the flag of op e-1,
-  so all peers have completed op e-2.
+  The output of gather and the inputs of scatter are lists of tensors. The
+  backend copies them through one flat buffer. The op parity selects one of
+  two receive buffers, so the kernel needs no closing barrier. A rank writes
+  op e only after all peers set the flag of op e-1, so all peers have
+  completed op e-2.
 - *One-shot*: copy into the staging buffer, barrier, `multimem.ld_reduce`
   of the full input, barrier.
 - *Two-shot* (HT): copy into the staging buffer, barrier. Rank r reads the
@@ -254,6 +254,12 @@ the cost model selects the fastest. If the list is empty, the op raises
 on all ranks, and the symmetric-memory promise. It does not use local state
 such as alignment. Thus all ranks raise, or no rank raises. The backend
 copies a misaligned tensor through an aligned buffer.
+
+The sizes in the list form of all-to-all and in split lists can be
+different on each rank. Thus these ops always use the P2P kernel. Give
+split lists to `all_to_all_single` on all ranks or on no rank. If not,
+some ranks can use the LL kernel and the other ranks the P2P kernel. Then
+the op does not complete.
 
 **Cost model.** For each op and algorithm, a curve gives the device time of
 one op in microseconds for a message size in bytes. The size is the size of
@@ -371,12 +377,14 @@ rank sends to the next rank and receives from the previous rank in one
 At 64 MiB, one pair moves 204 GB/s, and NCCL moves 133 GB/s.
 
 For `all_to_all_single`, CUDA graph replays give these times in us,
-`nccl` / `pyccl`, at the size of the input of one rank, with equal
-splits. At 64 KiB, the op uses the LL kernel:
+`nccl` / `pyccl`, at the size of the input of one rank. With unequal
+splits, each rank sends one unit to half of the peers and three units to
+the other half. At 64 KiB, equal splits use the LL kernel:
 
 | Splits | 64 KiB | 1 MiB | 4 MiB | 16 MiB | 64 MiB |
 |---|---|---|---|---|---|
 | equal | 7.0 / 9.5 | 13.7 / 18.1 | 24.5 / 28.4 | 70.6 / 78.3 | 212 / 257 |
+| unequal | 6.9 / 16.1 | 14.3 / 21.0 | 27.4 / 31.4 | 76.3 / 84.4 | 237 / 277 |
 
 For the send, recv and all-to-all tables, NCCL ran with
 `NCCL_GRAPH_MIXING_SUPPORT=0`. With the default value, NCCL adds an
@@ -398,14 +406,11 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   example `all_gather_object`, send one int64 size, so they raise too.
 - A reduction that multimem can not do, on a tensor that does not fit an
   LL slot. Reductions of float8 dtypes have no kernel.
-- Reduce, and the list form of all-to-all, on a tensor that does not fit
-  an LL slot. These ops have only the LL kernel. An LL slot is the LL receive buffers divided by two times the
+- Reduce on a tensor that does not fit an LL slot. This op has only the
+  LL kernel. An LL slot is the LL receive buffers divided by two times the
   world size. In a one-shot reduce, only the root reads with
   `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
   16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
-- `all_to_all_single` with unequal splits. The splits are local to each
-  rank, so the ranks can not agree on an algorithm without one more
-  collective.
 
 Other limitations:
 
@@ -420,7 +425,8 @@ Other limitations:
   241.5 us. NCCL takes 118.1 us, and pyccl in symmetric memory takes
   107.1 us.
 - All-to-all is slower than in NCCL at each size in the table. On 8
-  H100s, NCCL is 1.1 to 1.4 times faster with equal splits.
+  H100s, NCCL is 1.1 to 1.4 times faster with equal splits, and 1.1 to 2.3
+  times faster with unequal splits.
 - A send completes before the matching recv starts only if the message
   fits the free receive slots of the pair, 4 MiB. A larger send waits for
   the recv. NCCL can keep more data in flight. Thus a program that sends
