@@ -124,6 +124,8 @@ def _alloc_prop(device: int, kind: IpcHandleType) -> object:
     prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
     prop.location.id = device
     prop.requestedHandleTypes = _driver_handle_type(kind)
+    if cu_device_supports_rdma(device):
+        prop.allocFlags.gpuDirectRDMACapable = 1
     return prop
 
 
@@ -146,6 +148,14 @@ def _map_rw(base: int, size: int, handle: object, device: int) -> None:
 def cu_device_supports_fabric(device: int) -> bool:
     _cuda._init()
     attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED
+    err, val = driver.cuDeviceGetAttribute(attr, device)
+    return err == driver.CUresult.CUDA_SUCCESS and int(val) == 1
+
+
+@functools.cache
+def cu_device_supports_rdma(device: int) -> bool:
+    _cuda._init()
+    attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED
     err, val = driver.cuDeviceGetAttribute(attr, device)
     return err == driver.CUresult.CUDA_SUCCESS and int(val) == 1
 

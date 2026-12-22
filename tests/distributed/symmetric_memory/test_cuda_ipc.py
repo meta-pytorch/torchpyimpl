@@ -121,6 +121,19 @@ def test_validate_rejects_two_ranks_on_one_gpu() -> None:
         )
 
 
+@pytest.mark.gpu
+def test_vmm_alloc_is_rdma_capable() -> None:
+    if not _cuda_ipc.cu_device_supports_rdma(0):
+        pytest.skip("requires GPUDirect RDMA with CUDA VMM")
+    base, size, handle = _cuda_ipc.cu_vmm_alloc(1 << 20, 0, _cuda_ipc.get_transport(0))
+    try:
+        err, prop = driver.cuMemGetAllocationPropertiesFromHandle(handle)
+        assert err == driver.CUresult.CUDA_SUCCESS
+        assert prop.allocFlags.gpuDirectRDMACapable == 1
+    finally:
+        assert _cuda_ipc.cu_vmm_free(base, size, handle)
+
+
 def test_vmm_cleanup_continues_after_unmap_exception(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
