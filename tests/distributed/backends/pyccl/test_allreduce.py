@@ -56,6 +56,7 @@ _KERNELS = (
     "symmetric_broadcast",
     "two_shot_all_reduce",
     "two_shot_all_reduce_symmetric",
+    "two_shot_reduce",
 )
 
 

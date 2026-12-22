@@ -116,6 +116,7 @@ def _two_shot_kernel(
     per_rank: Int32,
     per_block: Int32,
     in_stride: Int32,
+    write_out: Int32,
     timeout_ns: Int64,
     scale: Int64,
     scale_ptr: Int64,
@@ -124,7 +125,7 @@ def _two_shot_kernel(
     staged: cutlass.Constexpr[bool],
     scatter: cutlass.Constexpr[bool],
 ) -> None:
-    """Two-shot (HT) all-reduce or reduce-scatter.
+    """Two-shot (HT) all-reduce, reduce or reduce-scatter.
 
     The reduction must be a multimem kind (Reduction.multimem).
 
@@ -142,9 +143,11 @@ def _two_shot_kernel(
            rank with multimem.st. For a reduce-scatter (``scatter``), it
            writes the result only to ``out`` of this rank, at the offset of
            the vector in part ``r``.
-        4. block_barrier. Then, if ``staged`` and not ``scatter``, each
-           block copies its vectors of all rank parts from ``data`` to
-           ``out``.
+        4. block_barrier. Then, if ``staged``, not ``scatter`` and
+           ``write_out`` is not 0, each block copies its vectors of all rank
+           parts from ``data`` to ``out``. For a reduce, only the root has a
+           ``write_out`` that is not 0, so the tensors of the other ranks do
+           not change.
         After an abort, the kernel does not do the next steps.
 
     Tiling:
@@ -166,6 +169,8 @@ def _two_shot_kernel(
         in_stride: vectors from the start of one part of ``inp`` to the start
             of the next part, for the staged copy. ``per_rank`` for a dense
             input.
+        write_out: 1 to copy the result from the staging buffer to ``out``
+            in step 4, 0 to not copy it.
         timeout_ns: time in ns after which the kernel traps, or 0.
         scale, scale_ptr: the factor of PREMUL_SUM or of a float AVG. If
             ``scale_ptr`` is 0, ``scale`` holds the bits of the factor. Else
@@ -188,7 +193,8 @@ def _two_shot_kernel(
         size, in one launch and without copies. Reduce-scatter: staged at any
         size, in chunks. Each launch takes the same slice of each rank part,
         so ``in_stride`` is the size of a full part. Or in place on an input
-        in symmetric memory, in one launch.
+        in symmetric memory, in one launch. Reduce: staged at any size, in
+        chunks, as the staged all-reduce.
     """
     deadline = deadline_after(timeout_ns)
     factor = load_factor(scale, scale_ptr, kind)
@@ -214,7 +220,11 @@ def _two_shot_kernel(
         aborted = block_barrier(
             counters, mc_pad, pad, abort_flag, rank, deadline, world_size
         )
-        if cutlass.const_expr(staged and not scatter) and aborted == Int32(0):
+        if (
+            cutlass.const_expr(staged and not scatter)
+            and aborted == Int32(0)
+            and (write_out != Int32(0))
+        ):
             _copy_parts(
                 out, data, per_rank, per_block, n_vec, per_rank, factor, world_size,
                 None,
@@ -236,6 +246,7 @@ def _launch_two_shot(
     per_rank: Int32,
     per_block: Int32,
     in_stride: Int32,
+    write_out: Int32,
     timeout_ns: Int64,
     scale: Int64,
     scale_ptr: Int64,
@@ -248,8 +259,8 @@ def _launch_two_shot(
 ) -> None:
     _two_shot_kernel(
         inp, out, data, mc_data, counters, mc_pad, pad, abort_flag, rank, n_vec,
-        per_rank, per_block, in_stride, timeout_ns, scale, scale_ptr, world_size,
-        kind, staged, scatter,
+        per_rank, per_block, in_stride, write_out, timeout_ns, scale, scale_ptr,
+        world_size, kind, staged, scatter,
     ).launch(grid=[blocks, 1, 1], block=[_THREADS, 1, 1], stream=stream)  # fmt: skip
 
 
@@ -257,7 +268,7 @@ def _launch_two_shot(
 def _two_shot(
     world_size: int, kind: Kind, staged: bool, scatter: bool, device: int
 ) -> Launcher:
-    types = (Int64,) * 8 + (Int32,) * 5 + (Int64,) * 3 + (Int32,)
+    types = (Int64,) * 8 + (Int32,) * 6 + (Int64,) * 3 + (Int32,)
     return Launcher(_launch_two_shot, types, world_size, kind, staged, scatter)
 
 
@@ -275,6 +286,7 @@ def _launch(
     stream: int,
     timeout_ns: int,
     in_stride: int = 0,
+    write_out: bool = True,
 ) -> None:
     """Compute the tiling, then launch one two-shot kernel on ``n_vec`` vectors.
 
@@ -286,7 +298,7 @@ def _launch(
     launch(
         stream, inp, out, data, mc_data, ws.counters.data_ptr(), ws.mc_pad, ws.pad,
         ws.abort_flag.data_ptr(), rank, n_vec, per_rank, per_block,
-        in_stride or per_rank, timeout_ns, *scale, blocks,
+        in_stride or per_rank, int(write_out), timeout_ns, *scale, blocks,
     )  # fmt: skip
 
 
@@ -316,6 +328,39 @@ def two_shot_all_reduce(
         _launch(
             launch, inp + offset, out + offset, ws.data, ws.mc_data, n_vec,
             (scale, scale_ptr), ws, rank, world_size, stream, timeout_ns,
+        )  # fmt: skip
+
+
+def two_shot_reduce(
+    inp: int,
+    out: int,
+    nbytes: int,
+    red: Reduction,
+    ws: Workspace,
+    *,
+    root: int,
+    rank: int,
+    world_size: int,
+    device: int,
+    stream: int,
+    timeout_ns: int,
+) -> None:
+    """Launch the two-shot kernel for a reduce, through the staging buffer.
+
+    All ranks reduce as in the staged all-reduce, in chunks of the staging
+    buffer. Only the rank ``root`` copies the result to ``out``. ``nbytes``
+    must be a multiple of 16. All ranks must call it with the same ``nbytes``
+    and ``root``.
+    """
+    launch = _two_shot(world_size, red.kind, True, False, device)
+    scale, scale_ptr, _keep = red.scale_args(device)
+    chunk = ws.nbytes // VEC_BYTES * VEC_BYTES
+    for offset in range(0, nbytes, chunk):
+        n_vec = min(chunk, nbytes - offset) // VEC_BYTES
+        _launch(
+            launch, inp + offset, out + offset, ws.data, ws.mc_data, n_vec,
+            (scale, scale_ptr), ws, rank, world_size, stream, timeout_ns,
+            write_out=rank == root,
         )  # fmt: skip
 
 

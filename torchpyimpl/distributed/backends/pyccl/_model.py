@@ -82,7 +82,7 @@ ALGORITHMS: dict[Op, tuple[Algo, ...]] = {
     Op.ALL_GATHER: (Algo.LL, Algo.STAGED, Algo.SYMMETRIC),
     Op.REDUCE_SCATTER: (Algo.LL, Algo.STAGED, Algo.SYMMETRIC),
     Op.BROADCAST: (Algo.LL, Algo.STAGED, Algo.SYMMETRIC),
-    Op.REDUCE: (Algo.LL,),
+    Op.REDUCE: (Algo.LL, Algo.TWO_SHOT),
     Op.GATHER: (Algo.LL, Algo.STAGED),
     Op.SCATTER: (Algo.LL, Algo.STAGED),
     Op.ALL_TO_ALL: (Algo.LL, Algo.P2P),
@@ -178,6 +178,9 @@ H100_X8: dict[Op, dict[Algo, Curve]] = {
     },
     Op.REDUCE: {
         Algo.LL: Curve([(_K, 6.3), (16 * _K, 6.4), (64 * _K, 7.1), (256 * _K, 11.0)]),
+        Algo.TWO_SHOT: Curve([(64 * _K, 13.6), (128 * _K, 14.2), (256 * _K, 14.9),
+                              (512 * _K, 16.4), (_M, 19.5), (2 * _M, 27.0), (4 * _M, 37.9),
+                              (16 * _M, 152.0)]),
     },
     Op.GATHER: {
         Algo.LL: Curve([(_K, 9.8), (16 * _K, 10.2), (64 * _K, 15.0), (256 * _K, 20.0)]),

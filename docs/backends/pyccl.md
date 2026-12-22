@@ -103,6 +103,7 @@ all ranks raise.
 | | `staged` | The same, at any size. |
 | | `symmetric` | The same, with a tensor in symmetric memory that has a rendezvous on the group. |
 | `reduce` | `ll` | A reduction of `pynccl`. The tensor has whole 16-byte vectors and fits an LL slot. |
+| | `two_shot` | A reduction that multimem can do, at any size. A larger tensor runs in parts. |
 | `gather` | `ll` | Any dtype. The input has whole 16-byte vectors and fits an LL slot. |
 | | `staged` | The same, at any size. |
 | `scatter` | `ll` | Any dtype. The output has whole 16-byte vectors, and the full input fits an LL slot. |
@@ -212,6 +213,9 @@ of a CUDA graph increases them.
   copies. The kernel needs no closing barrier. The next staged kernel writes
   to peers only after its first barrier, and LL kernels use their own
   receive buffers.
+- *Reduce*: the staged two-shot kernel. All ranks reduce and write the
+  sums to all ranks, as in the all-reduce. Then only the root copies the
+  sums to its tensor, so the tensors of the other ranks do not change.
 - *Reduce-scatter*: the first half of two-shot. Rank r keeps the sums of
   slice r locally. If the input does not fit the staging buffer, the op
   runs as a series of kernels. Each kernel copies the same part of each
@@ -405,15 +409,15 @@ The ops in this list raise `NotImplementedError`. Use the `pynccl` or
   float32 elements. The object collectives of `torch.distributed`, for
   example `all_gather_object`, send one int64 size, so they raise too.
 - A reduction that multimem can not do, on a tensor that does not fit an
-  LL slot. Reductions of float8 dtypes have no kernel.
-- Reduce on a tensor that does not fit an LL slot. This op has only the
-  LL kernel. An LL slot is the LL receive buffers divided by two times the
-  world size. In a one-shot reduce, only the root reads with
-  `multimem.ld_reduce`. On 8 H100s, it took 31.8 us for 1 MiB and 374 us for
-  16 MiB. NCCL took 15.9 us and 73.6 us. Thus pyccl has no such kernel.
+  LL slot. An LL slot is the LL receive buffers divided by two times the
+  world size. Reductions of float8 dtypes have no kernel.
 
 Other limitations:
 
+- Reduce on a tensor that does not fit an LL slot uses the staged two-shot
+  kernel, so it takes the time of a staged all-reduce. It is slower than in
+  NCCL. On 8 H100s, it takes 19.5 us for 1 MiB and 669 us for 64 MiB, and
+  NCCL takes 10.3 us and 200 us.
 - On 8 H100s, the multicast stores of one GPU reach about 90 GB/s in the
   staged kernels. More blocks, more loads in flight and weak stores did
   not change this. Thus, above the LL range, broadcast, gather and scatter
