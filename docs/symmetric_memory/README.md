@@ -9,4 +9,4 @@ Read in this order; each builds on the one before:
 | [`cuda_ipc.md`](cuda_ipc.md) | The `"CUDA"` backend: CUDA VMM allocation, the fabric and POSIX-fd transports, rendezvous votes, and multicast setup. |
 | [`nccl.md`](nccl.md) | The `"NCCL"` backend: `ncclMemAlloc`, symmetric window registration on the process group's communicator, and peer/multimem pointers. |
 | [`signal.md`](signal.md) | The signal-pad protocol: slot layout, the CAS handshake and its memory ordering, bounded spins, and the multicast barrier. |
-| [`net.md`](net.md) | Network queues between NVLink domains: the topology, `connect`, and the peer table of RDMA queues that kernels use. |
+| [`net.md`](net.md) | Network queues between NVLink domains: the topology, `connect`, the peer table, and the device functions for RDMA writes and signals. |
