@@ -91,8 +91,8 @@ class Message(NamedTuple):
     """One message of the P2P kernel.
 
     SEND reads ``nbytes`` at ``src`` and sends them to ``peer``. RECV receives
-    ``nbytes`` from ``peer`` and writes them at ``dst``. The addresses are
-    device addresses.
+    ``nbytes`` from ``peer`` and writes them at ``dst``. COPY copies ``nbytes``
+    from ``src`` to ``dst`` on this rank. The addresses are device addresses.
     """
 
     role: Role
@@ -108,6 +108,10 @@ class Message(NamedTuple):
     @classmethod
     def recv(cls, peer: int, dst: int, nbytes: int) -> Message:
         return cls(Role.RECV, peer, 0, dst, nbytes)
+
+    @classmethod
+    def copy(cls, rank: int, src: int, dst: int, nbytes: int) -> Message:
+        return cls(Role.COPY, rank, src, dst, nbytes)
 
 
 @cute.jit

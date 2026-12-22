@@ -1115,37 +1115,17 @@ class PyCCLBackend(BackendBase):
         tensors = (*input_tensors, *output_tensors)
         for t in tensors:
             check_tensor(t, self.device)
-        first = input_tensors[0]
-        ws = None
-        if all(t.dtype == first.dtype and t.numel() == first.numel() for t in tensors):
-            nbytes = first.numel() * first.element_size()
-            if not nbytes:
-                return self._nvls_empty(
-                    "alltoall", opts, *tensors, result=list(output_tensors)
-                )
-            ws = self._ws()
-            slot = ll_slot_bytes(ws, self.size())
-            if nbytes % VEC_BYTES or self.size() * nbytes > slot:
-                ws = None
-        if ws is None:
-            raise self._no_kernel("alltoall", *input_tensors)
-        timeout_ns = self._trap_after_ns(opts.timeout)
-
-        def kernel(stream: int) -> None:
-            flat_in = torch.cat([_bytes(t) for t in input_tensors])
-            flat_out = torch.empty_like(flat_in)
-            where = self._where(stream, timeout_ns)
-            ll_all_to_all(flat_in.data_ptr(), flat_out.data_ptr(), nbytes, ws, **where)
-            rows = list(flat_out.view(self.size(), -1))
-            torch._foreach_copy_([_bytes(o) for o in output_tensors], rows)
-
-        return self._nvls_launch(
+            if t.dtype != input_tensors[0].dtype:
+                raise ValueError("pyccl alltoall: all tensors must have one dtype")
+        messages = self._all_to_all_messages(
             "alltoall",
-            opts,
-            kernel,
-            *input_tensors,
-            *output_tensors,
-            result=list(output_tensors),
+            [t.data_ptr() for t in input_tensors],
+            [t.data_ptr() for t in output_tensors],
+            [t.numel() * t.element_size() for t in input_tensors],
+            [t.numel() * t.element_size() for t in output_tensors],
+        )
+        return self._launch_messages(
+            "alltoall", opts, messages, tensors, list(output_tensors)
         )
 
     @_batchable
@@ -1165,7 +1145,9 @@ class PyCCLBackend(BackendBase):
                 f"same type, got {input.dtype} and {output.dtype}"
             )
         if output_split_sizes or input_split_sizes:
-            raise self._no_kernel("all_to_all_single", input)
+            return self._uneven_all_to_all(
+                output, input, output_split_sizes, input_split_sizes, opts
+            )
         rows = input.size(0) if input.dim() else 1
         out_rows = output.size(0) if output.dim() else 1
         if input.numel() != output.numel():
@@ -1200,6 +1182,76 @@ class PyCCLBackend(BackendBase):
                 output.copy_(dst)
 
         return self._nvls_launch("all_to_all_single", opts, kernel, input, output)
+
+    def _uneven_all_to_all(
+        self,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        output_split_sizes: Sequence[int],
+        input_split_sizes: Sequence[int],
+        opts: AllToAllOptions,
+    ) -> Work:
+        row_in, ins = self._split_bytes(input, input_split_sizes, "input")
+        row_out, outs = self._split_bytes(output, output_split_sizes, "output")
+        if row_in != row_out and input.numel() and output.numel():
+            raise ValueError(
+                "pyccl all_to_all_single: the rows of the input and the output must "
+                f"have the same size, got {row_in} and {row_out} bytes"
+            )
+        in_offsets = [sum(ins[:p]) for p in range(self.size())]
+        out_offsets = [sum(outs[:p]) for p in range(self.size())]
+        messages = self._all_to_all_messages(
+            "all_to_all_single",
+            [input.data_ptr() + off for off in in_offsets],
+            [output.data_ptr() + off for off in out_offsets],
+            ins,
+            outs,
+        )
+        return self._launch_messages(
+            "all_to_all_single", opts, messages, (input, output), [output]
+        )
+
+    def _split_bytes(
+        self, tensor: torch.Tensor, sizes: Sequence[int], name: str
+    ) -> tuple[int, list[int]]:
+        rows = tensor.size(0) if tensor.dim() else 1
+        row = tensor.numel() * tensor.element_size() // rows if rows else 0
+        if not sizes:
+            if rows % self.size():
+                raise RuntimeError(
+                    f"pyccl all_to_all_single: {name} dim 0 ({rows}) does not "
+                    f"divide equally across group size {self.size()}"
+                )
+            return row, [rows // self.size() * row] * self.size()
+        if len(sizes) != self.size() or any(s < 0 for s in sizes) or sum(sizes) != rows:
+            raise RuntimeError(
+                f"pyccl all_to_all_single: {name} split sizes {list(sizes)} must be "
+                f"one non-negative entry per rank summing to {rows} rows"
+            )
+        return row, [s * row for s in sizes]
+
+    def _all_to_all_messages(
+        self,
+        op: str,
+        srcs: Sequence[int],
+        dsts: Sequence[int],
+        send_bytes: Sequence[int],
+        recv_bytes: Sequence[int],
+    ) -> list[Message]:
+        me = self.rank()
+        if send_bytes[me] != recv_bytes[me]:
+            raise ValueError(
+                f"pyccl {op}: this rank sends {send_bytes[me]} bytes to itself but "
+                f"receives {recv_bytes[me]}"
+            )
+        messages = []
+        for peer in range(self.size()):
+            if peer == me:
+                messages.append(Message.copy(me, srcs[me], dsts[me], send_bytes[me]))
+            else:
+                messages.append(Message.send(peer, srcs[peer], send_bytes[peer]))
+                messages.append(Message.recv(peer, dsts[peer], recv_bytes[peer]))
+        return [m for m in messages if m.nbytes]
 
     def _launch_messages(
         self,
